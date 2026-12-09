@@ -163,7 +163,11 @@ def _statm_path(pid: int) -> Path:
 
 
 def _page_size() -> int:
-    return os.sysconf("SC_PAGE_SIZE")
+    # Linux-only at runtime, but typeshed omits os.sysconf on win32, so a
+    # Windows mypy run (the pre-commit hook on a Windows dev box) fails on a
+    # direct call. getattr + int() type-checks on every platform with no
+    # platform-specific `type: ignore` (see claude.md, mypy is platform-sensitive).
+    return int(getattr(os, "sysconf")("SC_PAGE_SIZE"))
 
 
 def _footprint_linux(pid: int) -> int | None:

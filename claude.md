@@ -471,6 +471,15 @@ electron-builder signs Windows `extraResources` only through the transformer it 
 - **Read the packager's source before trying fixes.** One `npm pack app-builder-lib@<version>` into the scratchpad found the exact branch in minutes. Trial-and-error CI runs cost about 30 minutes each.
 - **Smart App Control on the dev machine also blocks the repo's Python** (`.venv\Scripts\python.exe`, and `_ssl` under poetry). The pre-commit hook can't run there, and neither can a local Python YAML check. Ask before committing with `--no-verify`.
 
+## A crash that leaves no log can't be diagnosed after the fact — KAMP-788
+
+One Windows CI build crashed on every launch ("mpv IPC pipe did not become connectable within 5.0s"). By the time anyone investigated, nothing reproduced. The current build and the old build's own daemon both started cleanly, and the packaged daemon's stderr had only ever gone to Electron's console, which a packaged app never shows. The root cause was lost. Since then, the daemon writes `<state dir>/logs/daemon.log` (rotating, 1 MB × 3) and logs `mpv IPC ready after X.XXs` on every start.
+- **Gather evidence before believing a hypothesis.** Comparing builds settled a lot quickly. `git diff --stat <old> <new> -- kamp_core kamp_daemon` showed the startup code was identical. A hash comparison of the two installers' `resources\mpv` showed heavy MSYS2 package drift. Running each build's `mpv.exe` with the daemon's exact argv timed the pipe directly.
+- **Unpack an old installer from its CI zip with 7-Zip:** `7z x setup.exe '$PLUGINSDIR\app-64.7z'`, then `7z x app-64.7z 'resources\mpv\*'`.
+- **Run an old build's daemon safely by pointing it at a throwaway state dir.** On Windows, `_state_dir()` follows `LOCALAPPDATA`, so setting it to a scratch folder (plus `KAMP_MPV_BIN`) keeps the daemon away from the real `library.db` (the KAMP-737 lesson).
+- **A first-ever load of an unsigned mpv bundle took 2.66 s to open the pipe; later loads took 0.06 s.** A fixed 5 s timeout leaves too little margin for that one-time cost. `_wait_for_ipc` now keeps waiting while mpv is alive (warning at 5 s, giving up at 30 s), and fails at once if mpv has exited.
+- **Startup failures exit with a code, not a traceback.** `MpvStartError` makes the daemon exit with code 78 (`EXIT_MPV_START`) and print one `KAMP_FATAL mpv_start:` line. Electron parses that on `'close'`, not `'exit'`, because `'exit'` can fire before stderr has drained. A new fatal-at-startup failure should follow the same pattern rather than let the exception escape `_cmd_daemon`.
+
 ## Verifying packaged Windows behavior without a clean machine
 
 Windows Sandbox is the ideal clean-Windows sim but requires Win11 Pro/Enterprise/Education — **not available on Win11 Home**. On Home, the cheapest realistic substitute for testing `process.resourcesPath`-style code paths is to strip Node (or whatever bundled binary is being tested) from `$env:PATH` in the shell you launch the app from, then run the installed `.exe` from that same shell:

@@ -682,21 +682,16 @@ class _UnixSocketTransport(_IPCTransport):
     def open(
         self, timeout: float, proc: subprocess.Popen[bytes]
     ) -> None:  # pragma: no cover
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if Path(self._sock_path).exists():
-                break
-            time.sleep(0.05)
-        else:
-            detail = ""
-            if proc.poll() is not None and proc.stderr is not None:
-                stderr_bytes = proc.stderr.read()
-                if stderr_bytes:
-                    detail = f": {stderr_bytes.decode(errors='replace').strip()}"
-            raise RuntimeError(
-                f"mpv IPC socket did not appear at {self._sock_path} "
-                f"within {timeout}s{detail}."
-            )
+        _wait_for_ipc(
+            lambda: (
+                None
+                if Path(self._sock_path).exists()
+                else f"no socket at {self._sock_path}"
+            ),
+            proc,
+            what="socket",
+            hard=timeout,
+        )
         # AF_UNIX exists on POSIX; the typeshed stub elides it on Windows.
         # _UnixSocketTransport is only constructed off Windows (see
         # _make_ipc_transport) so the lookup is runtime-safe.
@@ -803,9 +798,7 @@ class _WindowsNamedPipeTransport(_IPCTransport):
 
         _winapi: Any = _winapi_mod
 
-        deadline = time.monotonic() + timeout
-        last_err: OSError | None = None
-        while time.monotonic() < deadline:
+        def probe() -> str | None:
             try:
                 handle = _winapi.CreateFile(
                     self._pipe_name,
@@ -818,21 +811,15 @@ class _WindowsNamedPipeTransport(_IPCTransport):
                 )
             except FileNotFoundError as exc:
                 # mpv has not called CreateNamedPipe yet — retry.
-                last_err = exc
-                time.sleep(0.05)
-                continue
+                return f"{self._pipe_name}: {exc!r}"
             except OSError as exc:
                 if getattr(exc, "winerror", None) == self._ERROR_PIPE_BUSY:
-                    last_err = exc
-                    time.sleep(0.05)
-                    continue
+                    return f"{self._pipe_name}: {exc!r}"
                 raise
             self._conn = PipeConnection(handle)
-            return
-        raise RuntimeError(
-            f"mpv IPC pipe at {self._pipe_name} did not become connectable "
-            f"within {timeout}s ({_describe_mpv_exit(proc)}): {last_err!r}"
-        )
+            return None
+
+        _wait_for_ipc(probe, proc, what="pipe", hard=timeout)
 
     def sendall(self, data: bytes) -> None:  # pragma: no cover
         # Snapshot _conn under the write lock so a concurrent close() that
@@ -1064,6 +1051,74 @@ def _describe_mpv_exit(proc: subprocess.Popen[bytes]) -> str:
     return f"{detail}, no stderr"
 
 
+class MpvStartError(RuntimeError):
+    """mpv could not be started or never opened its IPC endpoint.
+
+    A RuntimeError subclass so existing ``except RuntimeError`` callers keep
+    working; the daemon catches this type specifically to exit cleanly with a
+    readable message instead of a frozen-app traceback dialog (KAMP-788).
+    """
+
+
+# How long startup waits for mpv's IPC endpoint (KAMP-788). A fixed 5 s killed
+# the Windows daemon on every launch of one build while mpv was still alive;
+# a first load of a fresh, unsigned mpv bundle was measured at 2.66 s on an
+# idle machine, and app launch adds contention. So: keep waiting while mpv is
+# alive, warn once at the soft limit, give up only at the hard cap. A dead mpv
+# fails immediately — waiting longer cannot help it.
+_IPC_SOFT_SECS = 5.0
+_IPC_HARD_SECS = 30.0
+_IPC_POLL_SECS = 0.05
+
+
+def _wait_for_ipc(
+    probe: Callable[[], str | None],
+    proc: subprocess.Popen[bytes],
+    *,
+    what: str,
+    soft: float = _IPC_SOFT_SECS,
+    hard: float = _IPC_HARD_SECS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> float:
+    """Poll *probe* until mpv's IPC endpoint is connectable; return the wait.
+
+    *probe* returns None once connected, or a short reason it is not yet
+    (kept for the error message). Shared by both transports so the macOS
+    socket and the Windows pipe cannot drift apart (the KAMP-436 shape).
+    """
+    start = clock()
+    warned = False
+    while True:
+        reason = probe()
+        if reason is None:
+            return clock() - start
+        # Check the process only on the failure path: _describe_mpv_exit reads
+        # stderr, which would block on a live process.
+        if proc.poll() is not None:
+            raise MpvStartError(
+                f"mpv exited before its IPC {what} appeared "
+                f"({_describe_mpv_exit(proc)}): {reason}"
+            )
+        elapsed = clock() - start
+        if elapsed >= hard:
+            raise MpvStartError(
+                f"mpv IPC {what} did not become connectable within {hard:.0f}s "
+                f"({_describe_mpv_exit(proc)}): {reason}"
+            )
+        if not warned and elapsed >= soft:
+            warned = True
+            logger.warning(
+                "mpv IPC %s not ready after %.0fs; mpv is still running "
+                "(pid %s), waiting up to %.0fs",
+                what,
+                soft,
+                proc.pid,
+                hard,
+            )
+        sleep(_IPC_POLL_SECS)
+
+
 # Lua script that drives click-free pause/stop/resume fades inside mpv's event loop.
 # See kamp_core/kamp_fade.lua for implementation and rationale.
 _FADE_SCRIPT = Path(__file__).parent / "kamp_fade.lua"
@@ -1244,7 +1299,21 @@ class MpvPlaybackEngine:
             else []
         )
 
-        self._proc = subprocess.Popen(
+        try:
+            self._proc = self._spawn_mpv(metering_args, creationflags)
+        except OSError as exc:
+            # A missing or blocked mpv.exe raises here, before any IPC wait;
+            # without this it escaped as a bare traceback too (KAMP-788).
+            raise MpvStartError(
+                f"could not launch mpv at '{self._mpv_bin}': {exc}"
+            ) from exc
+        self._assign_to_job()
+        self._connect_ipc()
+
+    def _spawn_mpv(
+        self, metering_args: list[str], creationflags: int
+    ) -> subprocess.Popen[bytes]:  # pragma: no cover
+        return subprocess.Popen(
             [
                 self._mpv_bin,
                 # MUST stay first: mpv resolves config loading in a pre-parse pass,
@@ -1310,6 +1379,8 @@ class MpvPlaybackEngine:
             creationflags=creationflags,
         )
 
+    def _assign_to_job(self) -> None:  # pragma: no cover
+        assert self._proc is not None
         if self._job is not None:
             try:
                 # Popen._handle is the Win32 process HANDLE; underscore-prefixed
@@ -1322,14 +1393,20 @@ class MpvPlaybackEngine:
                     exc,
                 )
 
+    def _connect_ipc(self) -> None:  # pragma: no cover
+        assert self._proc is not None
+        started = time.monotonic()
         try:
-            self._ipc.open(timeout=5.0, proc=self._proc)
+            self._ipc.open(timeout=_IPC_HARD_SECS, proc=self._proc)
         except RuntimeError as exc:
             # Re-raise with the binary path so PATH/installation issues are
             # obvious in logs (the transport doesn't know which mpv we asked for).
-            raise RuntimeError(
+            raise MpvStartError(
                 f"{exc} Is '{self._mpv_bin}' installed and on PATH?"
             ) from None
+        # Logged on every start so a slow or failing launch leaves timing data
+        # in daemon.log; KAMP-788 had none to diagnose from.
+        logger.info("mpv IPC ready after %.2fs", time.monotonic() - started)
         self._observe_properties()
         self._reader_thread = threading.Thread(
             target=self._read_loop, daemon=True, name="mpv-reader"
@@ -1571,8 +1648,10 @@ class MpvPlaybackEngine:
         """mpv's process id, or None before it spawns.
 
         Read each tick by the diagnostics sampler (KAMP-716) rather than
-        captured once, because mpv is started lazily and respawned after a
-        crash — a stored pid would go stale. Deliberately a read-only property
+        captured once. Today mpv is spawned once, from the constructor, and
+        never respawned (KAMP-788 checked this: it is why the long IPC wait
+        can only delay startup), but a stored pid would go stale the moment
+        crash recovery is added. Deliberately a read-only property
         and not a spawn callback: a callback is the shape that silently
         no-ops when a wrapper forgets to forward it (see the KAMP-436 lesson).
         """

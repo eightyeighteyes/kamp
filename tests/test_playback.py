@@ -2961,3 +2961,89 @@ class TestDescribeMpvExit:
     def test_exited_without_stderr_says_so(self) -> None:
         detail = playback_module._describe_mpv_exit(self._proc(0))
         assert "no stderr" in detail
+
+
+class _FakeClock:
+    """Monotonic clock that only moves when the policy sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, secs: float) -> None:
+        self.sleeps.append(secs)
+        self.now += secs
+
+
+class TestWaitForIpc:
+    """How long startup waits for mpv's IPC endpoint (KAMP-788).
+
+    A fixed 5 s deadline killed the daemon on every launch of one Windows
+    build while mpv was still alive. The policy keeps waiting while mpv runs
+    (warning once at the soft limit), fails at once if mpv has exited, and
+    gives up only at the hard cap.
+    """
+
+    def _proc(self, returncode: int | None = None, stderr: bytes = b"") -> MagicMock:
+        proc = MagicMock()
+        proc.poll.return_value = returncode
+        proc.pid = 4242
+        proc.stderr = io.BytesIO(stderr)
+        return proc
+
+    def _wait(self, probe: object, proc: MagicMock, clock: _FakeClock) -> float:
+        return playback_module._wait_for_ipc(
+            probe,  # type: ignore[arg-type]
+            proc,
+            what="pipe",
+            soft=5.0,
+            hard=30.0,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+    def test_ready_immediately_returns_without_sleeping(self) -> None:
+        clock = _FakeClock()
+        elapsed = self._wait(lambda: None, self._proc(), clock)
+        assert elapsed == 0.0
+        assert clock.sleeps == []
+
+    def test_keeps_waiting_past_the_soft_limit_while_mpv_is_alive(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        clock = _FakeClock()
+        # The endpoint appears at 7 s: past the old 5 s deadline.
+        probe = lambda: None if clock.now >= 7.0 else "not there yet"  # noqa: E731
+        with caplog.at_level(logging.WARNING, logger="kamp_core.playback"):
+            elapsed = self._wait(probe, self._proc(), clock)
+        assert 7.0 <= elapsed < 7.5
+        slow = [r for r in caplog.records if "still running" in r.getMessage()]
+        assert len(slow) == 1, "warn exactly once at the soft limit, not per poll"
+        assert "4242" in slow[0].getMessage()
+
+    def test_fails_at_once_when_mpv_has_exited(self) -> None:
+        clock = _FakeClock()
+        proc = self._proc(returncode=1, stderr=b"Error parsing option\n")
+        with pytest.raises(playback_module.MpvStartError) as exc:
+            self._wait(lambda: "not there yet", proc, clock)
+        # No waiting out the soft limit for a process that is already dead.
+        assert clock.now < 1.0
+        assert "exited with code 1" in str(exc.value)
+        assert "Error parsing option" in str(exc.value)
+
+    def test_gives_up_at_the_hard_cap_naming_the_last_error(self) -> None:
+        clock = _FakeClock()
+        with pytest.raises(playback_module.MpvStartError) as exc:
+            self._wait(lambda: "FileNotFoundError(2)", self._proc(), clock)
+        assert 30.0 <= clock.now < 30.5
+        message = str(exc.value)
+        assert "30" in message
+        assert "still running" in message
+        assert "FileNotFoundError(2)" in message
+
+    def test_start_error_is_a_runtime_error(self) -> None:
+        # Existing callers and tests catch RuntimeError; keep that contract.
+        assert issubclass(playback_module.MpvStartError, RuntimeError)

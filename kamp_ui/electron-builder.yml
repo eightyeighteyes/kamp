@@ -63,11 +63,28 @@ win:
       to: mpv
       filter:
         - '**/*'
+        # mpv.com is the console-subsystem twin of mpv.exe, staged only so
+        # build_mpv_windows.ps1 can smoke-test `--version` (mpv.exe prints
+        # nothing). Nothing spawns it at runtime, and electron-builder signs
+        # only .exe by default, so shipping it would ship an unsigned binary
+        # (KAMP-787).
+        - '!mpv.com'
     # Rust SMTC helper — Windows analog of the macOS Swift now-playing-helper.
     # Owns SystemMediaTransportControls so media keys route to Kamp and the
     # Action Center Now Playing widget shows the current track (KAMP-56).
-    - from: resources/now-playing-helper.exe
-      to: now-playing-helper.exe
+    #
+    # KAMP-787: this MUST stay a directory-form entry. electron-builder signs
+    # extraResources only through the transformer it hands to copyDir; a
+    # single-file entry (`from: resources/now-playing-helper.exe`) is copied
+    # with copyOrLinkFile and never signed, and `signExts` cannot help because
+    # that branch never consults it. Unsigned, Smart App Control blocks the
+    # helper. The filter copies only this file to resources\ (`to: .`), so the
+    # runtime path is unchanged and the kamp/mpv/npm trees are pruned, not
+    # re-copied.
+    - from: resources
+      to: .
+      filter:
+        - now-playing-helper.exe
     # Bundled Node + npm — required for community-extension install where
     # the user may have no Node.js on their machine.
     - from: resources/node.exe

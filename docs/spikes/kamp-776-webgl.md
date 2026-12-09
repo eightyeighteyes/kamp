@@ -70,7 +70,7 @@ Method:
 - `__kampGL.cycle(500)` restored Borealis in place, at a full 30 fps afterwards: **pass**.
 - `__kampGL.lose()` swapped to the static gradient after 2056 ms: **pass**.
 - With `KAMP_DISABLE_GPU=1`, Borealis and Chapel mounted the static gradient: **pass**. Bokeh is Canvas 2D, so it still draws, rendered in software. It cost about 1% of the machine's CPU (0.3 of a core, 30 fps), so it needs no GPU gate now that its blur is baked (KAMP-777).
-- Theme switching (the KAMP-631 seam and black-flash check) is a visual check. See the KAMP-778 ticket for the result.
+- Switching between non-default themes showed no seam and no black flash (the KAMP-631 check, by eye): **pass**.
 
 ## Answers to the ticket's questions
 

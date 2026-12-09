@@ -114,7 +114,7 @@ if (process.env.KAMP_DISABLE_GPU === '1') app.disableHardwareAcceleration()
 //
 // Both speak the same newline-delimited JSON protocol over stdin/stdout so
 // the relay code below is platform-agnostic. Electron sends a 30s heartbeat
-// ping so the helper can detect a deadlocked pump and self-exit.
+// ping; the Windows helper self-exits if Electron stops pinging for >90s.
 
 let _helper: ChildProcess | null = null
 let _heartbeatInterval: NodeJS.Timeout | null = null

@@ -24,10 +24,10 @@
 // on the stderr fd).  Useful for confirming SMTC vs mpv keypath after rollout.
 
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -44,6 +44,7 @@ use windows::Storage::Streams::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::ExitProcess;
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows::Win32::System::WinRT::{
     ISystemMediaTransportControlsInterop, RoInitialize, RO_INIT_SINGLETHREADED,
 };
@@ -111,35 +112,92 @@ const WM_APP_COMMAND: u32 = WM_APP + 1;
 // Heartbeat watchdog
 // ---------------------------------------------------------------------------
 //
-// Defense against a deadlocked message pump.  Electron sends {"cmd":"ping"}
-// every 30s; if no command arrives for >90s, we ExitProcess(2) so Electron's
-// spawn `on('exit')` fires and the user at least sees a clean death rather
-// than silently-broken media keys.
+// Exits the helper if Electron is alive but has stopped talking to it.
+// Electron sends {"cmd":"ping"} every 30s; if no command arrives for >90s, we
+// ExitProcess(2). (record_input runs on the stdin thread, so this does NOT
+// detect a deadlocked UI pump. Electron dying closes stdin, and that path
+// exits through WM_QUIT below.)
+//
+// The clock must exclude time the machine spends asleep (KAMP-786). This used
+// wall-clock SystemTime, which jumps forward by the whole sleep, so the first
+// tick after every wake exited the helper before Electron's next ping. That
+// ping then wrote into the dead pipe and Electron raised a "write EOF" dialog,
+// and media keys stayed dead for the session. QueryUnbiasedInterruptTime
+// excludes sleep and hibernate, and ignores NTP or manual clock changes.
 
-static LAST_INPUT_EPOCH: AtomicI64 = AtomicI64::new(0);
-const HEARTBEAT_TIMEOUT_SECS: i64 = 90;
+static LAST_INPUT_100NS: AtomicU64 = AtomicU64::new(0);
+const HEARTBEAT_TIMEOUT_100NS: u64 = 90 * 10_000_000;
 
-fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+/// Unbiased interrupt time in 100ns units: monotonic, excludes suspend.
+fn now_unbiased_100ns() -> u64 {
+    let mut t: u64 = 0;
+    // Cannot fail on any supported Windows; on failure `t` stays 0, which can
+    // only make the heartbeat look fresh, never stale.
+    let _ = unsafe { QueryUnbiasedInterruptTime(&mut t) };
+    t
+}
+
+/// Pure so it can be tested without Win32. `saturating_sub` keeps a `now`
+/// read before a concurrent `record_input` store from underflowing into a
+/// huge gap.
+fn heartbeat_stale(now_100ns: u64, last_input_100ns: u64) -> bool {
+    now_100ns.saturating_sub(last_input_100ns) > HEARTBEAT_TIMEOUT_100NS
 }
 
 fn record_input() {
-    LAST_INPUT_EPOCH.store(now_epoch(), Ordering::Relaxed);
+    LAST_INPUT_100NS.store(now_unbiased_100ns(), Ordering::Relaxed);
 }
 
 fn start_heartbeat_watchdog() {
     record_input();
     thread::spawn(|| loop {
         thread::sleep(Duration::from_secs(5));
-        let last = LAST_INPUT_EPOCH.load(Ordering::Relaxed);
-        if now_epoch() - last > HEARTBEAT_TIMEOUT_SECS {
+        let last = LAST_INPUT_100NS.load(Ordering::Relaxed);
+        if heartbeat_stale(now_unbiased_100ns(), last) {
             eprintln!("[now-playing-helper] heartbeat stale; exiting");
             unsafe { ExitProcess(2) };
         }
     });
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    const SEC: u64 = 10_000_000;
+
+    #[test]
+    fn fresh_input_is_not_stale() {
+        assert!(!heartbeat_stale(1_000 * SEC, 1_000 * SEC));
+        assert!(!heartbeat_stale(1_030 * SEC, 1_000 * SEC));
+    }
+
+    #[test]
+    fn the_timeout_boundary_is_exclusive() {
+        assert!(!heartbeat_stale(1_090 * SEC, 1_000 * SEC));
+        assert!(heartbeat_stale(1_090 * SEC + 1, 1_000 * SEC));
+    }
+
+    #[test]
+    fn no_pings_for_more_than_90s_is_stale() {
+        assert!(heartbeat_stale(1_200 * SEC, 1_000 * SEC));
+    }
+
+    #[test]
+    fn input_newer_than_now_is_not_stale() {
+        // The watchdog reads `now` and then loads `last`; a ping can land in
+        // between, making `last` newer than `now`.
+        assert!(!heartbeat_stale(1_000 * SEC, 1_000 * SEC + 1));
+    }
+
+    #[test]
+    fn the_unbiased_clock_moves_forward() {
+        let a = now_unbiased_100ns();
+        thread::sleep(Duration::from_millis(50));
+        let b = now_unbiased_100ns();
+        assert!(a > 0, "QueryUnbiasedInterruptTime returned 0");
+        assert!(b > a, "unbiased clock did not advance: {a} -> {b}");
+    }
 }
 
 // ---------------------------------------------------------------------------

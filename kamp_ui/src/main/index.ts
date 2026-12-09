@@ -24,6 +24,7 @@ import { discoverExtensions, installExtension, uninstallExtension } from './exte
 import { readManifest } from './communityManifest'
 import { describeLoginCompleteFailure } from './bandcampLoginError'
 import { appendStderrTail, describeDaemonExit } from './daemonFatal'
+import { guardHelperProcess } from './helperPipe'
 import { shouldInjectKampToken } from './kampTokenScope'
 import type { FrameIds } from './kampTokenScope'
 import {
@@ -310,27 +311,36 @@ function startNowPlayingHelper(): void {
     console.warn('[kamp] now-playing-helper binary not found — media keys disabled')
     return
   }
-  _helper = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-  // Tee the helper's stderr to a per-launch log file so packaged installs
-  // (no visible stderr) remain debuggable. Truncate on every spawn.
-  try {
-    const logPath = helperLogPath()
-    mkdirSync(dirname(logPath), { recursive: true })
-    const logStream = createWriteStream(logPath, { flags: 'w' })
-    _helper.stderr?.pipe(logStream)
-  } catch (e) {
-    console.warn('[kamp] could not open helper log:', e)
-  }
-  _helper.on('exit', () => {
+  const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  _helper = child
+  // A dead helper stays down for the session (KAMP-786 decision). Every
+  // listener closes over the local `child`, not `_helper`: stopNowPlayingHelper
+  // nulls the global before the final write's error arrives.
+  guardHelperProcess(child, (reason) => {
+    console.warn(`[kamp] now-playing helper stopped: ${reason}`)
+    if (_helper !== child) return
     _helper = null
     if (_heartbeatInterval) {
       clearInterval(_heartbeatInterval)
       _heartbeatInterval = null
     }
   })
+  // Tee the helper's stderr to a per-launch log file so packaged installs
+  // (no visible stderr) remain debuggable. Truncate on every spawn.
+  try {
+    const logPath = helperLogPath()
+    mkdirSync(dirname(logPath), { recursive: true })
+    const logStream = createWriteStream(logPath, { flags: 'w' })
+    // Open failures (a locked file) arrive asynchronously, past the catch, and
+    // pipe() does not forward them: without this they are an uncaught dialog.
+    logStream.on('error', (e) => console.warn('[kamp] helper log write failed:', e))
+    child.stderr.pipe(logStream)
+  } catch (e) {
+    console.warn('[kamp] could not open helper log:', e)
+  }
 
   // Parse newline-delimited JSON events emitted by the helper to stdout.
-  const rl = createInterface({ input: _helper.stdout! })
+  const rl = createInterface({ input: child.stdout })
   rl.on('line', (line) => {
     try {
       const evt = JSON.parse(line) as { event: string }
@@ -498,6 +508,13 @@ async function startServer(): Promise<void> {
     if (!fatal) return
     dialog.showErrorBox(fatal.title, fatal.message)
     app.quit()
+  })
+  // A spawn failure emits 'error' and no 'exit'; unhandled, Electron shows it
+  // as an uncaught-exception dialog (KAMP-786). Its 'close' carries a negative
+  // errno, never EXIT_MPV_START, so describeDaemonExit stays silent for it.
+  serverProcess.on('error', (err) => {
+    console.error('[kamp daemon] failed to start:', err)
+    serverProcess = null
   })
 }
 

@@ -6,7 +6,7 @@
 
 **Follow-ups:**
 - KAMP-777: cut the GPU cost of Bokeh's blur.
-- KAMP-778: repeat these measurements on Windows (ANGLE/D3D11).
+- KAMP-778: repeat these measurements on Windows (ANGLE/D3D11). Done, see "Windows (KAMP-778)" below.
 - KAMP-779: keep Bokeh consistently populated. It sometimes read as blank during testing, most visibly with art missing.
 
 ## Measurements
@@ -34,6 +34,43 @@ All runs used:
   - So WebGL itself isn't expensive. A shader costs exactly what its per-pixel work multiplied by its draw rate costs, which makes it budgetable.
 - **Thalassa at quarter resolution looks acceptable.** The user checked it by eye. At that setting it costs about what Bokeh's orbs cost without the blur, and roughly 4× less than Bokeh as shipped.
 - **Bokeh's cost is almost all the CSS blur**: about 50 of its 65 points. This is separate from WebGL and is what KAMP-777 targets.
+
+## Windows (KAMP-778)
+
+Measured on 2026-12-09, on a desktop with a Ryzen 9 3950X and a **discrete** Radeon RX 480. WebGL runs on `ANGLE (AMD, Radeon (TM) RX 480 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)`. Thalassa only exists on the spike branch, so the shipped backgrounds on main stand in for it. Borealis's `scale` and `fps` knobs repeat the linearity check.
+
+Method:
+- `scripts/drive_gpu_measure.mjs` drives the app over the DevTools Protocol. Each variant switches the background, applies `__kampGL.tune()`, settles for 8 s, then runs `scripts/sample_gpu_windows.ps1` for 60 × 1 s samples.
+- Conditions: the `npm start` production build, 60 Hz, DPR 1, a 1777×1031 window, music playing, art hidden unless noted.
+- `total3d` is the busiest 3D engine on Kamp's adapter, which matches Task Manager's 3D graph and is the figure comparable to the Mac's GPU busy. `kamp3d` and `dwm3d` split it between Kamp's processes and the desktop compositor. `kampCpu` is a share of all 32 logical cores.
+
+| Variant | total3d | kamp3d | dwm3d | kampCpu |
+|---|---|---|---|---|
+| None | 1.28% ± 2.38 | 0.55 | 0.49 | 0.79 |
+| `__kampGL.reference()` (flat fill, 30 fps) | 2.80% ± 0.12 | 1.20 | 1.59 | 0.37 |
+| Bokeh (0.25, 30 fps) | 2.84% ± 0.10 | 1.24 | 1.59 | 0.44 |
+| Bokeh, `blur: 0` | 2.83% ± 0.10 | 1.23 | 1.58 | 0.37 |
+| Borealis (0.25, 30 fps) | 3.01% ± 0.11 | 1.41 | 1.59 | 0.36 |
+| Borealis, art shown | 3.54% ± 0.10 | 1.93 | 1.61 | 0.49 |
+| Borealis, scale 0.125 | 2.91% ± 0.09 | 1.30 | 1.60 | 0.38 |
+| Borealis, 15 fps | 1.83% ± 0.10 | 0.88 | 0.93 | 0.31 |
+| Chapel (0.33, 15 fps) | 1.88% ± 0.36 | 0.88 | 0.91 | 0.32 |
+| Halation (0.5, 20 fps) | 2.41% ± 0.38 | 1.15 | 1.21 | 0.55 |
+| Tannhäuser (0.33, 20 fps) | 2.42% ± 0.17 | 1.25 | 1.16 | 0.37 |
+| Castalia (Canvas 2D, 0.75, 20 fps) | 2.36% ± 0.47 | 1.12 | 1.08 | 0.65 |
+
+**Findings:**
+- **Every background costs under 2.5 points over None on this GPU**, far inside the ~20% budget. A discrete GPU can't confirm or refine an integrated-GPU budget, so the Intel Mac stays the binding reference. An Intel-iGPU Windows laptop is still unmeasured.
+- **Here the cost is per frame, not per pixel.** The flat reference fill already costs 2.80%. Borealis's real shading adds only about 0.2 points on top. A quarter of its pixels saves 0.1 points, but halving its frame rate saves 1.2, and that saving splits about evenly between Kamp's GPU process and DWM. The total follows the frame cap: about 1.8% at 15 fps, 2.4% at 20 fps and 2.8–3.0% at 30 fps. On the Mac's iGPU, per-pixel work dominated and per-frame overhead didn't show. On a fast GPU it's the other way round.
+- **So the frame cap is the lever that works on both platforms.** That is the order TUNING.md already gives (`fps` first, then `scale`), and Windows doesn't need a budget of its own.
+- **Showing the art adds about half a point** (3.54% against 3.01%), from compositing the art layer at the background's frame rate.
+- Chapel and Castalia drew slightly under their caps (13.9 against 15 fps, 17.2 against 20). Every other variant held its cap.
+
+**Behaviour on Windows (ANGLE/D3D11):**
+- `__kampGL.cycle(500)` restored Borealis in place, at a full 30 fps afterwards: **pass**.
+- `__kampGL.lose()` swapped to the static gradient after 2056 ms: **pass**.
+- With `KAMP_DISABLE_GPU=1`, Borealis and Chapel mounted the static gradient: **pass**. Bokeh is Canvas 2D, so it still draws, rendered in software. It cost about 1% of the machine's CPU (0.3 of a core, 30 fps), so it needs no GPU gate now that its blur is baked (KAMP-777).
+- Switching between non-default themes showed no seam and no black flash (the KAMP-631 check, by eye): **pass**.
 
 ## Answers to the ticket's questions
 
@@ -65,7 +102,7 @@ All runs used:
 ## Recommendation
 
 1. **Adopt WebGL for per-pixel backgrounds**: Solaris, Thalassa, Arrakis, Ubik, and Borealis as a shader.
-2. **Make the budget part of the contract.** Each shader background states its resolution scale and frame cap, and is measured with the method above against a GPU-busy target on the Intel integrated GPU. Start at ≤ ~20% (the quarter-resolution Thalassa result) and refine it once KAMP-778 brings in the Windows numbers.
+2. **Make the budget part of the contract.** Each shader background states its resolution scale and frame cap, and is measured with the method above against a GPU-busy target on the Intel integrated GPU. Start at ≤ ~20% (the quarter-resolution Thalassa result). KAMP-778 found no reason to change it for Windows: on a discrete GPU every background is under 4% total, and the cost there is per frame, not per pixel.
    - Because cost is linear, the budget can be reached with resolution, frame rate or shader complexity.
    - Slow, soft backgrounds should default to ¼ resolution.
 3. **Extract the spike's pieces into a shared WebGL engine base**: `glQuad`, context-loss handling with a timed fallback, the opaque-bg repaint rules, palette packing and the level follower. Each background then supplies only a shader and its uniforms.

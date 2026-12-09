@@ -6185,6 +6185,42 @@ class TestResolveLookaheadUri:
             == "https://cdn.example.com/fresh.mp3"
         )
 
+    def test_downloaded_next_track_transitions_gaplessly(self, tmp_path: Path) -> None:
+        """End to end through the engine: the regression in KAMP-790.
+
+        The daemon's old prefetch only armed slot 1 for an https:// result, so
+        this local path was dropped, slot 1 stayed empty, and EOF reported
+        had_lookahead=False (mpv idle, cold engine.play(), ~0.9 s gap).
+        """
+        from unittest.mock import patch as _patch
+
+        from kamp_core.playback import MpvPlaybackEngine
+        from kamp_core.server import resolve_lookahead_uri
+
+        idx, tid, local = _collapsed_track_index(tmp_path)
+        with _patch("kamp_core.playback.MpvPlaybackEngine._start_mpv"):
+            engine = MpvPlaybackEngine()
+        send = MagicMock(return_value=None)
+        engine._send_command = send  # type: ignore[method-assign]
+
+        def _resolve(track: Track) -> None:  # the daemon runs this on a thread
+            uri = resolve_lookahead_uri(track, idx, None)
+            if uri is not None and track.id is not None:
+                engine.preload_next_url(uri, track.id)
+
+        engine.on_remote_lookahead = _resolve
+        ended: list[bool] = []
+        engine.on_track_end = ended.append
+        try:
+            engine.preload_next(_stale_remote_snapshot(tid))
+            send.assert_called_once_with("loadfile", local, "append")
+            assert engine.has_lookahead
+
+            engine._handle_event({"event": "end-file", "reason": "eof"})
+            assert ended == [True]  # gapless: the daemon skips engine.play()
+        finally:
+            idx.close()
+
 
 # ---------------------------------------------------------------------------
 # Art endpoint guards for remote tracks

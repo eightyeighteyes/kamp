@@ -6,6 +6,7 @@ import io
 import subprocess
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
@@ -2493,6 +2494,93 @@ class TestMpvPlaybackEngine:
         send.assert_called_once_with("playlist-remove", 1)
         assert engine._lookahead_url is None
         assert engine._lookahead_id is None
+
+    # ------------------------------------------------------------------
+    # on_remote_lookahead: one resolver hook for every preload_next site
+    # (KAMP-790). The queue-edit endpoints call preload_next directly, so
+    # the engine, not file-loaded, has to ask for the remote resolve.
+    # ------------------------------------------------------------------
+
+    def test_remote_lookahead_hook_fires_for_new_remote_track(self) -> None:
+        engine, _ = _make_engine()
+        hook = MagicMock()
+        engine.on_remote_lookahead = hook
+        remote = _remote_track()
+        engine.preload_next(remote)
+        hook.assert_called_once_with(remote)
+
+    def test_remote_lookahead_hook_not_refired_for_same_track(self) -> None:
+        """A queue edit that leaves the next track alone must not re-resolve it."""
+        engine, _ = _make_engine()
+        hook = MagicMock()
+        engine.on_remote_lookahead = hook
+        remote = _remote_track()
+        engine.preload_next(remote)
+        engine.preload_next(remote)
+        assert hook.call_count == 1
+
+    def test_remote_lookahead_hook_not_fired_for_local_track(self) -> None:
+        engine, _ = _make_engine()
+        hook = MagicMock()
+        engine.on_remote_lookahead = hook
+        engine.preload_next(_track(2))
+        hook.assert_not_called()
+
+    def test_remote_lookahead_hook_runs_without_engine_lock(self) -> None:
+        """A synchronous hook that arms the slot must not deadlock on _lock."""
+        engine, send = _make_engine()
+        remote = _remote_track()
+
+        def _resolve(track: Track) -> None:
+            assert track.id is not None
+            engine.preload_next_url("/music/downloaded.flac", track.id)
+
+        engine.on_remote_lookahead = _resolve
+        done = threading.Event()
+        threading.Thread(
+            target=lambda: (engine.preload_next(remote), done.set()), daemon=True
+        ).start()
+        assert done.wait(2.0), "preload_next deadlocked calling the hook"
+        send.assert_called_once_with("loadfile", "/music/downloaded.flac", "append")
+        assert engine.has_lookahead
+
+    def test_retry_refires_hook_when_slot_still_empty(self) -> None:
+        """file-loaded retries a failed resolve (e.g. at restore, before the
+        proxy relay is up), as the old per-file-loaded spawn did."""
+        engine, _ = _make_engine()
+        hook = MagicMock()
+        engine.on_remote_lookahead = hook
+        remote = _remote_track()
+        engine.preload_next(remote)  # resolve failed: slot stays empty
+        engine.preload_next(remote, retry=True)
+        assert hook.call_count == 2
+
+    def test_retry_is_noop_once_slot_is_armed(self) -> None:
+        engine, send = _make_engine()
+        hook = MagicMock()
+        engine.on_remote_lookahead = hook
+        remote = _remote_track()
+        engine.preload_next(remote)
+        engine.preload_next_url("https://cdn.example.com/a.mp3", remote.id)
+        send.reset_mock()
+        engine.preload_next(remote, retry=True)
+        assert hook.call_count == 1
+        send.assert_not_called()
+
+    def test_same_track_fresh_local_snapshot_keeps_armed_slot(self) -> None:
+        """A fresh (non-remote) snapshot of the track already in slot 1 must not
+        remove and re-append it: inside the guard window the re-append is
+        skipped, and gapless would be lost."""
+        engine, send = _make_engine()
+        stale = _remote_track()
+        engine.preload_next(stale)
+        engine.preload_next_url("/music/downloaded.flac", stale.id)
+        send.reset_mock()
+        fresh = _track(2)
+        fresh.id = stale.id
+        engine.preload_next(fresh)
+        send.assert_not_called()
+        assert engine.has_lookahead
 
     def test_preload_next_url_sends_loadfile_append(self) -> None:
         """preload_next_url must call loadfile append with the CDN URL."""

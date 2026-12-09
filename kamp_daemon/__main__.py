@@ -26,7 +26,10 @@ from pathlib import Path
 import musicbrainzngs
 
 if TYPE_CHECKING:
+    import logging.handlers
+
     from kamp_core.library import LibraryIndex
+    from kamp_core.playback import MpvPlaybackEngine
 
 from .config import (
     Config,
@@ -844,6 +847,8 @@ def _cmd_daemon(
     from kamp_daemon.tagger import lookup_release_by_mbid, search_release_candidates
 
     _logger = logging.getLogger(__name__)
+    # First, so everything below (including an mpv start failure) is persisted.
+    _add_daemon_log_file(_state_dir())
 
     # KAMP-680: start allocation tracking before ANY startup work — the index
     # opens below and the library scan follows, and the burst being attributed
@@ -946,7 +951,7 @@ def _cmd_daemon(
 
     # Resolve the full mpv path before creating the engine so the Electron-spawned
     # daemon (which may run with a stale PATH) can find the Homebrew binary.
-    engine = MpvPlaybackEngine(mpv_bin=_resolve_mpv_binary())
+    engine = _start_playback_engine(_resolve_mpv_binary())
     queue: PlaybackQueue = PlaybackQueue()
 
     # KAMP-716: opt-in RSS sampling (KAMP_DIAGNOSTICS=1), the prerequisite for
@@ -2184,6 +2189,74 @@ def _cmd_daemon_signal(sig: int, action: str) -> None:
         _PID_PATH.unlink(missing_ok=True)
         sys.exit(1)
     print(f"Daemon pipeline {action}d.")
+
+
+# Exit code for "mpv could not start" (KAMP-788). Electron's startServer maps
+# it to a readable error dialog; kamp_ui/src/main/daemonFatal.ts mirrors it.
+# 78 is sysexits' EX_CONFIG and collides with nothing the daemon or taskkill
+# (exit 1) produces.
+EXIT_MPV_START = 78
+
+
+def _start_playback_engine(mpv_bin: str) -> "MpvPlaybackEngine":
+    """Build the playback engine, or exit cleanly if mpv cannot start.
+
+    An MpvStartError used to escape _cmd_daemon, which in the frozen app
+    means PyInstaller's traceback dialog and an Electron that never learns
+    why (KAMP-788). Print one marker line for Electron's dialog and exit with
+    EXIT_MPV_START. SystemExit is safe here: no daemon thread has started yet
+    when the engine is built, so the interpreter cannot hang joining one.
+    """
+    from kamp_core.playback import MpvPlaybackEngine, MpvStartError
+
+    try:
+        return MpvPlaybackEngine(mpv_bin=mpv_bin)
+    except MpvStartError as exc:
+        logging.getLogger(__name__).error("Playback engine failed to start: %s", exc)
+        # One line: Electron reads the marker line by line.
+        detail = " ".join(str(exc).split())
+        print(f"KAMP_FATAL mpv_start: {detail}", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_MPV_START) from exc
+
+
+# A bounded, persisted copy of the daemon's log. Electron only echoes the
+# daemon's stderr to its own console, which a packaged app never shows, so the
+# KAMP-788 launches that failed left no evidence at all.
+_DAEMON_LOG_MAX_BYTES = 1024 * 1024
+_DAEMON_LOG_BACKUPS = 3
+
+
+def _add_daemon_log_file(
+    state_dir: Path,
+) -> "logging.handlers.RotatingFileHandler | None":
+    """Attach a rotating daemon.log under *state_dir*/logs to the root logger.
+
+    Best-effort: a state dir we cannot write must not stop the daemon.
+    """
+    import logging.handlers
+
+    try:
+        log_dir = state_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            log_dir / "daemon.log",
+            maxBytes=_DAEMON_LOG_MAX_BYTES,
+            backupCount=_DAEMON_LOG_BACKUPS,
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Could not open the daemon log file: %s", exc
+        )
+        return None
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    logging.getLogger().addHandler(handler)
+    return handler
 
 
 def _resolve_mpv_binary() -> str:

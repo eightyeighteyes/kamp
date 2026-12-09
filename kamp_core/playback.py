@@ -1648,8 +1648,10 @@ class MpvPlaybackEngine:
         """mpv's process id, or None before it spawns.
 
         Read each tick by the diagnostics sampler (KAMP-716) rather than
-        captured once, because mpv is started lazily and respawned after a
-        crash — a stored pid would go stale. Deliberately a read-only property
+        captured once. Today mpv is spawned once, from the constructor, and
+        never respawned (KAMP-788 checked this: it is why the long IPC wait
+        can only delay startup), but a stored pid would go stale the moment
+        crash recovery is added. Deliberately a read-only property
         and not a spawn callback: a callback is the shape that silently
         no-ops when a wrapper forgets to forward it (see the KAMP-436 lesson).
         """

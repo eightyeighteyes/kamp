@@ -842,7 +842,11 @@ def _cmd_daemon(
     from .discovery_preview import PreviewPlayer
     from .wishlist import WishlistWalker, mark_wishlisted_crate_items, write_wishlist
     from kamp_core.scrobbler import Scrobbler, authenticate as _lastfm_authenticate
-    from kamp_core.server import create_app, resolve_playback_uri
+    from kamp_core.server import (
+        create_app,
+        resolve_lookahead_uri,
+        resolve_playback_uri,
+    )
     from kamp_daemon.config import config_set as _config_set
     from kamp_daemon.tagger import lookup_release_by_mbid, search_release_candidates
 
@@ -1107,26 +1111,33 @@ def _cmd_daemon(
     engine.on_track_end = _on_track_end
 
     def _prefetch_remote_lookahead(nxt: Track) -> None:
-        """Resolve a CDN URL for *nxt* and wire it into mpv's slot-1 lookahead.
+        """Resolve *nxt*'s playable uri and wire it into mpv's slot-1 lookahead.
 
-        Runs on a daemon thread so the HTTP request (album page scrape) does not
-        block the mpv reader thread.  preload_next_url() rejects stale results
-        automatically if the queue has changed by the time the fetch completes.
+        The uri comes from the DB's preferred source: a CDN URL for a stream, or
+        the local path of a downloaded purchase whose queue snapshot is stale
+        (KAMP-790). preload_next_url() rejects stale results automatically if
+        the queue has changed by the time the resolve completes.
         """
-        url = resolve_playback_uri(nxt, index, _refresh_stream_url, _check_stream_url)
-        if url.startswith("https://"):
-            engine.preload_next_url(url, nxt.id)
+        uri = resolve_lookahead_uri(nxt, index, _refresh_stream_url, _check_stream_url)
+        if uri is not None and nxt.id is not None:
+            engine.preload_next_url(uri, nxt.id)
+
+    def _on_remote_lookahead(nxt: Track) -> None:
+        # The engine calls this from every preload_next site, including the
+        # mpv reader thread and API handlers. A refresh is an HTTP request, so
+        # resolve on a thread of its own.
+        threading.Thread(
+            target=_prefetch_remote_lookahead, args=(nxt,), daemon=True
+        ).start()
+
+    # Wired before the restore-path preload_next below so it fires there too.
+    engine.on_remote_lookahead = _on_remote_lookahead
 
     def _on_file_loaded() -> None:
         # Prime or refresh the gapless lookahead whenever a new file starts.
-        # For remote tracks, spawn a thread to resolve the CDN URL so the HTTP
-        # request doesn't block the mpv reader thread.
-        nxt = queue.peek_next()
-        engine.preload_next(nxt)
-        if nxt is not None and nxt.is_remote:
-            threading.Thread(
-                target=_prefetch_remote_lookahead, args=(nxt,), daemon=True
-            ).start()
+        # retry=True re-resolves a remote next-track whose earlier resolve left
+        # slot 1 empty (e.g. at restore, before the proxy relay was up).
+        engine.preload_next(queue.peek_next(), retry=True)
 
     engine.on_file_loaded = _on_file_loaded
 

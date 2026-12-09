@@ -23,6 +23,7 @@ import type { ThemeName } from '../shared/theme'
 import { discoverExtensions, installExtension, uninstallExtension } from './extensions'
 import { readManifest } from './communityManifest'
 import { describeLoginCompleteFailure } from './bandcampLoginError'
+import { appendStderrTail, describeDaemonExit } from './daemonFatal'
 import { shouldInjectKampToken } from './kampTokenScope'
 import type { FrameIds } from './kampTokenScope'
 import {
@@ -173,15 +174,19 @@ function findNowPlayingBinary(): string | null {
   return null
 }
 
+// The daemon's state dir (kamp_daemon/config.py _state_dir); also where the
+// auth token lives.
+function kampStateDir(): string {
+  return process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'kamp')
+    : join(homedir(), '.local', 'share', 'kamp')
+}
+
 // Per-launch helper log so a packaged install (no visible stderr) is still
 // observable. Truncates on every spawn — we only care about the most recent
-// run, not history. Path mirrors the auth token's data dir.
+// run, not history.
 function helperLogPath(): string {
-  const dir =
-    process.platform === 'win32'
-      ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'kamp')
-      : join(homedir(), '.local', 'share', 'kamp')
-  return join(dir, 'now-playing-helper.log')
+  return join(kampStateDir(), 'now-playing-helper.log')
 }
 
 function sendToHelper(msg: object): void {
@@ -381,6 +386,9 @@ function stopNowPlayingHelper(): void {
 // ---------------------------------------------------------------------------
 
 let serverProcess: ChildProcess | null = null
+// Set on 'before-quit': the daemon dying because we are shutting it down must
+// never raise the "couldn't start" dialog (KAMP-788).
+let appQuitting = false
 
 type KampInvocation = { command: string; args: string[] }
 
@@ -472,11 +480,24 @@ async function startServer(): Promise<void> {
     env: spawnEnv
   })
 
+  let stderrTail = ''
   serverProcess.stdout?.on('data', (d) => console.log('[kamp daemon]', String(d).trimEnd()))
-  serverProcess.stderr?.on('data', (d) => console.error('[kamp daemon]', String(d).trimEnd()))
+  serverProcess.stderr?.on('data', (d) => {
+    console.error('[kamp daemon]', String(d).trimEnd())
+    stderrTail = appendStderrTail(stderrTail, String(d))
+  })
   serverProcess.on('exit', (code) => {
     console.log(`[kamp daemon] exited (${code})`)
     serverProcess = null
+  })
+  // 'close', not 'exit': 'exit' can fire before stderr has drained, which
+  // would lose the KAMP_FATAL marker (KAMP-788).
+  serverProcess.on('close', (code) => {
+    if (appQuitting) return // our own shutdown kill is not a failure
+    const fatal = describeDaemonExit(code, stderrTail, join(kampStateDir(), 'logs', 'daemon.log'))
+    if (!fatal) return
+    dialog.showErrorBox(fatal.title, fatal.message)
+    app.quit()
   })
 }
 
@@ -1905,6 +1926,7 @@ app.whenReady().then(async () => {
 // the moment the user chose to quit is the state worth keeping.
 app.on('before-quit', () => {
   windowStateQuitting = true
+  appQuitting = true
 })
 
 // Quit when all windows are closed, except on macOS. There, it's common

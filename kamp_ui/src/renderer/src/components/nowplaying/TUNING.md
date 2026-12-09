@@ -74,6 +74,19 @@ sampling, so call it, wait a few minutes, and call it again.
 `tune()` persists until a reload, which resets every knob; check `stats().settings`
 before each run.
 
+### Measuring on Windows (KAMP-778)
+
+There is no `powermetrics` on Windows. `scripts/sample_gpu_windows.ps1` samples the
+`GPU Engine` counters instead: the total 3D engine load (Task Manager's 3D graph, the
+figure comparable to GPU busy), split between Kamp's processes and DWM.
+`scripts/drive_gpu_measure.mjs` runs every variant unattended over the DevTools
+Protocol. Start the app with `KAMP_DIAGNOSTICS=1` and
+`npx electron-vite preview -- --remote-debugging-port=9222`, open Now Playing with
+music playing, then run the driver. A dev launch needs `KAMP_MPV_BIN` if mpv isn't on
+PATH; the installed app's `resources\mpv\mpv.exe` works. Results and their reading are
+in `docs/spikes/kamp-776-webgl.md`. In short, on a discrete GPU the cost follows the
+frame cap, not the resolution.
+
 ## Focus / depth of field — `shared/bokehField.ts`, `shared/bokehFocus.ts`, `bokehEngine.ts` (KAMP-782)
 
 The field has depth of field. Each orb bakes its own blur, so softness spans a range

@@ -464,6 +464,13 @@ When bundled binaries land at different on-disk names per platform (e.g. `<resou
 
 KAMP-287 shipped a Windows installer where `bundledNodeAndNpm()` in `kamp_ui/src/main/extensions.ts` looked for `<resourcesPath>\node`, returned null, and silently fell back to a bare `npm` on PATH — breaking community-extension install on any machine without Node preinstalled. The bug went unnoticed because `kamp_ui` has no unit-test runner; nothing exercised the bundled path during build. When adding any new platform to the packaging matrix, audit every `process.resourcesPath` / `path.join` site that names a bundled binary.
 
+## Single-file `extraResources` are never signed on Windows — KAMP-787
+
+electron-builder signs Windows `extraResources` only through the transformer it hands to `copyDir`. An entry whose `from` is a **file** goes through `copyOrLinkFile` with no transformer (`app-builder-lib/out/fileMatcher.js` `copyFiles`), so it ships unsigned and Smart App Control blocks it on a clean install. `win.signExts` does not help, because that branch never consults it. Declare any binary that must be signed in directory form: `from: resources`, `to: .`, `filter: [<name>.exe]`. A `.com` is not in the default sign set either, so don't ship one unless you add it to `signExts`.
+- **The packager exits 0 either way.** `package-windows` now runs `Get-AuthenticodeSignature` over every shipped `.exe`/`.com` and the installer. Each one must be `Valid` *and* carry our publisher subject (`node.exe` is the one allowlisted upstream signer). Adding a new Windows binary means adding it to that step's positive-control list.
+- **Read the packager's source before trying fixes.** One `npm pack app-builder-lib@<version>` into the scratchpad found the exact branch in minutes. Trial-and-error CI runs cost about 30 minutes each.
+- **Smart App Control on the dev machine also blocks the repo's Python** (`.venv\Scripts\python.exe`, and `_ssl` under poetry). The pre-commit hook can't run there, and neither can a local Python YAML check. Ask before committing with `--no-verify`.
+
 ## Verifying packaged Windows behavior without a clean machine
 
 Windows Sandbox is the ideal clean-Windows sim but requires Win11 Pro/Enterprise/Education — **not available on Win11 Home**. On Home, the cheapest realistic substitute for testing `process.resourcesPath`-style code paths is to strip Node (or whatever bundled binary is being tested) from `$env:PATH` in the shell you launch the app from, then run the installed `.exe` from that same shell:

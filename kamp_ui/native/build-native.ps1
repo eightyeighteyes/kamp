@@ -27,6 +27,12 @@ $outDir = "resources"
 Write-Host "[now-playing] Building $crateDir (cargo release)..."
 Push-Location $crateDir
 try {
+    # Pure-logic unit tests (e.g. the heartbeat watchdog, KAMP-786). They need
+    # no interactive session, unlike the SMTC path noted at the bottom.
+    cargo test
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo test failed (exit $LASTEXITCODE)"
+    }
     cargo build --release
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)"

@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -e
 
-poetry run black --check kamp_core/ kamp_daemon/ tests/
-poetry run mypy kamp_daemon/ kamp_core/
+# `python -m`, not the black/mypy console scripts: those are unsigned launcher
+# .exe stubs pip generates on Windows, and Smart App Control blocks them even
+# when python.exe itself is signed (KAMP-786).
+poetry run python -m black --check kamp_core/ kamp_daemon/ tests/
+# --platform linux matches CI. mypy prunes sys.platform branches per target,
+# so a native run on Windows or macOS disagrees with CI (see CLAUDE.md).
+poetry run python -m mypy --platform linux kamp_daemon/ kamp_core/
 
 # Run UI checks only when kamp_ui files are staged — skips on Python-only commits.
 if git diff --cached --name-only | grep -q '^kamp_ui/'; then

@@ -968,6 +968,45 @@ jobs:
         run: npm run build:win
         working-directory: kamp_ui
 
+      - name: Verify Authenticode signatures
+        # KAMP-787: electron-builder exits 0 even when it silently skips a
+        # binary (single-file extraResources are never signed), and Smart App
+        # Control then blocks that binary on a clean install. Prove every
+        # shipped executable is Valid AND signed by us. node.exe keeps the
+        # OpenJS upstream signature, which SAC accepts. DLLs: KAMP-788.
+        shell: pwsh
+        run: |
+          $unpacked = Resolve-Path 'kamp_ui\dist\win-unpacked'
+          $publisher = 'CN=Theodore Terry'
+          $foreignSigned = @('resources\node.exe')
+          $files = @(Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.com)
+          $files += @(Get-ChildItem 'kamp_ui\dist' -File -Filter *.exe)
+          $rel = $files | ForEach-Object {
+            if ($_.FullName.StartsWith($unpacked.Path)) { $_.FullName.Substring($unpacked.Path.Length + 1) } else { $_.Name }
+          }
+          # Positive controls: an empty or wrong glob must not pass.
+          $problems = @()
+          foreach ($must in @('kamp.exe', 'resources\now-playing-helper.exe', 'resources\kamp\kamp.exe', 'resources\mpv\mpv.exe')) {
+            if ($rel -notcontains $must) { $problems += "missing expected binary: $must" }
+          }
+          if ($rel -contains 'resources\mpv\mpv.com') { $problems += 'mpv.com must not ship (unsigned, build-time only)' }
+          $rows = for ($i = 0; $i -lt $files.Count; $i++) {
+            $sig = Get-AuthenticodeSignature $files[$i].FullName
+            $subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+            if ($sig.Status -ne 'Valid') {
+              $problems += "$($rel[$i]): $($sig.Status) - $($sig.StatusMessage)"
+            } elseif ($foreignSigned -notcontains $rel[$i] -and -not $subject.Contains($publisher)) {
+              $problems += "$($rel[$i]): signed by '$subject', expected $publisher"
+            }
+            [pscustomobject]@{ File = $rel[$i]; Status = $sig.Status; Signer = $subject }
+          }
+          $rows | Format-Table -AutoSize | Out-String -Width 400 | Write-Host
+          if ($problems) {
+            Write-Error "Authenticode verification failed:`n  $($problems -join "`n  ")"
+            exit 1
+          }
+          Write-Host "OK: $($files.Count) executables are Valid and signed by the expected publisher"
+
       - name: Verify installer artifact
         run: |
           $exe = Get-ChildItem kamp_ui\dist\*.exe | Select-Object -First 1

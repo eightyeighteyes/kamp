@@ -32,9 +32,50 @@ test('a custom domain may redirect within itself', () => {
   )
 })
 
-test('a custom domain cannot hand the request to Bandcamp, where cookies attach', () => {
-  assert.equal(relayRedirectAllowed(CUSTOM, 'https://bandcamp.com/api/fan/2/collection'), false)
+test("a custom domain may hand off to the artist's bandcamp.com page, same path", () => {
+  // Measured (KAMP-638 harness): every custom domain in the collection answers
+  // 303 to https://<artist>.bandcamp.com/<identical path>.
+  assert.equal(
+    relayRedirectAllowed(CUSTOM, 'https://acampbellpayne.bandcamp.com/album/trails-stations'),
+    true
+  )
+  assert.equal(
+    relayRedirectAllowed(
+      `${CUSTOM}?from=x`,
+      'https://acampbellpayne.bandcamp.com/album/trails-stations?from=x'
+    ),
+    true
+  )
+})
+
+test('a custom domain cannot choose a different Bandcamp request, where cookies attach', () => {
+  // Different path or query on a Bandcamp subdomain.
   assert.equal(relayRedirectAllowed(CUSTOM, 'https://artist.bandcamp.com/'), false)
+  assert.equal(
+    relayRedirectAllowed(CUSTOM, 'https://acampbellpayne.bandcamp.com/album/trails-stations?x=1'),
+    false
+  )
+  // Apex bandcamp.com is the API surface; bcbits is the CDN. Neither, even same-path.
+  assert.equal(relayRedirectAllowed(CUSTOM, 'https://bandcamp.com/album/trails-stations'), false)
+  assert.equal(relayRedirectAllowed(CUSTOM, 'https://bandcamp.com/api/fan/2/collection'), false)
+  assert.equal(relayRedirectAllowed(CUSTOM, 'https://f4.bcbits.com/album/trails-stations'), false)
+  // Lookalikes of a Bandcamp subdomain.
+  assert.equal(
+    relayRedirectAllowed(
+      CUSTOM,
+      'https://acampbellpayne.bandcamp.com.evil.com/album/trails-stations'
+    ),
+    false
+  )
+  // A same-path hop must still be https and have no credentials or port.
+  assert.equal(
+    relayRedirectAllowed(CUSTOM, 'https://u:p@acampbellpayne.bandcamp.com/album/trails-stations'),
+    false
+  )
+  assert.equal(
+    relayRedirectAllowed(CUSTOM, 'https://acampbellpayne.bandcamp.com:8443/album/trails-stations'),
+    false
+  )
 })
 
 test('a custom domain cannot redirect to another host or the LAN', () => {

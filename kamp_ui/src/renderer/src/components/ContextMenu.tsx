@@ -23,7 +23,14 @@ export function ContextMenu({ x, y, onClose, children }: Props): React.JSX.Eleme
       }
     }
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose()
+      if (e.key !== 'Escape') return
+      // Escape closes the menu and nothing else (KAMP-791). Views that leave or
+      // stop playback on Escape (Crate, Downloads, App's search clear) listen on
+      // window, which a document listener runs before — so without this one
+      // press closed the menu AND stopped the Crate's preview or left the view.
+      // Window capture listeners (App's modality tracking) still see the key.
+      e.stopPropagation()
+      onClose()
     }
     document.addEventListener('mousedown', onMouseDown)
     document.addEventListener('keydown', onKeyDown)

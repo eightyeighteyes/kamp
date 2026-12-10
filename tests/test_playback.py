@@ -2862,6 +2862,23 @@ class TestMpvPlaybackEngine:
         assert "--idle=yes" in cmd
         assert any(c.startswith("--input-ipc-server=") for c in cmd)
 
+    # -- KAMP-799: streamed lookaheads must be opened before the boundary ---
+
+    def test_prefetch_playlist_is_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Streamed albums gapped at every transition even with slot 1 armed.
+
+        mpv's default (--prefetch-playlist=no) opens the next entry only when
+        the current one ends. A local file opens instantly; an HTTPS stream is a
+        TLS handshake, an HTTP request and a demuxer probe, so the output ran dry
+        at the boundary. Prefetch opens slot 1 once the current file is fully
+        cached, which for a few-MB stream is seconds into the track.
+        """
+        cmd = self._spawn_argv(monkeypatch)
+
+        assert "--prefetch-playlist=yes" in cmd
+
     def test_shutdown_reaps_the_child(self) -> None:
         """Dropping the Popen without waiting leaves a zombie — harmless for the
         one long-lived engine, not for a preview engine spawned and killed on

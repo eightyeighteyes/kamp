@@ -494,6 +494,12 @@ Downloaded Bandcamp albums gapped ~0.9 s at every transition. The queue holds `T
 - **Replacing "re-run every time" with "run on change" loses the retry.** The old per-file-loaded spawn was an accidental retry for a resolve that failed at restore. `preload_next(..., retry=True)` from file-loaded keeps it.
 - **Log a drop that costs the user something.** The `https://` filter discarded the path without a log line, which is why the bug needed a live mpv IPC watch to find.
 
+## `on_track_end` is not "the track was played" — KAMP-732
+The engine fires `on_track_end` both for a clean EOF and for a file mpv couldn't open (`reason=error|network|redirect`), because both must advance the queue. Anything in the chain that records a *play* (scrobble, `record_played`) must check `ended_cleanly(engine)` in `kamp_daemon/track_end.py`, which reads `engine.last_end_reason`. Without the check, every expired stream URL was scrobbled with timestamp 0 and counted as a play.
+- **Overlapping guards need one mutant each.** The scrobbler's "no instance started" guard and the end-reason gate both stop the logged restore case, so a test of that case passes with either one deleted. Only the end-reason gate catches "skipped before the threshold, then the next track failed": the scrobbler still holds the skipped track's real timestamp. Only the scrobbler guard catches a Last.fm connect mid-track. Each needs its own test.
+- **`_cmd_daemon` closures can lean on late binding.** `_refresh_stream_url` and `_check_stream_url` are defined ~500 lines *after* the callback that calls them. Extracting the callback into a factory that takes them as arguments raises `NameError` at wiring time. Pass a `lambda` that looks them up when called instead.
+- The end-of-track chain now has tests (`tests/test_track_end.py`), including one through a real engine's `_handle_event`. Move any new link in that chain into `track_end.py` rather than adding another untestable closure.
+
 ## A wall-clock watchdog fires on every wake from sleep — KAMP-786
 
 "A JavaScript error occurred: write EOF at WriteWrap.onWriteComplete" appeared after the machine slept. The Windows now-playing helper's heartbeat watchdog compared `SystemTime` against the last ping. `thread::sleep` doesn't count suspend time, but the wall clock jumps forward by the whole sleep, so the first 5 s tick after every wake saw ">90 s silent" and exited. Electron's next ping then wrote into the dead pipe.

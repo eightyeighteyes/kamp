@@ -1780,6 +1780,20 @@ class TestMpvPlaybackEngine:
 
         callback.assert_called_once_with(False)
 
+    @pytest.mark.parametrize("reason", ["eof", "error", "network", "redirect"])
+    def test_last_end_reason_is_set_before_on_track_end_fires(
+        self, reason: str
+    ) -> None:
+        """The daemon's scrobble and play-count gates read the reason inside the
+        callback (KAMP-732), so it must already be the current file's."""
+        engine, _ = _make_engine()
+        seen: list[str] = []
+        engine.on_track_end = lambda _had: seen.append(engine.last_end_reason)
+
+        engine._handle_event({"event": "end-file", "reason": reason})
+
+        assert seen == [reason]
+
     def test_end_file_error_logs_file_error_and_uri(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:

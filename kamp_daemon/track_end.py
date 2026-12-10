@@ -18,13 +18,11 @@ have to change in step (see the comment at the end-file branch in
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Protocol
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
-    from kamp_core.library import Track
-    from kamp_core.playback import PlaybackQueue
+    from kamp_core.library import LibraryIndex, Track
+    from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
     from kamp_core.scrobbler import Scrobbler
 
 logger = logging.getLogger(__name__)
@@ -36,35 +34,16 @@ TrackEndCallback = Callable[[bool], None]
 _CLEAN_END = "eof"
 
 
-class _Engine(Protocol):
-    @property
-    def last_end_reason(self) -> str: ...
-
-    def play(self, uri: str) -> None: ...
-
-    def stop(self) -> None: ...
-
-
-class _PlayStats(Protocol):
-    def record_played(self, file_path: Path) -> None: ...
-
-    def record_track_started(self, file_path: Path) -> None: ...
-
-    def clear_player_state(self) -> None: ...
-
-    def clear_queue_state(self) -> None: ...
-
-
-def ended_cleanly(engine: _Engine) -> bool:
+def ended_cleanly(engine: MpvPlaybackEngine) -> bool:
     """True when the file that just ended played to its end, not a failed load."""
     return engine.last_end_reason == _CLEAN_END
 
 
 def make_queue_advance(
     *,
-    engine: _Engine,
+    engine: MpvPlaybackEngine,
     queue: PlaybackQueue,
-    index: _PlayStats,
+    index: LibraryIndex,
     uri_for: Callable[[Track], str],
 ) -> TrackEndCallback:
     """Return the innermost handler: count the finished play, then advance.
@@ -119,7 +98,7 @@ def make_queue_advance(
 
 def make_scrobble_on_end(
     *,
-    engine: _Engine,
+    engine: MpvPlaybackEngine,
     queue: PlaybackQueue,
     scrobbler_ref: list[Scrobbler | None],
     inner: TrackEndCallback | None,

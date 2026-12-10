@@ -241,6 +241,27 @@ class TestCleanEnd:
         assert h.played_paths() == [B.file_path]
         assert [c.kwargs["title"] for c in h.net.scrobble.call_args_list] == ["b"]
 
+    def test_end_with_an_empty_queue_stops_without_counting(self) -> None:
+        h = _Harness([])
+        h.end("eof")
+        assert h.engine.stopped == 1
+        h.index.record_played.assert_not_called()
+        h.net.scrobble.assert_not_called()
+
+    def test_scrobble_wrapper_without_inner_still_scrobbles(self) -> None:
+        engine, queue = _FakeEngine(), PlaybackQueue()
+        queue.load([A], 0)
+        scrobbler, net = _make_scrobbler()
+        scrobbler.on_track_changed(A)
+        chain = make_scrobble_on_end(
+            engine=engine,  # type: ignore[arg-type]
+            queue=queue,
+            scrobbler_ref=[scrobbler],
+            inner=None,
+        )
+        engine.end("eof", chain)
+        net.scrobble.assert_called_once()
+
     def test_no_scrobbler_still_advances_and_counts(self) -> None:
         h = _Harness([A, B], scrobbler=False)
         h.end("eof")

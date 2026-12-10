@@ -840,6 +840,7 @@ def _cmd_daemon(
     from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
 
     from .discovery_preview import PreviewPlayer
+    from .track_end import make_queue_advance, make_scrobble_on_end
     from .wishlist import WishlistWalker, mark_wishlisted_crate_items, write_wishlist
     from kamp_core.scrobbler import Scrobbler, authenticate as _lastfm_authenticate
     from kamp_core.server import (
@@ -1073,42 +1074,21 @@ def _cmd_daemon(
     # had_lookahead is supplied by the engine and is True when mpv transitioned
     # gaplessly (slot 1 became slot 0). Querying engine.has_lookahead here would
     # race because the engine clears _lookahead_path under its lock before
-    # firing this callback (KAMP-284).
-    def _on_track_end(had_lookahead: bool) -> None:
-        finished = queue.current()
-        track = queue.next()
-        if finished is not None:
-            index.record_played(finished.file_path)
-        # Skip over unreachable stub tracks (remote tracks missing from the DB).
-        # Keep advancing until we find a playable track or exhaust the queue.
-        while track is not None and not track.reachable:
-            track = queue.next()
-        if track:
-            # Write last_played for the incoming track before the notification
-            # chain fires so LastPlayedModule sees it on its next re-fetch.
-            index.record_track_started(track.file_path)
-            if not had_lookahead:
-                # No gapless transition was queued — start the next track manually.
-                # resolve_playback_uri refreshes expired CDN stream URLs for remote
-                # tracks so mpv receives a real HTTPS URL, not a raw bandcamp: URI.
-                engine.play(
-                    resolve_playback_uri(
-                        track, index, _refresh_stream_url, _check_stream_url
-                    )
-                )
-            # If had_lookahead: mpv already transitioned gaplessly.  file-loaded
-            # will fire shortly and preload_next will queue the new next track.
-        else:
-            engine.stop()
-            # Queue exhausted — reset in-memory queue so subsequent add/play-next
-            # operations start fresh rather than appending to stale old tracks.
-            queue.clear()
-            # Clear saved state so restart starts fresh rather than restoring
-            # the last track a few seconds from the end.
-            index.clear_player_state()
-            index.clear_queue_state()
-
-    engine.on_track_end = _on_track_end
+    # firing this callback (KAMP-284). A failed load advances too, but is not
+    # counted as a play (KAMP-732, see kamp_daemon/track_end.py).
+    #
+    # uri_for is a lambda so _refresh_stream_url and _check_stream_url, which
+    # are defined further down, are looked up when a track ends, not here.
+    # resolve_playback_uri refreshes expired CDN stream URLs for remote tracks
+    # so mpv receives a real HTTPS URL, not a raw bandcamp: URI.
+    engine.on_track_end = make_queue_advance(
+        engine=engine,
+        queue=queue,
+        index=index,
+        uri_for=lambda t: resolve_playback_uri(
+            t, index, _refresh_stream_url, _check_stream_url
+        ),
+    )
 
     def _prefetch_remote_lookahead(nxt: Track) -> None:
         """Resolve *nxt*'s playable uri and wire it into mpv's slot-1 lookahead.
@@ -1149,16 +1129,14 @@ def _cmd_daemon(
     ]
 
     # Scrobble BEFORE the queue advances so queue.current() still holds the
-    # finishing track.  Wrap the callback that was just set above.
-    _orig_on_track_end = engine.on_track_end
-
-    def _on_track_end_scrobble(had_lookahead: bool) -> None:
-        if _scrobbler_ref[0] is not None:
-            _scrobbler_ref[0].on_track_ended(queue.current())
-        if _orig_on_track_end is not None:
-            _orig_on_track_end(had_lookahead)
-
-    engine.on_track_end = _on_track_end_scrobble
+    # finishing track.  Wrap the callback that was just set above. A failed
+    # load is not scrobbled (KAMP-732).
+    engine.on_track_end = make_scrobble_on_end(
+        engine=engine,
+        queue=queue,
+        scrobbler_ref=_scrobbler_ref,
+        inner=engine.on_track_end,
+    )
 
     # Notify scrobbler when a new file is loaded (resets per-play-instance state).
     _orig_on_file_loaded = engine.on_file_loaded

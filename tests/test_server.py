@@ -1984,7 +1984,79 @@ class TestSearchEndpoint:
         res = TestClient(app).get("/api/v1/search?q=radiohead&sort=album")
         data = res.json()
         assert [a["album"] for a in data["albums"]] == ["Amnesiac", "Kid A"]
-        mock_index.albums.assert_called_once_with(sort="album")
+        # No direction in the request → the sort key's natural default.
+        mock_index.albums.assert_called_once_with(sort="album", sort_dir=None)
+
+    def test_search_direction_forwarded_to_index(
+        self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        # KAMP-518: toggling asc/desc must reach the album sort, or the
+        # re-run search comes back in the same order.
+        mock_index.search.return_value = []
+        app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
+        TestClient(app).get("/api/v1/search?q=x&sort=album&direction=desc")
+        mock_index.albums.assert_called_once_with(sort="album", sort_dir="desc")
+
+    def test_search_invalid_direction_ignored(
+        self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        mock_index.search.return_value = []
+        app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
+        TestClient(app).get("/api/v1/search?q=x&direction=sideways")
+        mock_index.albums.assert_called_once_with(sort="album_artist", sort_dir=None)
+
+    def test_search_desc_keeps_favorites_first(
+        self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        # The favorites-first sort runs after the direction is applied; being
+        # stable, it must keep each group in the requested (desc) order.
+        tracks = [_track(i, album=name) for i, name in enumerate("ABC", 1)]
+        mock_index.search.return_value = tracks
+        c, b, a = _album("Artist", "C"), _album("Artist", "B"), _album("Artist", "A")
+        c.favorite = True
+        a.favorite = True
+        mock_index.albums.return_value = [c, b, a]  # desc order from the index
+        app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
+        data = TestClient(app).get("/api/v1/search?q=x&direction=desc").json()
+        assert [x["album"] for x in data["albums"]] == ["C", "A", "B"]
+
+    def test_search_direction_reverses_real_index_order(
+        self, tmp_path: Path, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        from kamp_core.library import LibraryIndex
+
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_many(
+            [
+                Track(
+                    file_path=tmp_path / f"{n}.mp3",
+                    title=f"Song {n}",
+                    artist=artist,
+                    album_artist=artist,
+                    album=f"Shared {n}",
+                    release_date="2020",
+                    track_number=1,
+                    disc_number=1,
+                    ext="mp3",
+                    embedded_art=False,
+                    mb_release_id="",
+                    mb_recording_id="",
+                )
+                for n, artist in ((1, "Aardvark"), (2, "Zebra"))
+            ]
+        )
+        client = TestClient(
+            create_app(index=index, engine=mock_engine, queue=mock_queue)
+        )
+        try:
+            asc = client.get("/api/v1/search?q=shared&direction=asc").json()
+            desc = client.get("/api/v1/search?q=shared&direction=desc").json()
+        finally:
+            index.close()
+
+        # Positive control: asc really is A→Z, so a tie can't pass the desc check.
+        assert [a["album_artist"] for a in asc["albums"]] == ["Aardvark", "Zebra"]
+        assert [a["album_artist"] for a in desc["albums"]] == ["Zebra", "Aardvark"]
 
     def test_remote_track_appears_in_results(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock

@@ -3630,7 +3630,12 @@ def create_app(
         raise HTTPException(status_code=404, detail="No art found")
 
     @app.get("/api/v1/search", response_model=SearchOut)
-    def search_library(q: str = "", sort: str = "album_artist") -> SearchOut:
+    def search_library(
+        q: str = "", sort: str = "album_artist", direction: str = ""
+    ) -> SearchOut:
+        # KAMP-518: honour the asc/desc toggle the same way get_albums does;
+        # "" (or anything unrecognised) keeps the sort key's natural default.
+        sort_dir = direction if direction in ("asc", "desc") else None
         fts_tracks = index.search(q)
         # Collect the set of (album_artist, album) keys that appear in FTS results,
         # then filter the pre-sorted album list so the response respects sort order.
@@ -3651,7 +3656,7 @@ def create_app(
         fts_album_ids = {t.album_id for t in fts_tracks if t.album_id}
         albums = [
             AlbumOut.from_album_info(a)
-            for a in index.albums(sort=sort)
+            for a in index.albums(sort=sort, sort_dir=sort_dir)
             if (a.album_id and a.album_id in fts_album_ids)
             or (a.album_artist.lower(), a.album.lower()) in fts_keys
             or (a.missing_album and a.missing_track_id in fts_ids)

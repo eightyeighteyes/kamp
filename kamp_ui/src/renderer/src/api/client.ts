@@ -403,9 +403,13 @@ export type SearchResult = {
 export const search = (
   q: string,
   sort = 'album_artist',
+  dir = '',
   signal?: AbortSignal
 ): Promise<SearchResult> =>
-  get(`/api/v1/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`, signal)
+  get(
+    `/api/v1/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}${dir ? `&direction=${encodeURIComponent(dir)}` : ''}`,
+    signal
+  )
 
 export type RepeatMode = 'off' | 'queue' | 'album' | 'single'
 

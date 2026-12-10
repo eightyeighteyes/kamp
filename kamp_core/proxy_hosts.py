@@ -13,7 +13,11 @@ lives, while a bare ``in`` test would accept ``evilbandcamp.com``.
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+import re
+from urllib.parse import urlparse, urlsplit
+
+# A bare DNS name: letters, digits, hyphens, at least one dot, no trailing dot.
+_PLAIN_HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
 
 #: Hosts that may be reached through Electron's ``net.fetch``, which carries the
 #: user's Bandcamp session cookies. Anything not listed here could be used by a
@@ -35,5 +39,44 @@ FETCHABLE_HOSTS: frozenset[str] = frozenset({"bandcamp.com"})
 
 def host_allowed(url: str, hosts: frozenset[str]) -> bool:
     """True if *url*'s host is one of *hosts* or a subdomain of one."""
-    host = (urlparse(url).hostname or "").lower()
+    return _matches((urlparse(url).hostname or "").lower(), hosts)
+
+
+def _matches(host: str, hosts: frozenset[str]) -> bool:
     return any(host == h or host.endswith(f".{h}") for h in hosts)
+
+
+def strict_https_host(url: str) -> str | None:
+    """The lowercased host of *url*, or None unless *url* is unambiguous https.
+
+    The relay validates a URL in Python and then Chromium fetches it, so the
+    check is only as good as the agreement between the two parsers. They
+    disagree at the edges: for ``https://evil.com\\@bandcamp.com/`` Python
+    reports ``bandcamp.com`` while Chromium treats the backslash as a path
+    separator and requests ``evil.com`` (KAMP-638). Rather than enumerate the
+    differences, accept only an authority both read the same way: a bare DNS
+    name, with no userinfo, port, percent-escape, backslash, IP literal or
+    trailing dot. https only, because the relay returns the body to its caller.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https":
+        return None
+    if not _PLAIN_HOST.fullmatch(parts.netloc):
+        return None
+    return parts.netloc.lower()
+
+
+def proxy_host_allowed(
+    host: str, static_hosts: frozenset[str], collection_hosts: frozenset[str]
+) -> bool:
+    """True if the relay may fetch from *host* (already parsed by strict_https_host).
+
+    *static_hosts* keep the exact-or-subdomain rule. *collection_hosts* — the
+    custom artist domains of albums in the user's Bandcamp collection — match
+    exactly: an apex like ``snappedankles.com`` must not admit every subdomain
+    of a domain the artist controls.
+    """
+    return _matches(host, static_hosts) or host in collection_hosts

@@ -59,7 +59,11 @@ from kamp_core.discovery_api import (
     register_discovery_routes,
 )
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
-from kamp_core.proxy_hosts import ALLOWED_PROXY_HOSTS, host_allowed
+from kamp_core.proxy_hosts import (
+    ALLOWED_PROXY_HOSTS,
+    proxy_host_allowed,
+    strict_https_host,
+)
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
 
 # ---------------------------------------------------------------------------
@@ -1152,13 +1156,30 @@ def _track_out(index: LibraryIndex, track: Track) -> TrackOut:
     )
 
 
-def _validate_proxy_url(url: str) -> str:
-    if not host_allowed(url, _ALLOWED_PROXY_HOSTS):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Proxy URL host not allowed: {urlparse(url).hostname or ''}",
-        )
-    return url
+async def _validate_proxy_url(url: str, index: LibraryIndex) -> str:
+    """Admit *url* to the Electron relay, or raise 422 and log why.
+
+    Two sources of trust (KAMP-638): the static Bandcamp hosts, and the custom
+    artist domains of albums in the user's own collection, which Bandcamp's
+    authenticated API supplied -- never the caller. Both go through the strict
+    parse first, so Python and Chromium cannot disagree about which host this is.
+    """
+    host = strict_https_host(url)
+    if host is not None:
+        if proxy_host_allowed(host, _ALLOWED_PROXY_HOSTS, frozenset()):
+            return url
+        # Only now touch the DB, off the event loop: a lock wait behind the
+        # sync subprocess must not stall the WebSocket and playback control.
+        collection_hosts = await asyncio.to_thread(index.collection_album_hosts)
+        if proxy_host_allowed(host, _ALLOWED_PROXY_HOSTS, collection_hosts):
+            return url
+    # A caller only sees the 422; without this line the skip is invisible in
+    # the daemon log (the original KAMP-638 symptom).
+    logger.warning("proxy-fetch rejected host=%r url=%.200r", host, url)
+    raise HTTPException(
+        status_code=422,
+        detail=f"Proxy URL host not allowed: {urlparse(url).hostname or ''}",
+    )
 
 
 def _materialize_stream_tracks_or_422(
@@ -4766,7 +4787,7 @@ def create_app(
 
     @app.post("/api/v1/bandcamp/proxy-fetch")
     async def bandcamp_proxy_fetch(req: BandcampProxyFetchRequest) -> dict[str, Any]:
-        _validate_proxy_url(req.url)
+        await _validate_proxy_url(req.url, index)
         nonlocal _event_loop
         # Capture the running loop here so _broadcast (which uses
         # call_soon_threadsafe) works even before any WS client has connected.

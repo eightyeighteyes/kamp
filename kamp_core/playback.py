@@ -1357,6 +1357,20 @@ class MpvPlaybackEngine:
                 # occupancy first if anyone is tempted again.
                 "--no-video",
                 "--idle=yes",
+                # Open the gapless lookahead (slot 1) before the boundary
+                # (KAMP-799). With mpv's default, the next entry is opened only
+                # when the current one ends: instant for a local file, but a TLS
+                # handshake + HTTP request + demuxer probe for a stream, so the
+                # output ran dry and every streamed album gapped despite slot 1
+                # being armed. mpv starts the prefetch once the current file's
+                # demuxer cache reaches EOF, which for a few-MB stream (the cache
+                # is unbounded, see above) is seconds into the track.
+                #
+                # Limit: mpv prefetches one entry once. If slot 1 is removed and
+                # re-appended after the prefetch began (a late queue edit), the
+                # new entry may be opened at the boundary as before, so that one
+                # transition can still gap. mpv marks this option experimental.
+                "--prefetch-playlist=yes",
                 "--really-quiet",
                 f"--input-ipc-server={self._ipc.server_arg}",
                 f"--script={_FADE_SCRIPT}",

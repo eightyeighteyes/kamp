@@ -36,7 +36,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Union
 
 import requests as _requests
 
@@ -1095,6 +1095,10 @@ def download_single_album(
         if status_callback:
             status_callback(f"Fetching collection for {sale_item_id}…")
         collection = _fetch_collection(fan_id, session, index)
+        # The walk already holds every queued item's URL: keep them, so the rest
+        # of the queue downloads via the fast path and the size backfill has
+        # something to probe (KAMP-637).
+        store_queued_redownload_urls(index, collection)
 
         target_id = int(sale_item_id)
         item = next((i for i in collection if i.get("sale_item_id") == target_id), None)
@@ -2056,50 +2060,57 @@ def _parse_size_mb(value: str | None) -> int | None:
     return int(num * _SIZE_UNIT_BYTES[unit])
 
 
-def get_download_size_bytes(
+class SizeProbe(NamedTuple):
+    """Result of :func:`probe_download_size`: a size, or the reason there is none."""
+
+    size: int | None
+    reason: str | None
+
+
+def probe_download_size(
     redownload_url: str, fmt: str, session: _AnySession
-) -> int | None:
-    """Return the download size in bytes for *fmt* from the item's download page.
+) -> SizeProbe:
+    """Read the download size in bytes for *fmt* from the item's download page.
 
     Reads ``download_items[0].downloads[<fmt>].size_mb`` from the same pagedata
-    blob :func:`_get_cdn_url` uses (KAMP-563/574). Best-effort: returns None on
-    any failure (item not ready, format absent, network/parse error) rather than
-    raising, so a background backfill can just skip it and move on.
+    blob :func:`_get_cdn_url` uses (KAMP-563/574). Best-effort: any failure (item
+    not ready, format absent, relay or parse error) comes back as a size of None
+    with a short *reason*, so the backfill can skip the item and say why.
+
+    The one exception is a 429, raised as :class:`RateLimited`. The limit is
+    account-wide, and the backfill worker can only back off if it sees it
+    (KAMP-637: swallowing it meant a rate-limited probe retried every 8 s).
     """
     try:
         resp = session.get(redownload_url, timeout=30)
+    except Exception as exc:
+        # The relay POST itself failing: Electron never answered, or the token
+        # was refused. Nothing else logs this one at the default level.
+        logger.debug("size probe: request failed for %s", redownload_url, exc_info=True)
+        return SizeProbe(None, f"request failed: {exc}")
+    if resp.status_code == 429:
+        raise RateLimited(f"HTTP 429 for {redownload_url}")
+    try:
         resp.raise_for_status()
         blob = _extract_pagedata(resp.text, redownload_url)
-        items: list[dict[str, Any]] = (
-            blob.get("download_items") or blob.get("digital_items") or []
-        )
-        if not items:
-            logger.debug("size probe: no download_items for %s", redownload_url)
-            return None
-        downloads: dict[str, Any] = items[0].get("downloads") or {}
-        fmt_data = downloads.get(fmt)
-        if not isinstance(fmt_data, dict):
-            logger.debug(
-                "size probe: format %r absent for %s (have: %s)",
-                fmt,
-                redownload_url,
-                ", ".join(downloads) or "none",
-            )
-            return None
-        size = _parse_size_mb(fmt_data.get("size_mb"))
-        if size is None:
-            # KAMP-637: an unparseable/absent size_mb is indistinguishable from a
-            # network failure without this — which is how a silent, permanent
-            # "no sizes ever" went unnoticed.
-            logger.debug(
-                "size probe: unusable size_mb=%r for %s",
-                fmt_data.get("size_mb"),
-                redownload_url,
-            )
-        return size
-    except Exception:
-        logger.debug("size probe failed for %s", redownload_url, exc_info=True)
-        return None
+    except Exception as exc:
+        logger.debug("size probe: unreadable page %s", redownload_url, exc_info=True)
+        return SizeProbe(None, f"unreadable page: {exc}")
+
+    items: list[dict[str, Any]] = (
+        blob.get("download_items") or blob.get("digital_items") or []
+    )
+    if not items:
+        return SizeProbe(None, "no download_items")
+    downloads: dict[str, Any] = items[0].get("downloads") or {}
+    fmt_data = downloads.get(fmt)
+    if not isinstance(fmt_data, dict):
+        have = ", ".join(downloads) or "none yet"
+        return SizeProbe(None, f"format {fmt!r} absent (have: {have})")
+    size = _parse_size_mb(fmt_data.get("size_mb"))
+    if size is None:
+        return SizeProbe(None, f"unusable size_mb={fmt_data.get('size_mb')!r}")
+    return SizeProbe(size, None)
 
 
 @dataclass
@@ -2189,6 +2200,23 @@ def prefetch_redownload_urls(
         # strand them on the slow per-item path for the rest of the drain.
         state.attempted |= missing
         state.last_walk_at = now()
+    return store_queued_redownload_urls(index, collection)
+
+
+def store_queued_redownload_urls(
+    index: "LibraryIndex", collection: list[dict[str, Any]]
+) -> int:
+    """Store every URL *collection* holds for a queued row that lacks one.
+
+    Both collection walks (the prefetch and the per-item fallback in
+    :func:`download_single_album`) go through here, so a walk serves the whole
+    queue, not just the id that paid for it (KAMP-637). The queue is re-read
+    AFTER the walk: a relayed walk takes ~40 s on Windows, and albums queued
+    from the UI during it would otherwise buy a second walk each.
+
+    Returns the number of rows populated.
+    """
+    missing = {pid for pid, url in index.download_redownload_urls().items() if not url}
     n = 0
     for item in collection:
         sid = item.get("sale_item_id")
@@ -2199,6 +2227,22 @@ def prefetch_redownload_urls(
     return n
 
 
+@dataclass
+class SizeProbeState:
+    """Cross-cycle state for :func:`backfill_download_sizes` (KAMP-637).
+
+    Owned by the size-backfill worker, like :class:`PrefetchState` is owned by
+    the download worker.
+    """
+
+    #: (provider_item_id, reason) pairs already logged at WARNING. Pruned to the
+    #: items still missing a size on every cycle.
+    warned: set[tuple[str, str]] = field(default_factory=set)
+    #: Queued items waiting for a URL at the last cycle, so the INFO line about
+    #: them is logged only when the count changes.
+    last_waiting: int = 0
+
+
 def backfill_download_sizes(
     index: "LibraryIndex",
     fmt: str,
@@ -2207,6 +2251,7 @@ def backfill_download_sizes(
     on_updated: Callable[[str], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     throttle: float = 1.0,
+    state: SizeProbeState | None = None,
 ) -> int:
     """Fill an estimated File Size on queued download-queue items (KAMP-574).
 
@@ -2223,14 +2268,35 @@ def backfill_download_sizes(
     fetches). *on_updated* fires with the provider_item_id after each successful
     size write (used to re-broadcast the queue snapshot). Returns the number of
     items sized; unresolved items keep a NULL size and retry next cycle.
+
+    *state* is owned by the caller's loop so failure warnings are not repeated
+    every cycle (KAMP-637). A 429 is raised as :class:`RateLimited` so the
+    caller can back off.
     """
+    if state is None:
+        state = SizeProbeState()  # one-shot: nothing to dedupe against
     pids = index.queued_downloads_missing_size()
+    # Prune first, even when there is nothing to do: the set stays bounded by
+    # the queue, and an item that left and came back is reported afresh.
+    state.warned = {key for key in state.warned if key[0] in pids}
     if not pids:
+        state.last_waiting = 0
         return 0
 
     url_by_sid: dict[str, str] = {
         pid: url for pid, url in index.download_redownload_urls().items() if url
     }
+
+    # Items with no stored URL wait for a collection walk. Saying so separates
+    # prefetch starvation from a failing probe in daemon.log; only on a change,
+    # since this runs every 8 s.
+    waiting = sum(1 for pid in pids if pid not in url_by_sid)
+    if waiting and waiting != state.last_waiting:
+        logger.info(
+            "Download size backfill: %d queued item(s) waiting for a download URL",
+            waiting,
+        )
+    state.last_waiting = waiting
 
     sized = 0
     fetched = 0
@@ -2241,8 +2307,15 @@ def backfill_download_sizes(
         if fetched > 0:
             sleep(throttle)  # rate-limit download-page requests
         fetched += 1
-        size = get_download_size_bytes(redownload_url, fmt, session)
+        size, reason = probe_download_size(redownload_url, fmt, session)
         if size is None:
+            key = (pid, reason or "")
+            # WARNING once per (item, reason): the daemon logs at INFO, and a
+            # DEBUG-only failure is how "no sizes, ever" went undiagnosed. A new
+            # reason for the same item is new information, so it warns again.
+            level = logging.DEBUG if key in state.warned else logging.WARNING
+            state.warned.add(key)
+            logger.log(level, "Download size probe for %s failed: %s", pid, reason)
             continue
         index.set_download_size(pid, size, is_estimate=True)
         sized += 1

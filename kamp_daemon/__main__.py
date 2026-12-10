@@ -1806,8 +1806,14 @@ def _cmd_daemon(
     def _size_backfill_worker() -> None:
         import time as _t
 
-        from .bandcamp import _make_requests_session, backfill_download_sizes
+        from .bandcamp import (
+            SizeProbeState,
+            _make_requests_session,
+            backfill_download_sizes,
+        )
 
+        # Lives across cycles so a failing probe warns once, not every 8 s.
+        probe_state = SizeProbeState()
         backoff = _SIZE_BACKFILL_INTERVAL
         while True:
             try:
@@ -1820,12 +1826,15 @@ def _cmd_daemon(
                             bc.format,
                             _make_requests_session(session_data),
                             on_updated=lambda _pid: app.state.notify_download_queue(),
+                            state=probe_state,
                         )
                 backoff = _SIZE_BACKFILL_INTERVAL  # success → reset the back-off
                 _t.sleep(_SIZE_BACKFILL_INTERVAL)
             except Exception as exc:
                 # A 429 means we're rate-limited; exponentially back off instead of
                 # hammering every 8s (which poisoned the budget and spammed the log).
+                # The probe raises RateLimited for this; until KAMP-637 it swallowed
+                # every exception, so this branch could never fire for a probe.
                 if "429" in str(exc):
                     backoff = min(backoff * 2, _SIZE_BACKFILL_MAX_BACKOFF)
                     _logger.warning(

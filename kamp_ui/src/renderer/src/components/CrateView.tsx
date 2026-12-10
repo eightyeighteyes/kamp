@@ -17,6 +17,7 @@ import { CrateSleeve, CrateSlot } from './CrateSleeve'
 import { CrateBin, STOCK_IN_MS } from './CrateBin'
 import { CrateTitles } from './CrateTitles'
 import { CratePreviewStrip } from './CratePreviewStrip'
+import { CrateItemContextMenu } from './CrateItemContextMenu'
 import { RecordFlight } from './RecordFlight'
 import type { FlightRect } from './RecordFlight'
 import { formatClock } from '../utils/formatClock'
@@ -448,12 +449,15 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
   // string identical to the yielded one, so the deck never got its keys back.
   const ownsTransport = preview != null && preview.state !== 'idle'
 
-  // NOTE: there is no longer any way to open the record's own Bandcamp page from
-  // the Crate. Its only affordance was the header icon row, which this story
-  // removed; unlike play (Space, and the deck), the heart (the titles list, the
-  // deck, W) and the link (C), nothing else offers it. Copy link plus a paste is
-  // the remaining path. Flagged rather than quietly kept as dead code — if it
-  // should come back it wants a home and a key, not a reinstated button.
+  // The record's own Bandcamp page (KAMP-791). The header icon row that used to
+  // open it is gone, so it lives in a right-click menu on the title rows, every
+  // bin sleeve and the deck, next to "Copy Bandcamp link" (which is also C).
+  //
+  // Right-clicking a row or sleeve focuses that record too, so the header names
+  // the record the menu acts on. The deck does not: its record may be one held
+  // across a dig and no longer in `items` at all. Handlers are below focusSleeve.
+  const [menu, setMenu] = useState<{ x: number; y: number; item: CrateItem } | null>(null)
+  const closeMenu = useCallback(() => setMenu(null), [])
 
   // A failure explains the record it happened on. Carrying it to the next one
   // would have the clerk apologising about something else entirely.
@@ -491,6 +495,15 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
   const playUnlessDragged = (item: CrateItem): void => {
     if (justDraggedRef.current) return
     playFromCrate(item)
+  }
+
+  // Opens the KAMP-791 menu. `index` is given for a row or sleeve, which then
+  // becomes the focused record; the deck passes none.
+  const openItemMenu = (item: CrateItem, e: React.MouseEvent, index?: number): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (index !== undefined) focusSleeve(index)
+    setMenu({ x: e.clientX, y: e.clientY, item })
   }
 
   // Where the Crate hands you back to. Shared by Escape and by the footer's
@@ -548,6 +561,21 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     const target = e.target as HTMLElement
     if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return
+
+    // While the record menu is open, the crate's keys are inert (KAMP-791).
+    // Focus stays in this container under the portalled menu, so Space, , . C
+    // and W would otherwise act on the FOCUSED record — or move the focus out
+    // from under a menu pinned to a record. Escape is let through untouched:
+    // React's root listener runs before document, and ContextMenu's Escape
+    // handler is on document, so stopping it here would keep the menu open.
+    if (menu) {
+      if (e.key !== 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      return
+    }
+
     if (e.metaKey || e.ctrlKey || e.altKey) return
 
     const arrowNext = e.key === 'ArrowRight'
@@ -899,6 +927,7 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
               onPlay={playUnlessDragged}
               onDragStart={startCrateDrag}
               onToggleWishlist={(item) => void toggleCrateWishlist(item)}
+              onContextMenu={(item, index, e) => openItemMenu(item, e, index)}
             />
           </div>
         )}
@@ -943,6 +972,7 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
               onFocus={focusUnlessDragged}
               onPlay={playUnlessDragged}
               onDragStart={startCrateDrag}
+              onContextMenu={(item, index, e) => openItemMenu(item, e, index)}
             />
           </div>
         )}
@@ -974,6 +1004,9 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
               className={`crate-deck-platter${platterItem ? ' is-loaded' : ''}`}
               ref={deckArtRef}
               aria-hidden="true"
+              // Only while a record is actually on the platter — an empty deck,
+              // or one whose record is still in flight, has nothing to link to.
+              onContextMenu={platterItem ? (e) => openItemMenu(platterItem, e) : undefined}
             >
               {platterItem?.art_url && (
                 <img className="crate-deck-art" src={crateArtUrl(platterItem.id)} alt="" />
@@ -1092,6 +1125,8 @@ export function CrateView({ active = false }: { active?: boolean }): React.JSX.E
           onDone={() => setFlight((f) => (f === flight ? null : f))}
         />
       )}
+
+      {menu && <CrateItemContextMenu x={menu.x} y={menu.y} item={menu.item} onClose={closeMenu} />}
     </div>
   )
 }

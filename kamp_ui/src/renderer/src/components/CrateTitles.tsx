@@ -24,7 +24,8 @@ export function CrateTitles({
   onFocus,
   onPlay,
   onDragStart,
-  onToggleWishlist
+  onToggleWishlist,
+  onContextMenu
 }: {
   items: CrateItem[]
   focusIndex: number
@@ -40,6 +41,8 @@ export function CrateTitles({
   // own click, double-click and focus all still happen.
   onDragStart: (item: CrateItem, startX: number, startY: number) => void
   onToggleWishlist: (item: CrateItem) => void
+  // Right-click: the record's Bandcamp menu (KAMP-791).
+  onContextMenu: (item: CrateItem, index: number, e: React.MouseEvent) => void
 }): React.JSX.Element {
   const tooltip = useTooltip()
 
@@ -77,6 +80,7 @@ export function CrateTitles({
                 // These rows are real buttons whose focus matters, so nothing
                 // here preventDefaults and the native events are left alone.
                 onDoubleClick={() => onPlay(item)}
+                onContextMenu={(e) => onContextMenu(item, index, e)}
                 onPointerDown={
                   item.id === awayItemId
                     ? undefined

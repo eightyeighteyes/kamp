@@ -698,10 +698,11 @@ export const useStore = create<PlayerStore>((set, get) => ({
       ? 'desc'
       : 'asc'
     set({ sortOrder: sort, sortDir: naturalDir })
-    await get().loadLibrary()
+    // Re-run the active search under the new sort (debounced, fire-and-forget)
+    // before the library reload, so the visible results don't wait on it.
     const q = get().searchQuery
-    // Re-run the active search under the new sort (debounced, fire-and-forget).
     if (q.trim()) get().setSearchQuery(q)
+    await get().loadLibrary()
     try {
       await api.setSortOrderApi(sort, naturalDir)
     } catch {
@@ -711,6 +712,9 @@ export const useStore = create<PlayerStore>((set, get) => ({
 
   setSortDir: async (dir) => {
     set({ sortDir: dir })
+    // KAMP-518: the search results follow the direction too, not just the grid.
+    const q = get().searchQuery
+    if (q.trim()) get().setSearchQuery(q)
     await get().loadLibrary()
     try {
       await api.setSortOrderApi(get().sortOrder, dir)
@@ -744,11 +748,16 @@ export const useStore = create<PlayerStore>((set, get) => ({
       _searchTimer = null
       const controller = new AbortController()
       _searchAbort = controller
+      // Read the sort at fire time so a toggle during the debounce still lands.
+      const { sortOrder, sortDir } = get()
       api
-        .search(q, get().sortOrder, controller.signal)
+        .search(q, sortOrder, sortDir, controller.signal)
         .then((results) => {
-          // Latest-wins: only apply if the query hasn't changed since we fired.
-          if (get().searchQuery === q) set({ searchResults: results })
+          // Latest-wins: apply only if neither the query nor the sort changed
+          // since we fired — an abort can land after the response has settled.
+          const s = get()
+          if (s.searchQuery === q && s.sortOrder === sortOrder && s.sortDir === sortDir)
+            set({ searchResults: results })
         })
         .catch(() => {
           // Ignore AbortError (superseded request) and transient errors —

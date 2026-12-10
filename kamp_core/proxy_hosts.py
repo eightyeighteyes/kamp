@@ -13,11 +13,25 @@ lives, while a bare ``in`` test would accept ``evilbandcamp.com``.
 
 from __future__ import annotations
 
-import re
 from urllib.parse import urlparse, urlsplit
 
-# A bare DNS name: letters, digits, hyphens, at least one dot, no trailing dot.
-_PLAIN_HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def _is_plain_host(netloc: str) -> bool:
+    """A bare DNS name: letters, digits, hyphens, at least one dot, no empty label.
+
+    Checked label by label rather than by regex: the input is the caller's URL,
+    and a nested-quantifier pattern can be driven into polynomial backtracking
+    (CodeQL py/polynomial-redos). 253 is the DNS limit on a whole name.
+    """
+    labels = netloc.lower().split(".")
+    return (
+        len(netloc) <= 253
+        and len(labels) >= 2
+        and all(label and set(label) <= _LABEL_CHARS for label in labels)
+    )
+
 
 #: Hosts that may be reached through Electron's ``net.fetch``, which carries the
 #: user's Bandcamp session cookies. Anything not listed here could be used by a
@@ -64,7 +78,7 @@ def strict_https_host(url: str) -> str | None:
         return None
     if parts.scheme.lower() != "https":
         return None
-    if not _PLAIN_HOST.fullmatch(parts.netloc):
+    if not _is_plain_host(parts.netloc):
         return None
     return parts.netloc.lower()
 

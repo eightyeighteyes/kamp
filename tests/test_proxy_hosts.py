@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from kamp_core.proxy_hosts import (
@@ -40,12 +42,23 @@ class TestStrictHttpsHost:
             "https://[::1]/",
             "https:///no-host",
             "ftp://bandcamp.com/",
+            "https://" + "a" * 250 + ".com/",  # over the 253-char DNS limit
+            "https://bandcamp..com/",  # empty label
+            "https://localhost/",  # no dot
             "",
             "not a url",
         ],
     )
     def test_rejects_anything_ambiguous(self, url: str) -> None:
         assert strict_https_host(url) is None
+
+    def test_long_hyphen_run_is_rejected_in_linear_time(self) -> None:
+        # The input shape CodeQL flagged (py/polynomial-redos) against the old
+        # regex. A label-by-label check must reject it without backtracking.
+        url = "https://" + "a-" * 50_000 + "!.com/"
+        start = time.perf_counter()
+        assert strict_https_host(url) is None
+        assert time.perf_counter() - start < 0.5
 
 
 class TestProxyHostAllowed:

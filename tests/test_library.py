@@ -8549,14 +8549,17 @@ class TestBandcampCollection:
         """Read live, not cached: the sync writes the ledger from another process."""
         index = LibraryIndex(tmp_path / "library.db")
         url = "https://music.disasterpeace.com/album/fez"
+        # Whole-set equality, not `host in hosts`: CodeQL reads the latter as a
+        # URL substring check (py/incomplete-url-substring-sanitization).
+        expected = frozenset({"music.disasterpeace.com"})
         index.upsert_collection_item("1", mode="remote", album_url=url)
-        assert "music.disasterpeace.com" in index.collection_album_hosts()
+        assert index.collection_album_hosts() == expected
 
         index.clear_bandcamp_collection()
         assert index.collection_album_hosts() == frozenset()
 
         index.upsert_collection_item("1", mode="remote", album_url=url)
-        assert "music.disasterpeace.com" in index.collection_album_hosts()
+        assert index.collection_album_hosts() == expected
         index.close()
 
     def test_migration_v19_imports_state_file(self, tmp_path: Path) -> None:

@@ -6090,6 +6090,139 @@ class TestResolvePlaybackUri:
 
 
 # ---------------------------------------------------------------------------
+# resolve_lookahead_uri — what the gapless lookahead hands mpv (KAMP-790)
+# ---------------------------------------------------------------------------
+
+
+def _collapsed_track_index(
+    tmp_path: Path, *, file_available: bool = True
+) -> tuple[Any, int, str]:
+    """A real index holding one downloaded purchase: a file AND a stream source.
+
+    Returns (index, track_id, local_path). The stream source has no cached URL
+    and its album has no album_url, so resolving the stream cannot succeed.
+    """
+    from kamp_core.library import LibraryIndex
+
+    idx = LibraryIndex(tmp_path / "l.db")
+    c = idx._conn
+    c.execute("INSERT INTO tracks DEFAULT VALUES")
+    tid = int(c.execute("SELECT id FROM tracks").fetchone()[0])
+    local = str(tmp_path / "Level 5.flac")
+    c.execute(
+        "INSERT INTO track_sources (track_id, kind, provider, uri, is_available)"
+        " VALUES (?, 'file', 'local', ?, ?)",
+        (tid, local, 1 if file_available else 0),
+    )
+    c.execute(
+        "INSERT INTO track_sources (track_id, kind, provider, provider_item_id, uri)"
+        " VALUES (?, 'stream', 'bandcamp', 'sid', 'bandcamp://sid/5')",
+        (tid,),
+    )
+    c.commit()
+    return idx, tid, local
+
+
+def _stale_remote_snapshot(track_id: int) -> Track:
+    """A queue snapshot taken while the stream was still the preferred source.
+
+    The queue keeps Track objects for the whole session, so a track queued (or
+    restored) before its download landed still reads is_remote=True with a
+    bandcamp:// file_path, even though the DB now prefers the local file.
+    """
+    return Track(
+        file_path=Path("bandcamp://sid/5"),
+        title="Level 5",
+        artist="Artist",
+        album_artist="Artist",
+        album="Album",
+        release_date="2024",
+        track_number=5,
+        disc_number=1,
+        ext="mp3",
+        embedded_art=False,
+        mb_release_id="",
+        mb_recording_id="",
+        source="bandcamp",
+        id=track_id,
+    )
+
+
+class TestResolveLookaheadUri:
+    def test_downloaded_track_resolves_to_local_file(self, tmp_path: Path) -> None:
+        """The DB's preferred source wins over the snapshot's stale is_remote."""
+        from kamp_core.server import resolve_lookahead_uri
+
+        idx, tid, local = _collapsed_track_index(tmp_path)
+        snapshot = _stale_remote_snapshot(tid)
+        assert snapshot.is_remote  # the stale view the engine sees
+        try:
+            assert resolve_lookahead_uri(snapshot, idx, None) == local
+        finally:
+            idx.close()
+
+    def test_unresolvable_stream_returns_none(self, tmp_path: Path) -> None:
+        """A stream whose URL can't be refreshed must not reach mpv as bandcamp://."""
+        from kamp_core.server import resolve_lookahead_uri
+
+        idx, tid, _ = _collapsed_track_index(tmp_path, file_available=False)
+        try:
+            assert resolve_lookahead_uri(_stale_remote_snapshot(tid), idx, None) is None
+        finally:
+            idx.close()
+
+    def test_cdn_url_passes_through(self) -> None:
+        import time
+
+        from kamp_core.server import resolve_lookahead_uri
+
+        track = TestResolvePlaybackUri()._remote_track(
+            stream_url="https://cdn.example.com/fresh.mp3",
+            stream_url_expires_at=time.time() + 7200,
+        )
+        assert (
+            resolve_lookahead_uri(track, MagicMock(), None)
+            == "https://cdn.example.com/fresh.mp3"
+        )
+
+    def test_downloaded_next_track_transitions_gaplessly(self, tmp_path: Path) -> None:
+        """End to end through the engine: the regression in KAMP-790.
+
+        The daemon's old prefetch only armed slot 1 for an https:// result, so
+        this local path was dropped, slot 1 stayed empty, and EOF reported
+        had_lookahead=False (mpv idle, cold engine.play(), ~0.9 s gap).
+        """
+        from unittest.mock import patch as _patch
+
+        from kamp_core.playback import MpvPlaybackEngine
+        from kamp_core.server import resolve_lookahead_uri
+
+        idx, tid, local = _collapsed_track_index(tmp_path)
+        with _patch("kamp_core.playback.MpvPlaybackEngine._start_mpv"):
+            engine = MpvPlaybackEngine()
+        send = MagicMock(return_value=None)
+        engine._send_command = send  # type: ignore[method-assign]
+
+        def _resolve(track: Track) -> None:  # the daemon runs this on a thread
+            uri = resolve_lookahead_uri(track, idx, None)
+            if uri is not None and track.id is not None:
+                engine.preload_next_url(uri, track.id)
+
+        engine.on_remote_lookahead = _resolve
+        ended: list[bool] = []
+        engine.on_track_end = ended.append
+        try:
+            engine.preload_next(_stale_remote_snapshot(tid))
+            send.assert_called_once_with("loadfile", local, "append")
+            assert engine.has_lookahead
+
+            engine._handle_event({"event": "end-file", "reason": "eof"})
+            assert ended == [True]  # gapless: the daemon skips engine.play()
+        finally:
+            idx.close()
+
+
+# ---------------------------------------------------------------------------
 # Art endpoint guards for remote tracks
 # ---------------------------------------------------------------------------
 

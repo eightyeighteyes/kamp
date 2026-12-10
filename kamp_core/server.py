@@ -205,6 +205,36 @@ def resolve_playback_uri(
     return url
 
 
+def resolve_lookahead_uri(
+    track: Track,
+    index: LibraryIndex,
+    refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None,
+    check_stream_url: Callable[[str], int] | None = None,
+) -> str | None:
+    """Return what mpv's gapless slot 1 should hold for *track*, or None.
+
+    Resolves from the DB's preferred source, not the Track snapshot: the queue
+    keeps snapshots for a whole session, so a downloaded purchase queued while
+    its stream was preferred still reads is_remote=True. Its preferred source is
+    now the local file, and that path is exactly what the lookahead needs
+    (KAMP-790: an "https only" filter dropped it, and every transition gapped).
+
+    The only result rejected is an unresolved ``bandcamp:`` URI (the stream URL
+    could not be refreshed), which mpv cannot open. That drop is logged, since
+    a silent one is what hid KAMP-790.
+    """
+    uri = resolve_playback_uri(track, index, refresh_stream_url, check_stream_url)
+    if uri.startswith("bandcamp:"):
+        logger.info(
+            "lookahead: no playable uri for track %s (%s); "
+            "the next transition will not be gapless",
+            track.id,
+            uri,
+        )
+        return None
+    return uri
+
+
 # ---------------------------------------------------------------------------
 # Request / response models
 # ---------------------------------------------------------------------------

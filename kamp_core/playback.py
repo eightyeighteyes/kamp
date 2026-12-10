@@ -1198,6 +1198,11 @@ class MpvPlaybackEngine:
         # after a gapless transition would clobber it with loadfile replace.
         self.on_track_end: Callable[[bool], None] | None = None
         self.on_file_loaded: Callable[[], None] | None = None
+        # Called (outside _lock) with a newly registered remote next-track. The
+        # owner resolves its playable uri, off the calling thread because that
+        # can mean an HTTP refresh, and hands it to preload_next_url(). None
+        # leaves remote tracks without a gapless lookahead.
+        self.on_remote_lookahead: Callable[["Track"], None] | None = None
         self.on_play_state_changed: Callable[[], None] | None = None
         # Called with (left_db, right_db, crest_db, peak_db); for mono, left==right.
         self.on_audio_level: Callable[[float, float, float, float], None] | None = None
@@ -1226,8 +1231,10 @@ class MpvPlaybackEngine:
         # Path of the track pre-appended to mpv's playlist as a gapless lookahead.
         # None means mpv's playlist has only the current track (slot 0).
         self._lookahead_path: Path | None = None
-        # CDN URL for a remote-track lookahead; mutually exclusive with
-        # _lookahead_path (a track is either local or remote, never both).
+        # Resolved uri for a lookahead whose queue snapshot is remote; mutually
+        # exclusive with _lookahead_path. Usually a CDN URL, but a local path
+        # when a downloaded purchase's stale snapshot still reads remote
+        # (KAMP-790). Teardown treats both fields identically.
         self._lookahead_url: str | None = None
         # Track ID of the track registered in the lookahead slot.  Set eagerly
         # by preload_next() — before the URL is fetched — so preload_next_url()
@@ -1560,11 +1567,16 @@ class MpvPlaybackEngine:
             self._send_command("loadfile", str(path), "replace")
         self._send_command("set_property", "pause", True)
 
-    def preload_next(self, next_track: "Track | None") -> None:
+    def preload_next(self, next_track: "Track | None", *, retry: bool = False) -> None:
         """Keep mpv's slot-1 playlist entry in sync with next_track.
 
         Called after file-loaded and after any queue mutation that may change
         which track follows the current one.  Idempotent: no-op if path unchanged.
+
+        A newly registered remote next-track fires ``on_remote_lookahead`` so
+        every call site (file-loaded and all the queue-edit endpoints) gets the
+        same off-thread resolve (KAMP-790). ``retry=True`` re-fires it for the
+        same track while slot 1 is still empty, so a failed resolve is retried.
 
         _lookahead_path is cleared before playlist-remove is sent so that a
         concurrent end-file/eof event on the reader thread sees has_lookahead=False
@@ -1577,50 +1589,69 @@ class MpvPlaybackEngine:
         _lookahead_path mutation, and the playlist-remove/loadfile send happen
         atomically with respect to a concurrent end-file/eof handler.
         """
-        # Remote tracks: CDN URL is resolved asynchronously by preload_next_url();
-        # passing the raw bandcamp: URI to mpv would silently fail.
-        path = (
-            None
-            if (next_track is None or next_track.is_remote)
-            else next_track.file_path
-        )
+        # Remote tracks: the playable uri is resolved off-thread by
+        # on_remote_lookahead, which hands it to preload_next_url(); passing the
+        # raw bandcamp: URI to mpv would silently fail.
+        is_remote = next_track is not None and next_track.is_remote
+        path = None if (next_track is None or is_remote) else next_track.file_path
         next_id = next_track.id if next_track is not None else None
         with self._lock:
-            # Idempotent: no-op when the registered lookahead track hasn't changed.
-            # For remote tracks path is always None, so _lookahead_id distinguishes
-            # "same remote track" from "different remote track in the lookahead slot."
-            if path == self._lookahead_path and next_id == self._lookahead_id:
-                return
-            if self._lookahead_path is not None or self._lookahead_url is not None:
-                self._lookahead_path = (
-                    None  # clear before sending remove (see docstring)
-                )
-                self._lookahead_url = None
-                self._send_command("playlist-remove", 1)
-            # Register the incoming track eagerly so preload_next_url() can reject
-            # stale pre-fetch results that arrive after a subsequent queue change.
-            self._lookahead_id = next_id
-            if path is not None:
-                # Skip the append when we're within the gapless danger window.
-                # mpv would trigger an immediate EOF transition the moment the
-                # file lands in slot 1, stopping time-pos events and leaving the
-                # queue in a half-transitioned state.  on_track_end will start
-                # the next track via engine.play() when the current track ends.
-                if (
-                    self.state.duration > 0
-                    and self.state.position > self.state.duration - _GAPLESS_GUARD_SECS
-                ):
-                    return
-                self._send_command("loadfile", str(path), "append")
-                self._lookahead_path = path
+            fire_hook = self._sync_lookahead_slot(path, next_id, is_remote, retry)
+        # Outside the lock: _lock is a plain Lock, and a hook that resolves
+        # synchronously calls preload_next_url(), which takes it again.
+        if fire_hook and next_track is not None and self.on_remote_lookahead:
+            self.on_remote_lookahead(next_track)
+
+    def _sync_lookahead_slot(
+        self, path: Path | None, next_id: int | None, is_remote: bool, retry: bool
+    ) -> bool:
+        """preload_next's locked body. Returns True when the remote hook should fire."""
+        slot_armed = self._lookahead_path is not None or self._lookahead_url is not None
+        # Idempotent: no-op when the registered lookahead track hasn't changed.
+        # For remote tracks path is always None, so _lookahead_id distinguishes
+        # "same remote track" from "different remote track in the lookahead slot."
+        # An armed slot for the same id is also kept when the snapshot's path
+        # differs: a fresh local snapshot of a track whose stale remote snapshot
+        # armed slot 1 with its local file (via preload_next_url) would otherwise
+        # remove and re-append it, and inside the guard window lose gapless
+        # (KAMP-790). Only real ids count: two id-less tracks are not "the same".
+        if next_id == self._lookahead_id and (
+            path == self._lookahead_path or (next_id is not None and slot_armed)
+        ):
+            # file-loaded passes retry=True so a resolve that failed (e.g. at
+            # startup, before Electron's proxy relay is up) is tried again.
+            return retry and is_remote and not slot_armed
+        if slot_armed:
+            self._lookahead_path = None  # clear before sending remove (see docstring)
+            self._lookahead_url = None
+            self._send_command("playlist-remove", 1)
+        # Register the incoming track eagerly so preload_next_url() can reject
+        # stale pre-fetch results that arrive after a subsequent queue change.
+        self._lookahead_id = next_id
+        if path is not None:
+            # Skip the append when we're within the gapless danger window.
+            # mpv would trigger an immediate EOF transition the moment the
+            # file lands in slot 1, stopping time-pos events and leaving the
+            # queue in a half-transitioned state.  on_track_end will start
+            # the next track via engine.play() when the current track ends.
+            if (
+                self.state.duration > 0
+                and self.state.position > self.state.duration - _GAPLESS_GUARD_SECS
+            ):
+                return False
+            self._send_command("loadfile", str(path), "append")
+            self._lookahead_path = path
+        return is_remote
 
     def preload_next_url(self, url: str, track_id: int) -> None:
-        """Pre-load a CDN URL into mpv's slot-1 for gapless remote-track playback.
+        """Pre-load a resolved uri into mpv's slot-1 for a remote-snapshot track.
 
-        Called from a background thread once the CDN URL for the next remote
-        track has been resolved.  Discards stale results whose track_id no
-        longer matches the registered lookahead track (i.e. the queue changed
-        while the pre-fetch was in flight).
+        Called (usually from a background thread) once on_remote_lookahead has
+        resolved the track's preferred source. The uri is anything mpv can open:
+        a CDN URL for a stream, or a local path for a downloaded purchase whose
+        queue snapshot is stale (KAMP-790). Discards stale results whose
+        track_id no longer matches the registered lookahead track (i.e. the
+        queue changed while the resolve was in flight).
         """
         with self._lock:
             if self._lookahead_id != track_id:

@@ -364,6 +364,16 @@ NULLing or deleting a column unlinks a value; it does not erase it. Everything h
 ## macOS CFRunLoop constraint
 Any macOS API that dispatches callbacks on the main GCD queue (`dispatch_get_main_queue()`) will not work in the kamp Python server process. The main thread runs asyncio/uvicorn, which does not pump a CFRunLoop. Affected APIs include: `MPRemoteCommandCenter`, `NSDistributedNotificationCenter`, `NSTimer`, and any delegate/target-action pattern that assumes an AppKit main loop. Features requiring these APIs must live in the Electron main process (which has a real CFRunLoop) or in a dedicated helper subprocess.
 
+## The relay allowlist trusts the collection, not the caller — KAMP-638
+
+Custom artist domains (`music.acampbellpayne.com`) reach the Electron relay only because they are the exact host of an `album_url` in `bandcamp_collection`. That column has one writer, `upsert_collection_item`, fed from Bandcamp's authenticated collection API. **Any new writer of `album_url` widens the relay allowlist.** Before adding one, check that its value can't come from an extension or an HTTP caller.
+- **Validate with a parse both stacks agree on, not just Python's.** `urlparse("https://evil.com\\@bandcamp.com/").hostname` is `bandcamp.com`, but Chromium treats `\` as a path separator and requests `evil.com`. The old allowlist admitted that URL. `strict_https_host` (`proxy_hosts.py`) accepts only a bare DNS-name authority over https, with no userinfo, port, `%`, `\`, IP literal or trailing dot.
+- **A host you allow can redirect anywhere, so the URL you allowed is not the URL that gets fetched.** `relayRedirectAllowed` (`kamp_ui/src/main/relayRedirect.ts`) requires https, and lets only a hop *from* a Bandcamp host change hosts. Without it, a custom domain could 302 to bandcamp.com and have the user's cookies attached. In Electron, `request.abort()` emits `'abort'`, not `'error'`, so resolve the promise yourself or it hangs.
+- **Cookies are scoped by Chromium, not by Kamp.** Custom-domain fetches go out without session cookies, the same as macOS dev. Don't "fix" an owner-only custom-domain release by sending cookies there.
+- **Read the allowlist live, off the event loop.** The sync writes the ledger from a spawn subprocess, so an in-server cache would go stale. `_validate_proxy_url` queries only after the static check fails, via `asyncio.to_thread`.
+- **A red relay test hangs rather than fails.** A test that waits on `ws.receive_json()` for a broadcast the old code never sends blocks forever. Stop it with TaskStop, and don't take the hang for a harness bug.
+- **On this Windows machine, run pytest as `poetry run python -m pytest`.** Smart App Control blocks the unsigned `pytest.exe` launcher (KAMP-786).
+
 ## Bandcamp CDN downloads (popplers5) — KAMP-636
 
 **The CDN host is not the Cloudflare-protected host.** `popplers5.bandcamp.com` is plain nginx (`Server: nginx`, genuine 404s, no `cf-*` headers) and answers `requests` on every platform, PyInstaller and Windows dev included. Only `bandcamp.com` itself is bot-managed. So the proxy gate above applies to **API/page traffic only** — never extend it to the CDN leg, which cannot round-trip a multi-hundred-MB body through the JSON relay anyway.

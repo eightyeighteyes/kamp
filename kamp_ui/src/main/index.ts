@@ -26,6 +26,7 @@ import { describeLoginCompleteFailure } from './bandcampLoginError'
 import { appendStderrTail, describeDaemonExit } from './daemonFatal'
 import { guardHelperProcess } from './helperPipe'
 import { shouldInjectKampToken } from './kampTokenScope'
+import { isBandcampCookieDomain, relayRedirectAllowed } from './relayRedirect'
 import type { FrameIds } from './kampTokenScope'
 import {
   diagnosticsEnabled,
@@ -717,8 +718,13 @@ function bandcampSession(): Electron.Session {
   // Electron's header handling and crash the main process.  onHeadersReceived
   // fires before ClientRequest processes the response, so sanitising here
   // intercepts it in time.
+  //
+  // Every https host, not just Bandcamp's (KAMP-638): the relay now fetches
+  // artists' custom domains, which are servers the artist controls, and one
+  // bad header must not be able to crash Kamp.  Only the login window and the
+  // relay use this partition, so nothing else is affected.
   ses.webRequest.onHeadersReceived(
-    { urls: ['https://bandcamp.com/*', 'https://*.bandcamp.com/*', 'https://*.bcbits.com/*'] },
+    { urls: ['https://*/*'] },
     (details, callback) => {
       if (!details.responseHeaders) {
         callback({})
@@ -738,16 +744,6 @@ function bandcampSession(): Electron.Session {
 
   _bandcampSession = ses
   return ses
-}
-
-function isBandcampCookieDomain(domain: string | undefined): boolean {
-  const d = (domain ?? '').replace(/^\./, '')
-  return (
-    d === 'bandcamp.com' ||
-    d.endsWith('.bandcamp.com') ||
-    d === 'bcbits.com' ||
-    d.endsWith('.bcbits.com')
-  )
 }
 
 /** URL to pass to cookies.remove() for a cookie read back from the store. */
@@ -1734,7 +1730,25 @@ app.whenReady().then(async () => {
         }
         // Track the final URL through redirects (popplers5.bandcamp.com →
         // bcbits.com). followRedirect() must be called synchronously here.
+        //
+        // KAMP-638: the daemon may now ask for an artist's custom domain.  Its
+        // session cookies are scoped to .bandcamp.com, so Chromium sends that
+        // host none, exactly as macOS dev's requests.Session does.  A redirect
+        // could still carry the request somewhere cookies DO attach, or off
+        // https; relayRedirectAllowed refuses both (see relayRedirect.ts).
         request.on('redirect', (_code, _method, redirectUrl) => {
+          if (!relayRedirectAllowed(finalUrl, redirectUrl)) {
+            // abort() emits 'abort', not 'error', so resolve here or the
+            // promise would hang until the daemon's own timeout.
+            request.abort()
+            resolve({
+              status: 502,
+              body: `relay refused redirect ${finalUrl} -> ${redirectUrl}`,
+              contentType: 'text/plain',
+              url: finalUrl
+            })
+            return
+          }
           finalUrl = redirectUrl
           request.followRedirect()
         })

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -77,6 +78,8 @@ def mock_index() -> MagicMock:
     # identity (KAMP-633). Real dict (not a MagicMock) so `.get()` yields None and
     # from_track leaves the canonical fields None; tests needing them override.
     index.album_identity_for_ids.return_value = {}
+    # Default: no custom artist domains in the collection (KAMP-638).
+    index.collection_album_hosts.return_value = frozenset()
     return index
 
 
@@ -4487,6 +4490,8 @@ class TestBandcampProxyEndpoints:
             "https://api.bandcamp.com/api/tralbum/2/info",
             "https://f4.bcbits.com/img/a1234567890_10.jpg",
             "https://t4.bcbits.com/stream/some-track",
+            # KAMP-638: a custom artist domain from the user's own collection.
+            "https://music.acampbellpayne.com/album/trails-stations",
         ],
     )
     def test_proxy_fetch_allows_bandcamp_urls(
@@ -4500,6 +4505,9 @@ class TestBandcampProxyEndpoints:
         """Legitimate Bandcamp hostnames must not be rejected by the allowlist."""
         import threading
 
+        mock_index.collection_album_hosts.return_value = frozenset(
+            {"music.acampbellpayne.com"}
+        )
         app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
         c = TestClient(app)
         responses: list = []
@@ -4541,18 +4549,39 @@ class TestBandcampProxyEndpoints:
             "https://bandcamp.com.evil.com/api",
             "http://127.0.0.1:9000/internal",
             "https://bcbits.com/img/fake.jpg",
+            # KAMP-638: hosts not derived from the collection stay rejected.
+            "https://evil.example.com/steal",
+            # Exact match only: a collection apex admits none of its subdomains.
+            "https://evil.snappedankles.com/album/a",
+            # Python reads bandcamp.com here; Chromium would request evil.com.
+            "https://evil.com\\@bandcamp.com/api",
+            "http://bandcamp.com/api",
+            "https://bandcamp.com:8443/api",
+            "http://music.acampbellpayne.com/album/trails-stations",
         ],
     )
     def test_proxy_fetch_rejects_non_bandcamp_urls(
-        self, client: TestClient, url: str
+        self,
+        client: TestClient,
+        mock_index: MagicMock,
+        url: str,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Non-Bandcamp URLs must be rejected with 422 before any broadcast."""
-        response = client.post(
-            "/api/v1/bandcamp/proxy-fetch",
-            json={"url": url, "method": "GET", "headers": {}, "body": None},
+        """Non-Bandcamp URLs are rejected with 422 before any broadcast, and logged."""
+        mock_index.collection_album_hosts.return_value = frozenset(
+            {"music.acampbellpayne.com", "snappedankles.com"}
         )
+        with caplog.at_level(logging.WARNING, logger="kamp_core.server"):
+            response = client.post(
+                "/api/v1/bandcamp/proxy-fetch",
+                json={"url": url, "method": "GET", "headers": {}, "body": None},
+            )
         assert response.status_code == 422
         assert "not allowed" in response.json()["detail"]
+        # The rejection must be visible server-side, not only as a caller's 422.
+        rejected = [r for r in caplog.records if "proxy-fetch rejected" in r.message]
+        assert rejected and rejected[0].levelno == logging.WARNING
+        assert repr(url) in rejected[0].getMessage()
 
     def test_proxy_fetch_timeout_removes_from_pending(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock

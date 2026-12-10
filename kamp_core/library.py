@@ -43,6 +43,8 @@ import mutagen.mp3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from .proxy_hosts import strict_https_host
+
 logger = logging.getLogger(__name__)
 
 #: The only off-switch for KAMP-750's fail-closed credential storage.
@@ -5021,6 +5023,33 @@ class LibraryIndex:
             " WHERE mode = 'preorder'"
         ).fetchall()
         return {r["sale_item_id"]: r["num_streamable_tracks"] for r in rows}
+
+    def collection_album_hosts(self) -> frozenset[str]:
+        """Hosts of the collection's album pages, for the Electron relay (KAMP-638).
+
+        Bandcamp artists can serve their store from their own domain, and the
+        relay must reach those pages to index stream tracks. These hosts are
+        trustworthy because ``album_url`` has exactly one writer,
+        ``upsert_collection_item``, fed from Bandcamp's authenticated collection
+        API -- never from a caller of the relay.
+
+        Deliberately uncached: the stream sync writes the ledger from a spawned
+        subprocess, so a cache here would need cross-process invalidation. The
+        relay asks only after the static allowlist has already said no.
+        """
+        rows = self._conn.execute(
+            "SELECT DISTINCT album_url FROM bandcamp_collection WHERE album_url != ''"
+        ).fetchall()
+        hosts: set[str] = set()
+        for r in rows:
+            host = strict_https_host(r["album_url"])
+            if host is None:
+                logger.debug(
+                    "collection_album_hosts: not relayable: %r", r["album_url"]
+                )
+            else:
+                hosts.add(host)
+        return frozenset(hosts)
 
     def upsert_collection_item(
         self,

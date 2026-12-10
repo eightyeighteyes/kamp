@@ -8516,6 +8516,52 @@ class TestBandcampCollection:
         assert index.get_collection_state() == {}
         index.close()
 
+    def test_collection_album_hosts_keeps_only_plain_https_hosts(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-638: custom artist domains become relayable, nothing ambiguous does."""
+        index = LibraryIndex(tmp_path / "library.db")
+        urls = {
+            "1": "https://Music.ACampbellPayne.com/album/trails-stations",
+            "2": "https://shop.snappedankles.com/album/a",
+            "3": "https://shop.snappedankles.com/album/b",  # duplicate host
+            "4": "https://artist.bandcamp.com/album/c",
+            "5": "http://plain.example.com/album/d",
+            "6": "https://ported.example.com:8443/album/e",
+            "7": "https://user@userinfo.example.com/album/f",
+            "8": "",
+        }
+        for sid, url in urls.items():
+            index.upsert_collection_item(sid, mode="remote", album_url=url)
+
+        hosts = index.collection_album_hosts()
+        index.close()
+
+        assert hosts == frozenset(
+            {
+                "music.acampbellpayne.com",
+                "shop.snappedankles.com",
+                "artist.bandcamp.com",
+            }
+        )
+
+    def test_collection_album_hosts_tracks_the_ledger(self, tmp_path: Path) -> None:
+        """Read live, not cached: the sync writes the ledger from another process."""
+        index = LibraryIndex(tmp_path / "library.db")
+        url = "https://music.disasterpeace.com/album/fez"
+        # Whole-set equality, not `host in hosts`: CodeQL reads the latter as a
+        # URL substring check (py/incomplete-url-substring-sanitization).
+        expected = frozenset({"music.disasterpeace.com"})
+        index.upsert_collection_item("1", mode="remote", album_url=url)
+        assert index.collection_album_hosts() == expected
+
+        index.clear_bandcamp_collection()
+        assert index.collection_album_hosts() == frozenset()
+
+        index.upsert_collection_item("1", mode="remote", album_url=url)
+        assert index.collection_album_hosts() == expected
+        index.close()
+
     def test_migration_v19_imports_state_file(self, tmp_path: Path) -> None:
         import json
         import sqlite3

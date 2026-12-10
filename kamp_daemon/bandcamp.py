@@ -1095,6 +1095,10 @@ def download_single_album(
         if status_callback:
             status_callback(f"Fetching collection for {sale_item_id}…")
         collection = _fetch_collection(fan_id, session, index)
+        # The walk already holds every queued item's URL: keep them, so the rest
+        # of the queue downloads via the fast path and the size backfill has
+        # something to probe (KAMP-637).
+        store_queued_redownload_urls(index, collection)
 
         target_id = int(sale_item_id)
         item = next((i for i in collection if i.get("sale_item_id") == target_id), None)
@@ -2189,6 +2193,23 @@ def prefetch_redownload_urls(
         # strand them on the slow per-item path for the rest of the drain.
         state.attempted |= missing
         state.last_walk_at = now()
+    return store_queued_redownload_urls(index, collection)
+
+
+def store_queued_redownload_urls(
+    index: "LibraryIndex", collection: list[dict[str, Any]]
+) -> int:
+    """Store every URL *collection* holds for a queued row that lacks one.
+
+    Both collection walks (the prefetch and the per-item fallback in
+    :func:`download_single_album`) go through here, so a walk serves the whole
+    queue, not just the id that paid for it (KAMP-637). The queue is re-read
+    AFTER the walk: a relayed walk takes ~40 s on Windows, and albums queued
+    from the UI during it would otherwise buy a second walk each.
+
+    Returns the number of rows populated.
+    """
+    missing = {pid for pid, url in index.download_redownload_urls().items() if not url}
     n = 0
     for item in collection:
         sid = item.get("sale_item_id")

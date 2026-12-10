@@ -4561,6 +4561,40 @@ class TestDownloadSingleAlbum:
         fetch.assert_called_once()  # fell back to the collection re-fetch
         fan.assert_called_once()
 
+    def test_fallback_walk_stores_urls_for_the_rest_of_the_queue(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-637: the fallback walks the WHOLE collection, then kept one URL.
+        After a failed prefetch (relay timeout or 429) every item took this path,
+        so every item paid a full walk and the size backfill, which only probes
+        rows with a stored URL, never had anything to size."""
+        from kamp_core.library import LibraryIndex
+
+        index = LibraryIndex(tmp_path / "library.db")
+        for sid in ("42", "43", "44"):
+            index.enqueue_download(sid)
+        collection = [self._collection_item(s) for s in ("42", "43", "44")]
+
+        with (
+            patch(
+                "kamp_daemon.bandcamp._ensure_session",
+                return_value=_make_session_data(),
+            ),
+            patch(
+                "kamp_daemon.bandcamp._make_requests_session", return_value=MagicMock()
+            ),
+            patch("kamp_daemon.bandcamp._get_fan_info", return_value=(1, "u")),
+            patch("kamp_daemon.bandcamp._fetch_collection", return_value=collection),
+            patch(
+                "kamp_daemon.bandcamp._download_item", return_value=tmp_path / "a.zip"
+            ),
+        ):
+            download_single_album(_bc_config(tmp_path), tmp_path / "w", index, "42")
+
+        urls = index.download_redownload_urls()
+        assert urls["43"] == "https://bandcamp.com/download?id=43"
+        assert urls["44"] == "https://bandcamp.com/download?id=44"
+
 
 class TestParseSizeMb:
     """_parse_size_mb: Bandcamp download-page size string → bytes (KAMP-574)."""
@@ -4706,6 +4740,42 @@ class TestPrefetchRedownloadUrls:
         index.set_download_redownload_url.assert_called_once_with(
             "111", "https://dl/111"
         )
+
+    def test_stores_urls_for_items_queued_during_the_walk(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """KAMP-637: a relayed walk takes ~40 s on Windows, and albums queued one
+        at a time from the UI land WHILE it runs. Filling only the ids that were
+        missing when the walk started threw their URLs away, so the very next item
+        bought a second full walk — a 40 s stall per item and nothing for the size
+        backfill to probe. The walk must serve every row queued when it finishes."""
+        from kamp_core.library import LibraryIndex
+
+        index = LibraryIndex(tmp_path / "library.db")
+        index.enqueue_download("111")
+
+        def walk(*_args: object) -> list[dict[str, Any]]:
+            index.enqueue_download("222")  # queued from the UI mid-walk
+            index.enqueue_download("333")
+            return [
+                {"sale_item_id": int(s), "redownload_url": f"https://dl/{s}"}
+                for s in ("111", "222", "333")
+            ]
+
+        mocker.patch("kamp_daemon.bandcamp._get_fan_info", return_value=(1, "u"))
+        fetch = mocker.patch("kamp_daemon.bandcamp._fetch_collection", side_effect=walk)
+        state = PrefetchState()
+
+        n = prefetch_redownload_urls(index, MagicMock(), state=state)
+        # The prepare for the next item: everything is resolved, so no walk.
+        again = prefetch_redownload_urls(index, MagicMock(), state=state)
+
+        assert n == 3
+        assert again == 0
+        assert fetch.call_count == 1
+        assert index.download_redownload_urls() == {
+            s: f"https://dl/{s}" for s in ("111", "222", "333")
+        }
 
     # -- attempted-set guard (KAMP-637) -------------------------------------
     # The prefetch now runs before every item, not once per drain. Bandcamp's

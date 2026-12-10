@@ -467,6 +467,50 @@ class TestOnTrackEnded:
 
 
 # ---------------------------------------------------------------------------
+# No play instance started — never scrobble timestamp 0 (KAMP-732)
+#
+# A Scrobbler that has never seen on_track_changed has _play_start_timestamp 0.
+# That happens when the restored track fails to load at startup (file-loaded
+# never fires) and when Last.fm is connected mid-track (a fresh Scrobbler is
+# built while the track is already playing). A scrobble then carries the Unix
+# epoch as its timestamp, which is never right.
+# ---------------------------------------------------------------------------
+
+
+class TestNoPlayInstance:
+    def test_on_track_ended_without_track_changed_does_not_scrobble(self) -> None:
+        """The KAMP-732 log: the restored track never loaded, yet EOF scrobbled."""
+        s, net = _make_scrobbler()
+        s.on_track_ended(_track())
+        net.scrobble.assert_not_called()
+
+    def test_tick_past_threshold_without_track_changed_does_not_scrobble(
+        self,
+    ) -> None:
+        """Runtime connect mid-track: ticks accumulate, but no instance began."""
+        s, net = _make_scrobbler()
+        t = _track()
+        with patch("kamp_core.scrobbler.time.monotonic") as mock_mono:
+            for i in range(0, 40):
+                mock_mono.return_value = 1000.0 + i
+                s.tick(t, playing=True)
+        net.scrobble.assert_not_called()
+
+    def test_next_loaded_track_scrobbles_normally_after_a_skipped_instance(
+        self,
+    ) -> None:
+        """The guard only suppresses the instance that never began."""
+        s, net = _make_scrobbler()
+        t = _track()
+        s.on_track_ended(t)  # connected mid-track: suppressed
+        with patch("kamp_core.scrobbler.time.time", return_value=1_700_000_000.0):
+            s.on_track_changed(t)
+        s.on_track_ended(t)
+        net.scrobble.assert_called_once()
+        assert net.scrobble.call_args.kwargs["timestamp"] == 1_700_000_000
+
+
+# ---------------------------------------------------------------------------
 # Worker-thread async behaviour — explicit, no draining helper (KAMP-284)
 # ---------------------------------------------------------------------------
 

@@ -171,6 +171,7 @@ class Scrobbler:
 
             if (
                 track is not None
+                and self._instance_started()
                 and not self._scrobbled
                 and self._play_listening_secs
                 >= _scrobble_threshold_secs(track.duration)
@@ -198,7 +199,7 @@ class Scrobbler:
         ts = 0
         secs = 0.0
         with self._state_lock:
-            if not self._scrobbled:
+            if self._instance_started() and not self._scrobbled:
                 self._scrobbled = True
                 should_scrobble = True
                 ts = self._play_start_timestamp
@@ -209,6 +210,17 @@ class Scrobbler:
                     kind="scrobble", track=track, timestamp=ts, listened_secs=secs
                 )
             )
+
+    def _instance_started(self) -> bool:
+        """True once on_track_changed has begun a play instance (KAMP-732).
+
+        Until then the start timestamp is 0, so any scrobble would claim the
+        Unix epoch. That state is reached when the restored track fails to load
+        (file-loaded never fires) or when Last.fm is connected mid-track (a
+        fresh Scrobbler is built while the track plays). Caller holds
+        _state_lock.
+        """
+        return self._play_start_timestamp != 0
 
     def flush(self) -> None:
         """Block until all enqueued HTTP jobs have completed.

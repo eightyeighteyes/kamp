@@ -41,13 +41,15 @@ from kamp_daemon.bandcamp import (
     fetch_album_art_bytes,
     fetch_album_tracks,
     fetch_stream_url,
-    get_download_size_bytes,
     mark_collection_synced,
     parse_album_keywords,
     parse_tralbum,
     prefetch_redownload_urls,
+    probe_download_size,
     refresh_stream_url,
     RateLimited,
+    SizeProbe,
+    SizeProbeState,
     sync_collection_stream,
     sync_new_purchases,
 )
@@ -4620,16 +4622,24 @@ class TestParseSizeMb:
         assert _parse_size_mb("unknown") is None
 
 
-class TestGetDownloadSizeBytes:
-    """get_download_size_bytes: read size_mb from the download page (KAMP-574)."""
+class TestProbeDownloadSize:
+    """probe_download_size: size_mb from the download page, or why not (KAMP-574/637).
 
-    def _session(self, blob: dict[str, Any]) -> MagicMock:
+    Every failure carries a reason. The backfill logs it, so "no size" can be told
+    apart from a relay timeout or a page with no download_items.
+    """
+
+    def _session(self, blob: dict[str, Any], status: int = 200) -> MagicMock:
         session = MagicMock()
         resp = MagicMock()
+        resp.status_code = status
         resp.text = _make_pagedata_html(blob)
         resp.raise_for_status = MagicMock()
         session.get.return_value = resp
         return session
+
+    def _probe(self, session: MagicMock, fmt: str = "flac") -> SizeProbe:
+        return probe_download_size("https://bc/download?x", fmt, session)
 
     def test_returns_bytes_for_format(self) -> None:
         blob = {
@@ -4637,50 +4647,48 @@ class TestGetDownloadSizeBytes:
                 {"downloads": {"flac": {"url": "x", "size_mb": "252.2MB"}}}
             ]
         }
-        assert (
-            get_download_size_bytes(
-                "https://bc/download?x", "flac", self._session(blob)
-            )
-            == 252_200_000
-        )
+        assert self._probe(self._session(blob)) == SizeProbe(252_200_000, None)
 
-    def test_none_when_format_absent(self) -> None:
+    def test_format_absent_names_what_is_available(self) -> None:
         blob = {"download_items": [{"downloads": {"mp3-v0": {"size_mb": "81MB"}}}]}
-        assert (
-            get_download_size_bytes(
-                "https://bc/download?x", "flac", self._session(blob)
-            )
-            is None
-        )
+        probe = self._probe(self._session(blob))
+        assert probe.size is None
+        assert probe.reason is not None
+        assert "flac" in probe.reason and "mp3-v0" in probe.reason
 
-    def test_none_when_no_downloads(self) -> None:
-        blob = {"download_items": [{"downloads": {}}]}
-        assert (
-            get_download_size_bytes(
-                "https://bc/download?x", "flac", self._session(blob)
-            )
-            is None
-        )
+    def test_no_downloads_yet(self) -> None:
+        probe = self._probe(self._session({"download_items": [{"downloads": {}}]}))
+        assert probe.size is None and probe.reason
 
-    def test_logs_why_an_unusable_size_mb_yielded_none(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """KAMP-637: a present-but-unparseable size_mb must be distinguishable
-        from a network failure in the log — silence is how "no sizes, ever" hid."""
+    def test_no_download_items(self) -> None:
+        probe = self._probe(self._session({"download_items": []}))
+        assert probe == SizeProbe(None, "no download_items")
+
+    def test_unusable_size_mb_is_named(self) -> None:
         blob = {"download_items": [{"downloads": {"flac": {"size_mb": "lots"}}}]}
-        with caplog.at_level(logging.DEBUG, logger="kamp_daemon.bandcamp"):
-            result = get_download_size_bytes(
-                "https://bc/download?x", "flac", self._session(blob)
-            )
+        probe = self._probe(self._session(blob))
+        assert probe.size is None
+        assert probe.reason is not None and "lots" in probe.reason
 
-        assert result is None
-        assert "size probe" in caplog.text
-        assert "lots" in caplog.text
-
-    def test_none_on_network_error(self) -> None:
+    def test_relay_failure_is_named(self) -> None:
+        """The relay POST raising (Electron never answering) was the silent case."""
         session = MagicMock()
-        session.get.side_effect = RuntimeError("boom")
-        assert get_download_size_bytes("https://bc/download?x", "flac", session) is None
+        session.get.side_effect = RuntimeError("Read timed out")
+        probe = self._probe(session)
+        assert probe.size is None
+        assert probe.reason is not None and "Read timed out" in probe.reason
+
+    def test_http_error_is_named(self) -> None:
+        session = self._session({}, status=503)
+        session.get.return_value.raise_for_status.side_effect = RuntimeError("HTTP 503")
+        probe = self._probe(session)
+        assert probe.size is None
+        assert probe.reason is not None and "503" in probe.reason
+
+    def test_rate_limit_raises(self) -> None:
+        """A 429 is account-wide; the caller must see it to back off."""
+        with pytest.raises(RateLimited):
+            self._probe(self._session({}, status=429))
 
 
 def _advancing_clock(step: float = 3600.0) -> Callable[[], float]:
@@ -5006,6 +5014,11 @@ class TestPrefetchRedownloadUrls:
         assert fetch.call_count == 2
 
 
+def _probes(*sizes: int | None) -> list[SizeProbe]:
+    """Probe results for the given sizes; a None size carries a failure reason."""
+    return [SizeProbe(s, None if s is not None else "no size") for s in sizes]
+
+
 class TestBackfillDownloadSizes:
     """backfill_download_sizes: estimate File Size on queued items (KAMP-574)."""
 
@@ -5017,8 +5030,8 @@ class TestBackfillDownloadSizes:
             "b": "https://bc/download?sid=b",
         }
         mocker.patch(
-            "kamp_daemon.bandcamp.get_download_size_bytes",
-            side_effect=[81_000_000, 252_000_000],
+            "kamp_daemon.bandcamp.probe_download_size",
+            side_effect=_probes(81_000_000, 252_000_000),
         )
         updated: list[str] = []
         slept: list[float] = []
@@ -5046,8 +5059,8 @@ class TestBackfillDownloadSizes:
         }
         # 'a' has no size_mb (None); 'b' resolves.
         mocker.patch(
-            "kamp_daemon.bandcamp.get_download_size_bytes",
-            side_effect=[None, 100_000_000],
+            "kamp_daemon.bandcamp.probe_download_size",
+            side_effect=_probes(None, 100_000_000),
         )
         n = backfill_download_sizes(index, "flac", MagicMock(), sleep=lambda _s: None)
         assert n == 1
@@ -5058,7 +5071,7 @@ class TestBackfillDownloadSizes:
     def test_noop_when_nothing_queued(self, mocker: MockerFixture) -> None:
         index = _mock_index()
         index.queued_downloads_missing_size.return_value = []
-        size = mocker.patch("kamp_daemon.bandcamp.get_download_size_bytes")
+        size = mocker.patch("kamp_daemon.bandcamp.probe_download_size")
         n = backfill_download_sizes(index, "flac", MagicMock())
         assert n == 0
         size.assert_not_called()  # nothing to size
@@ -5073,7 +5086,8 @@ class TestBackfillDownloadSizes:
         fetch = mocker.patch("kamp_daemon.bandcamp._fetch_collection")
         fan = mocker.patch("kamp_daemon.bandcamp._get_fan_info")
         mocker.patch(
-            "kamp_daemon.bandcamp.get_download_size_bytes", return_value=50_000_000
+            "kamp_daemon.bandcamp.probe_download_size",
+            return_value=SizeProbe(50_000_000, None),
         )
         n = backfill_download_sizes(index, "flac", MagicMock(), sleep=lambda _s: None)
         assert n == 1
@@ -5095,13 +5109,116 @@ class TestBackfillDownloadSizes:
         fan = mocker.patch("kamp_daemon.bandcamp._get_fan_info")
         fetch = mocker.patch("kamp_daemon.bandcamp._fetch_collection")
         mocker.patch(
-            "kamp_daemon.bandcamp.get_download_size_bytes",
-            side_effect=[81_000_000, 252_000_000],
+            "kamp_daemon.bandcamp.probe_download_size",
+            side_effect=_probes(81_000_000, 252_000_000),
         )
         n = backfill_download_sizes(index, "flac", MagicMock(), sleep=lambda _s: None)
         assert n == 2
         fetch.assert_not_called()
         fan.assert_not_called()
+
+    # -- visibility (KAMP-637) ----------------------------------------------
+    # The daemon logs at INFO, and every probe failure used to log at DEBUG, so
+    # "no sizes, ever" on Windows left nothing in daemon.log to diagnose it by.
+    # A failure is now a WARNING, once per (item, reason): the loop runs every
+    # 8 s and would otherwise fill the rotating log with the same line.
+
+    def _one_item(self) -> MagicMock:
+        index = _mock_index()
+        index.queued_downloads_missing_size.return_value = ["a"]
+        index.download_redownload_urls.return_value = {"a": "https://bc/download?a"}
+        return index
+
+    def _warnings(self, caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    def test_failure_warns_once_per_item_and_reason(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        index = self._one_item()
+        probe = mocker.patch(
+            "kamp_daemon.bandcamp.probe_download_size",
+            return_value=SizeProbe(None, "format 'flac' absent"),
+        )
+        state = SizeProbeState()
+
+        with caplog.at_level(logging.DEBUG, logger="kamp_daemon.bandcamp"):
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            first = self._warnings(caplog)
+            probe.return_value = SizeProbe(None, "relay error: timed out")
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+
+        assert len(first) == 1
+        assert "a" in first[0] and "format 'flac' absent" in first[0]
+        # A different reason is new information, so it warns again.
+        assert len(self._warnings(caplog)) == 2
+        assert "relay error: timed out" in self._warnings(caplog)[1]
+
+    def test_requeued_item_warns_again(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The dedupe is pruned to the queue, so it can't grow without bound and an
+        item that left and came back is reported afresh."""
+        index = self._one_item()
+        mocker.patch(
+            "kamp_daemon.bandcamp.probe_download_size",
+            return_value=SizeProbe(None, "no download_items"),
+        )
+        state = SizeProbeState()
+
+        with caplog.at_level(logging.WARNING, logger="kamp_daemon.bandcamp"):
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            index.queued_downloads_missing_size.return_value = []
+            index.download_redownload_urls.return_value = {}
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            assert state.warned == set()
+            index.queued_downloads_missing_size.return_value = ["a"]
+            index.download_redownload_urls.return_value = {"a": "https://bc/x"}
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+
+        assert len(self._warnings(caplog)) == 2
+
+    def test_rate_limit_reaches_the_worker(self, mocker: MockerFixture) -> None:
+        """The worker backs off on a 429, but only if the probe lets it through.
+        Swallowing it meant a rate-limited probe retried every 8 s."""
+        index = self._one_item()
+        mocker.patch(
+            "kamp_daemon.bandcamp.probe_download_size",
+            side_effect=RateLimited("HTTP 429 for https://bc/download?a"),
+        )
+        with pytest.raises(RateLimited, match="429"):
+            backfill_download_sizes(index, "flac", MagicMock(), state=SizeProbeState())
+
+    def test_waiting_for_urls_logged_only_when_the_count_changes(
+        self, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Separates "no URL yet" (prefetch starvation) from a failing probe, without
+        an INFO line every 8 s."""
+        index = _mock_index()
+        index.queued_downloads_missing_size.return_value = ["a", "b"]
+        index.download_redownload_urls.return_value = {"a": None, "b": None}
+        mocker.patch("kamp_daemon.bandcamp.probe_download_size")
+        state = SizeProbeState()
+
+        def waiting_lines() -> list[str]:
+            return [
+                r.getMessage()
+                for r in caplog.records
+                if "waiting for a download URL" in r.getMessage()
+            ]
+
+        with caplog.at_level(logging.INFO, logger="kamp_daemon.bandcamp"):
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+            assert len(waiting_lines()) == 1
+            assert "2" in waiting_lines()[0]
+            index.queued_downloads_missing_size.return_value = ["a"]
+            index.download_redownload_urls.return_value = {"a": None}
+            backfill_download_sizes(index, "flac", MagicMock(), state=state)
+
+        assert len(waiting_lines()) == 2
+        assert "1" in waiting_lines()[1]
 
 
 class TestParseAlbumKeywords:

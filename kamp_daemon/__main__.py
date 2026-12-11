@@ -840,6 +840,7 @@ def _cmd_daemon(
     from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
 
     from .discovery_preview import PreviewPlayer
+    from .queue_state import QueueStateWriter, restore_saved_queue
     from .track_end import make_queue_advance, make_scrobble_on_end
     from .wishlist import WishlistWalker, mark_wishlisted_crate_items, write_wishlist
     from kamp_core.scrobbler import Scrobbler, authenticate as _lastfm_authenticate
@@ -982,87 +983,8 @@ def _cmd_daemon(
     # resume with a single press of play rather than hunting for the album again.
     # If queue state is available, reconstruct the full queue (including tracks
     # before/after the current one) so playback continues naturally after restart.
-    saved_queue = index.load_queue_state()
-    saved_player = index.load_player_state()
-    if saved_queue and saved_player:
-        saved_entries, q_order, q_pos, q_shuffle, q_repeat = saved_queue
-        _, saved_position = saved_player
-
-        # Resolve original-order entries → Track objects (KAMP-536 queue-by-id).
-        # Entries are track ids; a DB last written by an older build yields legacy
-        # path strings, resolved by path. Remote tracks missing from the DB (e.g.
-        # a legacy bandcamp: path after a DB wipe) are kept as minimal stub Tracks
-        # with reachable=False so they remain visible in the queue UI rather than
-        # silently disappearing. Ids/local paths not found (deleted) are dropped.
-        # Build a mapping old_index → new_index so the playback permutation
-        # (q_order) can be remapped to the compacted resolved list.
-        def _resolve_saved_entry(entry: "int | str") -> "Track | None":
-            if isinstance(entry, int):
-                return index.get_track_by_id(entry)
-            p = str(entry)
-            t = index.get_track_by_path(p)
-            if t is None and p.startswith("bandcamp:"):
-                t = Track(
-                    file_path=Path(p),
-                    title=p.split("/")[-1] or p,
-                    artist="",
-                    album_artist="",
-                    album="",
-                    release_date="",
-                    track_number=0,
-                    disc_number=0,
-                    ext="",
-                    embedded_art=False,
-                    mb_release_id="",
-                    mb_recording_id="",
-                    source="bandcamp",
-                    reachable=False,
-                )
-            return t
-
-        resolved: list[Any] = []
-        old_to_new: dict[int, int] = {}
-        for i, entry in enumerate(saved_entries):
-            t = _resolve_saved_entry(entry)
-            if t is not None:
-                old_to_new[i] = len(resolved)
-                resolved.append(t)
-        # Remap the playback order, dropping references to deleted local tracks.
-        new_order = [old_to_new[idx] for idx in q_order if idx in old_to_new]
-        # Find the new position of the current track; fall back to 0.
-        restored_pos = 0
-        if q_pos >= 0 and q_pos < len(q_order):
-            current_orig = q_order[q_pos]
-            if current_orig in old_to_new:
-                new_current = old_to_new[current_orig]
-                try:
-                    restored_pos = new_order.index(new_current)
-                except ValueError:
-                    restored_pos = 0
-        if resolved:
-            queue.restore(
-                resolved,
-                order=new_order,
-                pos=restored_pos,
-                shuffle=q_shuffle,
-                repeat=q_repeat,
-            )
-            current = queue.current()
-            if current:
-                # Use playback_uri (stream_url if available) so remote tracks
-                # get a CDN URL rather than the raw bandcamp: scheme URI.
-                engine.load_paused(current.playback_uri, saved_position)
-    elif saved_player:
-        # Fallback: no queue state — restore single track (pre-TASK-47 behaviour).
-        saved_ref, saved_position = saved_player
-        track = (
-            index.get_track_by_id(int(saved_ref))
-            if saved_ref.lstrip("-").isdigit()
-            else index.get_track_by_path(saved_ref)
-        )
-        if track:
-            queue.load([track], 0)
-            engine.load_paused(track.playback_uri, saved_position)
+    # A queue that had played to its end comes back finished (KAMP-794).
+    restore_saved_queue(index, queue, engine)
 
     # Now Playing (MPNowPlayingInfoCenter) is owned by the Electron
     # now-playing-helper subprocess, which also handles MPRemoteCommandCenter
@@ -1177,7 +1099,7 @@ def _cmd_daemon(
         # get_state() returns fresh lists, so caching its result is safe from
         # mutation underneath us.
         last_player_state: tuple[int, float] | None = None
-        last_queue_state: tuple[list[int], list[int], int, bool, str] | None = None
+        queue_writer = QueueStateWriter(index, queue)
         while True:
             time.sleep(1)
             current = queue.current()
@@ -1208,19 +1130,16 @@ def _cmd_daemon(
                     if player_state != last_player_state:
                         index.save_player_state(*player_state)
                         last_player_state = player_state
-                    queue_state = queue.get_state()
-                    if queue_state != last_queue_state:
-                        q_ids, q_order, q_pos, q_shuffle, q_repeat = queue_state
-                        index.save_queue_state(
-                            q_ids, q_order, q_pos, q_shuffle, q_repeat
-                        )
-                        last_queue_state = queue_state
             elif _et_path[0] is not None:
                 # Queue became empty — flush any accumulated time.
                 _flush_elapsed()
                 _et_path[0] = None
                 _et_prev_pos[0] = 0.0
                 _et_playing[0] = False
+            # The queue is saved whether or not a track is current, so edits to
+            # a finished queue (trim, clear, shuffle) survive a restart (KAMP-794).
+            if tick % 5 == 0:
+                queue_writer.tick()
             tick += 1
 
     threading.Thread(target=_state_saver, daemon=True, name="state-saver").start()

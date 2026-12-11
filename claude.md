@@ -103,6 +103,15 @@ Playlists moved from a Library sub-tab to its own view. Use the same checklist f
 - **Never cut a harness's output with `Select-Object -First N`.** Stopping the pipeline early skips the wrapper's `finally`, so the scratch daemon and Electron keep holding 47483 and 9222.
 - **The pre-commit hook calls `.venv`'s python directly, not `poetry run`.** `poetry.exe` is a pip launcher stub, unsigned, and Smart App Control blocks it the way it blocked `black.exe`/`mypy.exe` (KAMP-786). `poetry.toml` pins the venv in-project, so this is the env poetry would pick anyway.
 
+## Storing unowned music next to the library — KAMP-804
+The wishlist storage spike (`docs/spikes/kamp-804-wishlist-storage.md`, probe `scripts/probe_wishlist_storage.py`) found the following.
+- **A filter that lives only in `tracks_with_stats` does not survive a downgrade.** Every open rebuilds the view from that build's own code, and an older build never checks for a newer `schema_version`. To keep a class of rows out of a surface across a downgrade, keep it out structurally (for example, no `albums` row), not by filtering.
+- **Name-keyed album resolution merges silently, not just into duplicates.** A stream album whose names match a local rip goes through `INSERT OR IGNORE` on `UNIQUE(album_artist, album)`, then the canonical collapse. Its sources end up on the user's own tracks, and no new rows appear. A "duplicate album" test would pass. Look for sources grafted onto existing tracks.
+- **Overlapping id ranges are a hazard even with zero collisions today.** `tralbum_id` and `sale_item_id` share a numeric range. A bare `bandcamp://<tralbum_id>/<n>` that ever equals an owned `sale_item_id` makes an older resolver refresh against the owned album's page. Give any new id space a non-numeric URI segment, and scope every `provider_item_id = ?` matcher by `provider`.
+- **To adopt existing rows during an upsert, rewrite their source URI before `upsert_many` runs.** `upsert_many` resolves tracks by `track_sources.uri`. If the incoming URI is new, it inserts a twin, and `_reconcile_scanned_tracks` won't pair a NULL-`album_id` stream with a stream. Rewriting the URI first makes the upsert update the existing ids, so the queue, stats and playlists survive.
+- **`update_remote_track_date_added` is MIN-wins.** It can't move a date later, so any adoption must set `date_added` itself.
+- **`poetry run python` may not resolve the in-project venv here.** It failed with `No module named 'keyring'`. Run scripts with `.venv/bin/python`, which is the interpreter the pre-commit hook uses.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

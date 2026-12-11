@@ -338,9 +338,9 @@ export default function App(): React.JSX.Element {
       if (torn) return
       // The previous socket is already closed — this is here for its interval.
       dispose?.()
-      dispose = connectStateStream(
-        applyServerState,
-        () => {
+      dispose = connectStateStream({
+        onState: applyServerState,
+        onClose: () => {
           if (torn) return
           attempts++
           if (attempts >= MAX_ATTEMPTS) {
@@ -351,7 +351,7 @@ export default function App(): React.JSX.Element {
             retryId = setTimeout(connect, delay)
           }
         },
-        () => {
+        onOpen: () => {
           attempts = 0
           setServerStatus('connected')
           void loadUiState().then(() => loadLibrary())
@@ -369,16 +369,16 @@ export default function App(): React.JSX.Element {
           })
         },
         onLibraryChanged,
-        (done, total) => {
+        onAlbumRenameProgress: (done, total) => {
           setAlbumRenameProgress(total === done ? null : { done, total })
         },
-        (trackId) => {
+        onDeferredOpCompleted: (trackId) => {
           clearDeferredOp(trackId)
           void refreshOpenAlbum()
         },
-        setAudioLevel,
-        bumpLastPlayedVersion,
-        (saleItemId, state, progress) => {
+        onAudioLevel: setAudioLevel,
+        onTrackChanged: bumpLastPlayedVersion,
+        onAlbumDownload: (saleItemId, state, progress) => {
           if (state === 'queued') {
             useStore.getState().clearAlbumDownloading(saleItemId)
             useStore.getState().markAlbumQueued(saleItemId)
@@ -411,14 +411,14 @@ export default function App(): React.JSX.Element {
             }
           }
         },
-        (id) => {
+        onMagicPlaylistUpdated: (id) => {
           const { selectedPlaylist } = useStore.getState().library
           if (selectedPlaylist?.id === id) {
             void useStore.getState().loadPlaylistTracks(id)
           }
           bumpMagicPlaylistVersion()
         },
-        (saleItemId, stage, committed) => {
+        onAlbumPipelineStage: (saleItemId, stage, committed) => {
           // KAMP-562: per-album pipeline stage → tagging badge. Non-download
           // drops carry no sale_item_id, so there's no card to decorate.
           if (saleItemId == null) return
@@ -435,24 +435,24 @@ export default function App(): React.JSX.Element {
         // KAMP-568: full download-queue snapshot → Downloads-view store slice.
         // pausedUntil (KAMP-639) rides along so a rate-limit wait is visible
         // rather than looking like a stalled queue.
-        (items, pausedUntil) => {
+        onDownloadQueue: (items, pausedUntil) => {
           useStore.getState().setDownloadQueue(items, pausedUntil)
         },
         // KAMP-650: full crate snapshot → the Crate store slice. Fires once per
         // placed record during a build, so the rail fills in as it is dug.
-        (snapshot) => {
+        onDiscoveryCrate: (snapshot) => {
           useStore.getState().setCrate(snapshot)
         },
         // KAMP-651: preview transport state. Daemon-owned, so a reconnect
         // carries whatever is already playing rather than starting from idle.
-        (state) => {
+        onDiscoveryPreview: (state) => {
           useStore.getState().setPreview(state)
         },
         // KAMP-654: crate picks the user bought, found by a collection sync.
-        (items) => {
+        onDiscoveryPurchased: (items) => {
           useStore.getState().celebrateCratePurchases(items)
         }
-      )
+      })
     }
 
     connect()

@@ -1293,35 +1293,54 @@ export async function getDeferredOps(): Promise<{ op_id: number; track_id: numbe
   return res.json() as Promise<{ op_id: number; track_id: number }[]>
 }
 
-export function connectStateStream(
-  onState: (state: PlayerState) => void,
-  onClose?: () => void,
-  onOpen?: () => void,
-  onLibraryChanged?: () => void,
-  onAlbumRenameProgress?: (done: number, total: number) => void,
-  onDeferredOpCompleted?: (trackId: number, opId: number) => void,
-  onAudioLevel?: (leftDb: number, rightDb: number, crestDb: number, peakDb: number) => void,
-  onTrackChanged?: () => void,
+// One named handler per server message (KAMP-807). This used to be 15
+// positional callbacks, where each new one had to be appended last and a
+// misplaced argument would silently bind to the wrong event.
+export type StateStreamHandlers = {
+  onState: (state: PlayerState) => void
+  onClose?: () => void
+  onOpen?: () => void
+  onLibraryChanged?: () => void
+  onAlbumRenameProgress?: (done: number, total: number) => void
+  onDeferredOpCompleted?: (trackId: number, opId: number) => void
+  onAudioLevel?: (leftDb: number, rightDb: number, crestDb: number, peakDb: number) => void
+  onTrackChanged?: () => void
   onAlbumDownload?: (
     saleItemId: string,
     state: 'queued' | 'downloading' | 'done' | 'error' | 'failed' | 'removed',
     progress?: number
-  ) => void,
-  onMagicPlaylistUpdated?: (id: number) => void,
+  ) => void
+  onMagicPlaylistUpdated?: (id: number) => void
   // KAMP-562: per-album pipeline stage. Named distinctly from the preload's
   // global `onPipelineStage` (which drives the nav-bar indicator).
-  onAlbumPipelineStage?: (saleItemId: string | null, stage: string, committed: boolean) => void,
-  // KAMP-568: full download-queue snapshot for the Downloads view. Appended last
-  // so the existing positional callbacks keep their indices.
-  onDownloadQueue?: (items: DownloadItem[], pausedUntil: number) => void,
-  // KAMP-650: full crate snapshot for the Crate view. Appended last, same reason.
-  onDiscoveryCrate?: (snapshot: CrateSnapshot) => void,
-  // KAMP-651: preview transport state. Appended last, same reason.
-  onDiscoveryPreview?: (state: PreviewState) => void,
-  // KAMP-654: crate picks the user has bought, batched per sync. Appended last,
-  // same reason.
+  onAlbumPipelineStage?: (saleItemId: string | null, stage: string, committed: boolean) => void
+  // KAMP-568: full download-queue snapshot for the Downloads view.
+  onDownloadQueue?: (items: DownloadItem[], pausedUntil: number) => void
+  // KAMP-650: full crate snapshot for the Crate view.
+  onDiscoveryCrate?: (snapshot: CrateSnapshot) => void
+  // KAMP-651: preview transport state.
+  onDiscoveryPreview?: (state: PreviewState) => void
+  // KAMP-654: crate picks the user has bought, batched per sync.
   onDiscoveryPurchased?: (items: PurchasedPick[]) => void
-): () => void {
+}
+
+export function connectStateStream({
+  onState,
+  onClose,
+  onOpen,
+  onLibraryChanged,
+  onAlbumRenameProgress,
+  onDeferredOpCompleted,
+  onAudioLevel,
+  onTrackChanged,
+  onAlbumDownload,
+  onMagicPlaylistUpdated,
+  onAlbumPipelineStage,
+  onDownloadQueue,
+  onDiscoveryCrate,
+  onDiscoveryPreview,
+  onDiscoveryPurchased
+}: StateStreamHandlers): () => void {
   const ws = new WebSocket(`${WS_BASE}/api/v1/ws`)
 
   ws.onopen = () => onOpen?.()

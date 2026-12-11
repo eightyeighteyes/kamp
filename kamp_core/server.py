@@ -1272,6 +1272,12 @@ _PREVIEW_SAFE_PLAYER_PATHS = (
     "/api/v1/player/repeat",
 )
 
+#: Previous restarts the track at or past this many seconds and steps back a
+#: track before it (KAMP-793). Two seconds is the common player convention: long
+#: enough that a double-press reliably reaches the previous track, short enough
+#: that a single press after the intro restarts.
+_PREV_RESTART_THRESHOLD_SECS = 2.0
+
 
 # ---------------------------------------------------------------------------
 # App factory
@@ -4591,7 +4597,26 @@ def create_app(
 
     @app.post("/api/v1/player/prev")
     def prev_track() -> dict[str, Any]:
+        """Restart the track, or step back a track (KAMP-793).
+
+        The usual player rule: past the threshold Previous restarts the track,
+        inside it Previous steps back. Repeat Single always restarts, and so
+        does a track with nothing before it (Repeat off, first track), which
+        used to do nothing at all.
+        """
         old_current = queue.current()
+        if old_current is not None and (
+            engine.current_position() >= _PREV_RESTART_THRESHOLD_SECS
+            or queue.repeat == "single"
+            or queue.peek_prev() is None
+        ):
+            # Same track, so no Last Played timer, no track.changed (which
+            # would replay the backgrounds' track-change moment) and no drain.
+            engine.restart()
+            # A restart from inside the gapless guard window leaves slot 1
+            # empty, and a seek fires no file-loaded to re-arm it.
+            engine.preload_next(queue.peek_next(), retry=True)
+            return {"ok": True}
         old_lookahead = queue.peek_next()
         track = queue.prev()
         if track:

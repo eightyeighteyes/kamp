@@ -174,6 +174,39 @@ class TestPlaybackQueue:
         assert q.prev() == tracks[2]
 
     # ------------------------------------------------------------------
+    # peek_prev (KAMP-793): the prev() answer, without moving
+    # ------------------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "mode, start, expected",
+        [
+            ("off", 1, 0),
+            ("off", 0, None),
+            ("queue", 0, 4),
+            ("album", 0, 2),  # first of AlbumA wraps to last of AlbumA
+            ("album", 3, 4),  # first of AlbumB wraps to last of AlbumB
+            ("single", 1, 0),  # the queue navigates; the endpoint restarts
+        ],
+    )
+    def test_peek_prev_matches_prev_without_moving(
+        self, mode: str, start: int, expected: int | None
+    ) -> None:
+        tracks = [_track_for(i, "ArtistA", "AlbumA") for i in range(3)] + [
+            _track_for(i, "ArtistB", "AlbumB") for i in range(2)
+        ]
+        q = PlaybackQueue()
+        q.load(tracks)
+        q.skip_to(start)
+        q.set_repeat_mode(mode)  # type: ignore[arg-type]
+        want = None if expected is None else tracks[expected]
+        assert q.peek_prev() == want
+        assert q.current() == tracks[start]  # peek did not move
+        assert q.prev() == want  # and agrees with the real step
+
+    def test_peek_prev_on_empty_queue_returns_none(self) -> None:
+        assert PlaybackQueue().peek_prev() is None
+
+    # ------------------------------------------------------------------
     # single mode
     # ------------------------------------------------------------------
 
@@ -1729,6 +1762,42 @@ class TestMpvPlaybackEngine:
         send.reset_mock()
         engine.preload_next(_track(2))
         assert engine._lookahead_path is not None
+
+    def test_current_position_reports_a_pending_restore_seek(self) -> None:
+        """A restored session reads 0.0 until file-loaded, which for a stream
+        can take seconds; Previous must still see where it will resume."""
+        engine, _ = _make_engine()
+        engine.load_paused(Path("/music/track.mp3"), 180.0)
+        assert engine.state.position == 0.0
+        assert engine.current_position() == 180.0
+
+    def test_current_position_is_state_position_without_a_pending_seek(
+        self,
+    ) -> None:
+        engine, _ = _make_engine()
+        engine.state.position = 12.5
+        assert engine.current_position() == 12.5
+
+    def test_restart_seeks_to_zero(self) -> None:
+        engine, send = _make_engine()
+        engine.state.position = 30.0
+        engine.restart()
+        send.assert_any_call("seek", 0.0, "absolute")
+        assert engine.current_position() == 0.0
+
+    def test_restart_during_a_pending_restore_drops_the_restore_seek(
+        self,
+    ) -> None:
+        """A seek(0) sent before file-loaded is dropped by mpv, and the pending
+        restore seek would then land on its old offset. The file loads at 0
+        anyway, so the restart is simply cancelling that pending seek."""
+        engine, send = _make_engine()
+        engine.load_paused(Path("/music/track.mp3"), 180.0)
+        engine.restart()
+        assert engine.current_position() == 0.0
+        engine._handle_event({"event": "file-loaded"})
+        assert not any(c.args and c.args[0] == "seek" for c in send.call_args_list)
+        assert engine.state.position == 0.0
 
     def test_pending_seek_fires_before_on_file_loaded_callback(self) -> None:
         """Seek must happen before the user callback so position is set first."""

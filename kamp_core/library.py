@@ -12,7 +12,7 @@ import sys
 import threading
 import time as _time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -5040,16 +5040,30 @@ class LibraryIndex:
         rows = self._conn.execute(
             "SELECT DISTINCT album_url FROM bandcamp_collection WHERE album_url != ''"
         ).fetchall()
-        hosts: set[str] = set()
-        for r in rows:
-            host = strict_https_host(r["album_url"])
-            if host is None:
-                logger.debug(
-                    "collection_album_hosts: not relayable: %r", r["album_url"]
-                )
-            else:
-                hosts.add(host)
-        return frozenset(hosts)
+        return _relayable_hosts(
+            (r["album_url"] for r in rows), "collection_album_hosts"
+        )
+
+    def wishlist_album_hosts(self) -> frozenset[str]:
+        """Hosts of wishlisted albums' pages, for the Electron relay (KAMP-813).
+
+        The wishlist's twin of :meth:`collection_album_hosts`: a wishlisted
+        album on a custom artist domain must be fetchable through the relay
+        too. Trust rests on the same provenance. ``item_url`` has one writer,
+        :meth:`upsert_wishlist_items`, called only with rows the authenticated
+        ``fancollection/1/wishlist_items`` walk returned. The crate's own writes
+        (:meth:`add_wishlist_item`) are id-only and never carry a URL.
+
+        ``walked_at IS NOT NULL`` makes that rule structural rather than an
+        accident of today's callers: only a walk stamps the column, so a future
+        writer that skips the walk cannot widen the allowlist by mistake.
+        Uncached for the same reason as the collection read.
+        """
+        rows = self._conn.execute(
+            "SELECT DISTINCT item_url FROM bandcamp_wishlist"
+            " WHERE item_url != '' AND walked_at IS NOT NULL"
+        ).fetchall()
+        return _relayable_hosts((r["item_url"] for r in rows), "wishlist_album_hosts")
 
     def upsert_collection_item(
         self,
@@ -11098,6 +11112,22 @@ _WRITABLE_TRACK_FIELDS: frozenset[str] = frozenset(
         "mb_release_id",
     }
 )
+
+
+def _relayable_hosts(urls: Iterable[str], source: str) -> frozenset[str]:
+    """The strict-parsed hosts of *urls* that the relay may reach (KAMP-638/813).
+
+    Shared by the collection and wishlist reads so both trusted sources apply
+    the identical parse: a second copy is how one of them would drift.
+    """
+    hosts: set[str] = set()
+    for url in urls:
+        host = strict_https_host(url)
+        if host is None:
+            logger.debug("%s: not relayable: %r", source, url)
+        else:
+            hosts.add(host)
+    return frozenset(hosts)
 
 
 def _canonical_track_uri(path: "Path | str") -> str:

@@ -8583,9 +8583,8 @@ class TestBandcampCollection:
             [{"tralbum_id": tid, "item_url": url} for tid, url in urls.items()],
             walked_at=1000.0,
         )
-        # A row no walk wrote can carry no URL today (add_wishlist_item is
-        # id-only), but the guard must not depend on that: a future writer that
-        # skips the walk stamp is not trusted.
+        # A row no walk stamped is never trusted, whatever URL it carries: the
+        # crate's add_wishlist_item writes a scraped URL since KAMP-806.
         index.upsert_wishlist_items(
             [{"tralbum_id": "10", "item_url": "https://unwalked.example.com/a"}],
             walked_at=None,
@@ -8602,6 +8601,41 @@ class TestBandcampCollection:
                 "artist.bandcamp.com",
             }
         )
+
+    def test_wishlist_hosts_trust_the_walk_url_not_the_crate_url(
+        self, tmp_path: Path
+    ) -> None:
+        """A crate wishlist write stores a SCRAPED item_url (KAMP-806). It must
+        not reach the relay allowlist until a walk confirms the item, and then
+        the trusted host must be the walk's authenticated URL, not the scraped
+        one. This is what makes walked_at the whole guard (KAMP-813)."""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.add_wishlist_item(
+            "42",
+            "a",
+            band_name="Artist",
+            item_title="Album",
+            item_url="https://scraped.example.com/album/x",
+        )
+        # Positive control: the scraped URL really is on disk.
+        urls = {i["item_url"] for i in index.wishlist_items()}
+        assert "https://scraped.example.com/album/x" in urls
+        assert index.wishlist_album_hosts() == frozenset()
+
+        index.upsert_wishlist_items(
+            [
+                {
+                    "tralbum_id": "42",
+                    "tralbum_type": "a",
+                    "item_url": "https://music.real-artist.com/album/x",
+                }
+            ],
+            walked_at=1000.0,
+        )
+        hosts = index.wishlist_album_hosts()
+        index.close()
+
+        assert hosts == frozenset({"music.real-artist.com"})
 
     def test_wishlist_album_hosts_tracks_the_table(self, tmp_path: Path) -> None:
         """Read live: an album pruned from the wishlist stops being relayable."""

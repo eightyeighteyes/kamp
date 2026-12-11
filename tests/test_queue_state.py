@@ -140,6 +140,23 @@ class TestRestorePlaying:
         assert queue.queue_tracks() == ([], -1)
         assert engine.cued == []
 
+    def test_deleted_current_track_falls_back_to_the_first(
+        self, index: LibraryIndex, tracks: list[Track]
+    ) -> None:
+        index.save_queue_state([tracks[0].id, 99999], [0, 1], 1, False, "off")
+        index.save_player_state(99999, 30.0)
+        queue, engine = _restart(index)
+        assert queue.current() == tracks[0]
+        assert engine.cued == [(tracks[0].playback_uri, 30.0)]
+
+    def test_queue_of_only_deleted_tracks_restores_nothing(
+        self, index: LibraryIndex, tracks: list[Track]
+    ) -> None:
+        index.save_queue_state([99998, 99999], [0, 1], 2, False, "off")
+        queue, engine = _restart(index)
+        assert queue.queue_tracks() == ([], -1)
+        assert engine.cued == []
+
     def test_player_state_alone_restores_a_single_track(
         self, index: LibraryIndex, tracks: list[Track]
     ) -> None:

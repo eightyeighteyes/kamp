@@ -156,15 +156,11 @@ def _restore_queue(
     if finished:
         restored_pos = len(new_order)
     else:
-        # Find the new position of the current track; fall back to 0.
+        # Find the new position of the current track; fall back to 0 when it
+        # was deleted. A surviving current track is always in new_order.
         restored_pos = 0
-        if 0 <= q_pos < len(q_order):
-            current_orig = q_order[q_pos]
-            if current_orig in old_to_new:
-                try:
-                    restored_pos = new_order.index(old_to_new[current_orig])
-                except ValueError:
-                    restored_pos = 0
+        if 0 <= q_pos < len(q_order) and q_order[q_pos] in old_to_new:
+            restored_pos = new_order.index(old_to_new[q_order[q_pos]])
 
     queue.restore(
         resolved, order=new_order, pos=restored_pos, shuffle=q_shuffle, repeat=q_repeat

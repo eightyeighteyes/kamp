@@ -18,6 +18,8 @@ from kamp_core.library import LibraryIndex
 from kamp_daemon.discovery import FANCOLLECTION, PREVIEW, SAVE_REMOTE
 from kamp_daemon.wishlist import (
     PAGE_SIZE,
+    POST_SYNC_DELAY_SECS,
+    PostSyncWishlistRefresh,
     WishlistWalker,
     walk_wishlist,
     write_wishlist,
@@ -666,3 +668,139 @@ class TestWriteWishlist:
         candidate = source.saved[0]
         assert candidate.provider_item_id == "555"
         assert candidate.provider == "bandcamp"
+
+    def test_an_add_from_the_crate_lands_with_its_metadata(self, index: Any) -> None:
+        """KAMP-806: the Wishlist view reads these rows, so a crate add must not
+        be a blank card until the next walk. The crate item's art_url carries
+        the CDN art id the view's art proxy needs."""
+        walker = WishlistWalker(index)
+        item = {**_ITEM, "art_url": "https://f4.bcbits.com/img/a3141592_0.jpg"}
+        assert write_wishlist(_FakeSource(), item, add=True, walker=walker) == "ok"
+        (row,) = index.wishlist_items()
+        assert row["band_name"] == "Artist"
+        assert row["item_title"] == "Title"
+        assert row["item_url"] == "https://a.bandcamp.com/album/x"
+        assert row["item_art_id"] == "3141592"
+
+    def test_an_art_url_from_another_host_yields_no_art_id(self, index: Any) -> None:
+        walker = WishlistWalker(index)
+        item = {**_ITEM, "art_url": "https://evil.example/img/a3141592_0.jpg"}
+        write_wishlist(_FakeSource(), item, add=True, walker=walker)
+        (row,) = index.wishlist_items()
+        assert row["item_art_id"] == ""
+
+
+class TestRefreshReportsWhetherItWalked:
+    """KAMP-806 publishes a Wishlist snapshot only when a walk actually ran.
+    Every caller already gets a skip for free (fresh, cooling down, or another
+    walk in flight); this is how it tells the difference."""
+
+    def test_a_walk_reports_true(self, index: Any) -> None:
+        session = FakeSession([_page([_row(1)], last_token="")])
+        assert WishlistWalker(index).refresh(session, 42, governor=_gov()) is True
+
+    def test_a_fresh_skip_reports_false(self, index: Any) -> None:
+        walker = WishlistWalker(index, now=lambda: 1000.0)
+        session = FakeSession([_page([_row(1)], last_token="")])
+        walker.refresh(session, 42, governor=_gov())
+        assert walker.refresh(session, 42, governor=_gov()) is False
+
+    def test_a_cooldown_skip_reports_false(self, index: Any) -> None:
+        gov = _gov()
+        gov.blocked_for.return_value = 300.0
+        session = FakeSession([_page([_row(1)], last_token="")])
+        assert WishlistWalker(index).refresh(session, 42, governor=gov) is False
+
+
+class _FakeTimer:
+    def __init__(self, delay: float, fn: Any) -> None:
+        self.delay = delay
+        self.fn = fn
+        self.daemon = False
+        self.started = False
+        self.cancelled = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def fire(self) -> None:
+        self.fn()
+
+
+class TestPostSyncWishlistRefresh:
+    """The walk that keeps the Wishlist view current (KAMP-806).
+
+    Until KAMP-806 the wishlist was walked only behind a crate build, so a user
+    who never dug saw a wishlist weeks out of date (16 days, measured in
+    KAMP-804). It now follows every Bandcamp sync, which runs at each launch.
+    """
+
+    def _make(self, runs: list[int]) -> tuple[PostSyncWishlistRefresh, list[Any]]:
+        timers: list[_FakeTimer] = []
+
+        def factory(delay: float, fn: Any) -> _FakeTimer:
+            t = _FakeTimer(delay, fn)
+            timers.append(t)
+            return t
+
+        refresh = PostSyncWishlistRefresh(lambda: runs.append(1), timer_factory=factory)
+        return refresh, timers
+
+    def test_the_walk_is_deferred_not_run_inline(self) -> None:
+        """The sync's own collection fetch just hit the same fancollection
+        family, and the sync worker's 429s never reach the parent governor. A
+        walk stacked straight on top of it is three walks a minute: a 429."""
+        runs: list[int] = []
+        refresh, timers = self._make(runs)
+        refresh.schedule()
+        assert runs == []
+        (timer,) = timers
+        assert timer.delay == POST_SYNC_DELAY_SECS
+        assert POST_SYNC_DELAY_SECS >= 60.0
+        assert timer.started and timer.daemon
+
+    def test_a_second_sync_while_one_is_pending_does_not_stack(self) -> None:
+        runs: list[int] = []
+        refresh, timers = self._make(runs)
+        refresh.schedule()
+        refresh.schedule()
+        assert len(timers) == 1
+
+    def test_firing_runs_the_walk_and_frees_the_slot(self) -> None:
+        runs: list[int] = []
+        refresh, timers = self._make(runs)
+        refresh.schedule()
+        timers[0].fire()
+        assert runs == [1]
+        refresh.schedule()
+        assert len(timers) == 2
+
+    def test_a_failing_walk_frees_the_slot_and_does_not_raise(self) -> None:
+        """It runs on a timer thread. An escaped exception would be printed and
+        lost, and a slot never freed would end background refreshes for the
+        session."""
+        timers: list[_FakeTimer] = []
+
+        def factory(delay: float, fn: Any) -> _FakeTimer:
+            t = _FakeTimer(delay, fn)
+            timers.append(t)
+            return t
+
+        def boom() -> None:
+            raise RuntimeError("no session")
+
+        refresh = PostSyncWishlistRefresh(boom, timer_factory=factory)
+        refresh.schedule()
+        timers[0].fire()
+        refresh.schedule()
+        assert len(timers) == 2
+
+    def test_cancel_stops_a_pending_walk(self) -> None:
+        runs: list[int] = []
+        refresh, timers = self._make(runs)
+        refresh.schedule()
+        refresh.cancel()
+        assert timers[0].cancelled

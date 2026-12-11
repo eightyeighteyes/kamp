@@ -842,7 +842,12 @@ def _cmd_daemon(
     from .discovery_preview import PreviewPlayer
     from .queue_state import QueueStateWriter, restore_saved_queue
     from .track_end import make_queue_advance, make_scrobble_on_end
-    from .wishlist import WishlistWalker, mark_wishlisted_crate_items, write_wishlist
+    from .wishlist import (
+        PostSyncWishlistRefresh,
+        WishlistWalker,
+        mark_wishlisted_crate_items,
+        write_wishlist,
+    )
     from kamp_core.scrobbler import Scrobbler, authenticate as _lastfm_authenticate
     from kamp_core.server import (
         create_app,
@@ -1302,15 +1307,41 @@ def _cmd_daemon(
             if _wishlist_walker.is_fresh:
                 return
             fan_id, _ = _get_fan_info(session)
-            _wishlist_walker.refresh(session, fan_id)
+            walked = _wishlist_walker.refresh(session, fan_id)
             # The crate on screen was assembled against whatever was on disk at
             # the time, which since KAMP-666 is the previous session's rows
             # rather than nothing. Mark anything in it that turns out to be
             # wishlisted so the rail shows a heart rather than calling it new.
             mark_wishlisted_crate_items(index, _wishlist_walker.album_ids)
             app.state.discovery_publish({})
+            # KAMP-806: only when a walk ran -- a skip changed no rows, and the
+            # snapshot is every row on the wishlist.
+            if walked:
+                _publish_wishlist()
         except Exception:
             _logger.warning("wishlist warm-up failed", exc_info=True)
+
+    def _publish_wishlist() -> None:
+        """Push the Wishlist view's snapshot, if the routes are registered."""
+        publish = getattr(app.state, "wishlist_publish", None)
+        if publish is not None:
+            publish()
+
+    def _walk_wishlist_after_sync() -> None:
+        """The post-sync walk (KAMP-806), with a session read fresh.
+
+        Read when the timer fires, not when the sync finished: the user may
+        have logged out in between, and a captured session would walk as them.
+        """
+        session_data = index.get_session("bandcamp")
+        if not session_data:
+            return
+        from .bandcamp import _make_requests_session
+
+        _warm_wishlist(_make_requests_session(session_data))
+
+    # Built at startup but armed only by the sync hook below.
+    _post_sync_wishlist = PostSyncWishlistRefresh(_walk_wishlist_after_sync)
 
     def _on_wishlist_write(item: dict[str, Any], add: bool) -> str:
         """Write one crate item to the Bandcamp wishlist. Returns a machine reason.
@@ -1320,9 +1351,13 @@ def _cmd_daemon(
         without a daemon restart. That costs a keychain read, which is fine on a
         click and is exactly why the crate snapshot does not do it.
         """
-        return write_wishlist(
+        reason = write_wishlist(
             _discovery_source(), item, add=add, walker=_wishlist_walker
         )
+        # The row just changed on disk, so the Wishlist view should too.
+        if reason == "ok":
+            _publish_wishlist()
+        return reason
 
     def _on_crate_build_start() -> None:
         """Assemble a crate on a background thread.
@@ -2010,7 +2045,17 @@ def _cmd_daemon(
         Runs in the parent, where the index and the broadcaster both live. Pure
         DB work over a collection that was just written, so it is cheap and needs
         no network -- the same shape as mark_wishlisted_crate_items.
+
+        Also arms the post-sync wishlist walk (KAMP-806), first, before any
+        early return below. It is deferred by POST_SYNC_DELAY_SECS rather than
+        run here: this runs on the syncer's thread right after the collection
+        fetch, which hit the same rate-limited endpoint family.
         """
+        _post_sync_wishlist.schedule()
+        # The sync just wrote the collection, and the Wishlist view hides owned
+        # releases at read time -- so a purchase drops off the view now, not
+        # after the walk.
+        _publish_wishlist()
         try:
             attributed = index.attribute_crate_purchases()
         except Exception:

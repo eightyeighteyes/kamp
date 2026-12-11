@@ -182,6 +182,60 @@ def _fetch_art_bytes(url: str) -> bytes | None:
         return None
 
 
+def cached_art_response(
+    url: str, cache_dir: Path, fetch: Callable[[str], bytes | None]
+) -> Response:
+    """Serve the cover at *url* from *cache_dir*, fetching and caching on a miss.
+
+    Shared by the Crate (KAMP-649) and Wishlist (KAMP-806) art proxies: both
+    serve bcbits art the renderer CSP cannot load directly. *url* must already
+    be validated -- this trusts its host.
+
+    Keyed on content identity, a hash of the URL, NOT on a provider item id:
+    that is unvalidated remote text, so a crafted id would write outside the
+    cache directory. Hashing also lets two surfaces showing the same album share
+    one file. A CDN miss is a 404 with a short positive TTL, so ten cards
+    remounting on a tab switch are not a fetch storm.
+    """
+    key = hashlib.sha256(url.encode()).hexdigest()
+    cache_path = cache_dir / f"{key}.jpg"
+    if cache_path.exists():
+        return Response(
+            content=cache_path.read_bytes(),
+            media_type="image/jpeg",
+            headers={"Cache-Control": _ART_CACHE_CONTROL},
+        )
+
+    data = fetch(url)
+    if not data:
+        raise HTTPException(
+            status_code=404,
+            detail="No art found",
+            headers={"Cache-Control": _ART_MISS_CACHE_CONTROL},
+        )
+
+    # Written atomically: a focus card and its rail sleeve are the *same*
+    # item, so concurrent requests for one URL are the common case and a
+    # half-written file would be served as a broken image.
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cache_dir / f"{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, cache_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        # A full or read-only disk costs caching, not the image.
+        logger.warning("art: could not cache %s", cache_path, exc_info=True)
+
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": _ART_CACHE_CONTROL},
+    )
+
+
 def register_discovery_routes(
     app: FastAPI,
     *,
@@ -605,50 +659,10 @@ def register_discovery_routes(
             logger.warning("crate art: refusing host for item %d: %s", item_id, art_url)
             raise HTTPException(status_code=400, detail="Art host not allowed")
 
-        url = sized_art_url(art_url, s)
-        # Keyed on content identity, NOT provider_item_id: that column is only
-        # unique paired with provider, and it is unvalidated remote text, so a
-        # crafted data-albumid would write outside the cache directory. Hashing
-        # the URL also lets two providers listing the same album share one file.
-        key = hashlib.sha256(url.encode()).hexdigest()
         # A subdirectory so discovery art stays separable from collection art.
         # NOTE: neither cache is pruned today (see the sibling writer in
         # kamp_daemon/bandcamp.py); when a sweep is added it will meet this
         # directory entry at the top level of art_cache and must not unlink it.
-        cache_dir = art_cache_dir / "discovery"
-        cache_path = cache_dir / f"{key}.jpg"
-        if cache_path.exists():
-            return Response(
-                content=cache_path.read_bytes(),
-                media_type="image/jpeg",
-                headers={"Cache-Control": _ART_CACHE_CONTROL},
-            )
-
-        data = _fetch(url)
-        if not data:
-            raise HTTPException(
-                status_code=404,
-                detail="No art found",
-                headers={"Cache-Control": _ART_MISS_CACHE_CONTROL},
-            )
-
-        # Written atomically: a focus card and its rail sleeve are the *same*
-        # item, so concurrent requests for one URL are the common case and a
-        # half-written file would be served as a broken image.
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp = cache_dir / f"{key}.{os.getpid()}.{threading.get_ident()}.tmp"
-            try:
-                tmp.write_bytes(data)
-                os.replace(tmp, cache_path)
-            finally:
-                tmp.unlink(missing_ok=True)
-        except OSError:
-            # A full or read-only disk costs caching, not the image.
-            logger.warning("crate art: could not cache %s", cache_path, exc_info=True)
-
-        return Response(
-            content=data,
-            media_type="image/jpeg",
-            headers={"Cache-Control": _ART_CACHE_CONTROL},
+        return cached_art_response(
+            sized_art_url(art_url, s), art_cache_dir / "discovery", _fetch
         )

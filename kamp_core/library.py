@@ -5852,20 +5852,100 @@ class LibraryIndex:
         self._conn.commit()
         return len(payload)
 
-    def add_wishlist_item(self, tralbum_id: str, tralbum_type: str = "a") -> None:
+    def add_wishlist_item(
+        self,
+        tralbum_id: str,
+        tralbum_type: str = "a",
+        *,
+        band_name: str = "",
+        item_title: str = "",
+        item_url: str = "",
+        item_art_id: str = "",
+    ) -> None:
         """Record that kamp itself just wishlisted something (KAMP-653).
 
-        Writes an id-only row and leaves walked_at NULL so a walk in flight
-        cannot prune what the user added seconds ago. INSERT OR IGNORE rather
-        than an upsert: if a walk already knows this item, its metadata is real
-        and must not be blanked by this call's empty defaults.
+        Leaves walked_at NULL so a walk in flight cannot prune what the user
+        added seconds ago. INSERT OR IGNORE rather than an upsert: if a walk
+        already knows this item, its metadata is real and must not be blanked
+        by this call's defaults.
+
+        Carries whatever metadata the caller has (KAMP-806). Before the Wishlist
+        view existed an id-only row was enough, since crate exclusion reads only
+        the id; now an id-only row is a blank card until the next walk. `added`
+        is stamped now, in Bandcamp's own format, so the item sorts as the
+        newest -- which it is.
         """
+        added = _time.strftime("%d %b %Y %H:%M:%S GMT", _time.gmtime())
         self._conn.execute(
-            """INSERT OR IGNORE INTO bandcamp_wishlist (tralbum_id, tralbum_type)
-               VALUES (?, ?)""",
-            (tralbum_id, tralbum_type),
+            """INSERT OR IGNORE INTO bandcamp_wishlist
+                   (tralbum_id, tralbum_type, band_name, item_title, item_url,
+                    item_art_id, added)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                tralbum_id,
+                tralbum_type,
+                band_name,
+                item_title,
+                item_url,
+                item_art_id,
+                added,
+            ),
         )
         self._conn.commit()
+
+    def wishlist_art_id(self, tralbum_id: str, tralbum_type: str) -> str | None:
+        """The stored CDN art id for one wishlist row, or None if there is no row."""
+        row = self._conn.execute(
+            "SELECT item_art_id FROM bandcamp_wishlist"
+            " WHERE tralbum_id = ? AND tralbum_type = ?",
+            (tralbum_id, tralbum_type),
+        ).fetchone()
+        return None if row is None else str(row[0])
+
+    def wishlist_items(self) -> list[dict[str, Any]]:
+        """Wishlist rows for display, newest ``added`` first (KAMP-806).
+
+        Both albums and single tracks: unlike :meth:`wishlist_album_ids`, these
+        rows keep ``tralbum_type``, so the two never get confused here.
+
+        Releases the user has since bought are left out. Filtered at read time
+        rather than deleted, because a walk would put a deleted row straight
+        back if Bandcamp keeps bought items on the wishlist, and because the
+        filter applies the moment the sync records the purchase -- the walk can
+        be hours or days behind it (KAMP-804). The ``<> ''`` guard is there
+        because real collection rows can carry an empty tralbum_id.
+
+        Sorted in Python, not SQL: ``added`` is Bandcamp's RFC 2822 string
+        ("01 Feb 2026 10:00:00 GMT"), which does not sort as text. A value that
+        will not parse sorts last with ``added_at`` None rather than failing the
+        whole read.
+        """
+        import email.utils
+
+        rows = self._conn.execute("""
+            SELECT tralbum_id, tralbum_type, band_name, item_title, item_url,
+                   item_art_id, added
+            FROM bandcamp_wishlist w
+            WHERE NOT EXISTS (
+                SELECT 1 FROM bandcamp_collection c
+                WHERE c.tralbum_id = w.tralbum_id AND c.tralbum_id <> ''
+            )
+            """).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["added_at"] = email.utils.parsedate_to_datetime(
+                    r["added"]
+                ).timestamp()
+            except (TypeError, ValueError, IndexError):
+                item["added_at"] = None
+            items.append(item)
+        items.sort(
+            key=lambda i: (i["added_at"] is not None, i["added_at"] or 0.0),
+            reverse=True,
+        )
+        return items
 
     def remove_wishlist_item(self, tralbum_id: str, tralbum_type: str = "a") -> None:
         """Drop one row after the user un-wishlists it.

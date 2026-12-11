@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 set -e
 
-# `python -m`, not the black/mypy console scripts: those are unsigned launcher
-# .exe stubs pip generates on Windows, and Smart App Control blocks them even
-# when python.exe itself is signed (KAMP-786).
-poetry run python -m black --check kamp_core/ kamp_daemon/ tests/
+# Run the project venv's interpreter directly, with `python -m`. Every console
+# script pip installs on Windows is an unsigned launcher .exe stub, and Smart
+# App Control blocks them even when python.exe itself is signed. That covers
+# black.exe and mypy.exe (KAMP-786) and poetry.exe too (KAMP-795), so going
+# through `poetry run` blocked the hook outright. poetry.toml pins the venv
+# in-project, so .venv is the env `poetry run` would pick anyway; fall back to
+# poetry only when it is missing.
+if [ -x .venv/Scripts/python.exe ]; then
+  PY=(.venv/Scripts/python.exe)
+elif [ -x .venv/bin/python ]; then
+  PY=(.venv/bin/python)
+else
+  PY=(poetry run python)
+fi
+
+"${PY[@]}" -m black --check kamp_core/ kamp_daemon/ tests/
 # --platform linux matches CI. mypy prunes sys.platform branches per target,
 # so a native run on Windows or macOS disagrees with CI (see CLAUDE.md).
-poetry run python -m mypy --platform linux kamp_daemon/ kamp_core/
+"${PY[@]}" -m mypy --platform linux kamp_daemon/ kamp_core/
 
 # Run UI checks only when kamp_ui files are staged — skips on Python-only commits.
 if git diff --cached --name-only | grep -q '^kamp_ui/'; then

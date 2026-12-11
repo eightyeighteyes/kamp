@@ -7,6 +7,8 @@ import { QueueAlbumCard } from './QueueAlbumCard'
 import { FavoriteIcon, WarnIcon, GoToAlbumIcon, QueueIcon } from './TransportIcons'
 import type { Track } from '../api/client'
 import { computeNewOrder } from '../utils/computeNewOrder'
+import { formatLongDuration } from '../utils/formatTime'
+import { formatQueueRemaining, queueRemaining } from '../../../shared/queueRemaining'
 
 // KAMP-633: group album runs by CANONICAL album identity (the albums row via
 // album_id), never the mutable track tag — otherwise art/nav resolve to the
@@ -72,6 +74,27 @@ type ContextMenu = {
   track?: Track
   selectedTracks: Track[]
   unplayedSelectedIndices: number[]
+}
+
+// KAMP-792: remaining play time under the queue header. Its own component so
+// the ~4 Hz player.position updates re-render this line only, and only when the
+// formatted text changes (the selector returns a string, compared by value).
+function QueueRemainingTime(): React.JSX.Element | null {
+  const label = useStore((s) => {
+    const q = s.queue
+    if (!q) return null
+    const p = s.player
+    return formatQueueRemaining(
+      queueRemaining(q.tracks, q.position, {
+        trackId: p.current_track?.id ?? null,
+        position: p.position,
+        duration: p.duration
+      }),
+      formatLongDuration
+    )
+  })
+  if (label === null) return null
+  return <div className="queue-remaining">{label}</div>
 }
 
 export function QueuePanel(): React.JSX.Element {
@@ -793,6 +816,7 @@ export function QueuePanel(): React.JSX.Element {
           ✕
         </button>
       </div>
+      {tracks.length > 0 && <QueueRemainingTime />}
       {tracks.length === 0 ? (
         <div
           className="queue-empty"

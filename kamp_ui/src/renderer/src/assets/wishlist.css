@@ -1,0 +1,82 @@
+/* Wishlist view (KAMP-807) --------------------------------------------------- */
+/* The grid and cards reuse .album-grid / .album-card; this file only adds what
+   the wishlist has that albums don't. */
+
+.wishlist-stale-note {
+  color: var(--text-dim);
+  font-size: 12px;
+  padding: 8px 0 0;
+}
+
+/* Same placement as the playlist Magic badge: a single-track item, not an album. */
+.album-card .wishlist-track-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.wishlist-album {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-top: 12px;
+}
+
+.wishlist-album__back {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0;
+}
+
+.wishlist-album__back:hover {
+  color: var(--text);
+}
+
+.wishlist-album__header {
+  display: flex;
+  align-items: flex-end;
+  gap: 20px;
+}
+
+.wishlist-album__art {
+  width: 200px;
+  flex: none;
+  border-radius: 6px;
+}
+
+.wishlist-album__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wishlist-album__kind {
+  color: var(--text-dim);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.wishlist-album__title {
+  font-size: 28px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.wishlist-album__artist {
+  color: var(--text-dim);
+  font-size: 15px;
+}

@@ -10,6 +10,7 @@ import { PlaylistsView } from './components/PlaylistsView'
 import { NowPlayingView } from './components/NowPlayingView'
 import { DownloadsView } from './components/DownloadsView'
 import { CrateView } from './components/CrateView'
+import { WishlistView } from './components/WishlistView'
 import { PreferencesDialog } from './components/PreferencesDialog'
 import { QueuePanel } from './components/QueuePanel'
 import { BandcampButton } from './components/BandcampButton'
@@ -34,6 +35,17 @@ import { registerBuiltInPanel, usePanelLayout } from './hooks/usePanelLayout'
 import { useExtensionState } from './hooks/useExtensionState'
 import type { UnifiedPanel } from './hooks/usePanelLayout'
 import type { ExtensionInfo } from '../../shared/kampAPI'
+import type { ActiveView } from './api/client'
+
+// Top-level views that need a Bandcamp account: panel id → active view. With no
+// account there is nothing in them, so their tabs leave the strip and the
+// Ctrl+Tab ring, and a persisted one falls back to Library (KAMP-650, KAMP-807).
+// One table, so a second gated view can't get a different rule than the first.
+const BANDCAMP_PANEL_VIEWS: ReadonlyMap<string, ActiveView> = new Map([
+  ['kamp.crate', 'crate'],
+  ['kamp.wishlist', 'wishlist']
+])
+const BANDCAMP_VIEWS: ReadonlySet<ActiveView> = new Set(BANDCAMP_PANEL_VIEWS.values())
 
 // How focus was last established: by a click, or by Tab (KAMP-598/685).
 //
@@ -107,6 +119,15 @@ registerBuiltInPanel({
   compatibleSlots: ['main'],
   component: CrateView
 })
+// KAMP-807: registered right after Crate, which feeds it, so placeNewPanel
+// puts it there in an existing saved layout as well as on a fresh install.
+registerBuiltInPanel({
+  id: 'kamp.wishlist',
+  title: 'Wishlist',
+  defaultSlot: 'main',
+  compatibleSlots: ['main'],
+  component: WishlistView
+})
 registerBuiltInPanel({
   id: 'kamp.collection',
   title: 'Collection',
@@ -165,11 +186,12 @@ export default function App(): React.JSX.Element {
   const configuredLibraryPath = useStore((s) => s.configuredLibraryPath)
   const activeView = useStore((s) => s.activeView)
   const setActiveView = useStore((s) => s.setActiveView)
-  // KAMP-650: gates the Crate tab. Null until loadConfig() resolves — see the
-  // ringPanels filter and the force-switch effect below, both of which have to
-  // distinguish "not loaded yet" from "disconnected".
-  const configValuesForCrate = useStore((s) => s.configValues)
-  const bandcampConnected = configValuesForCrate?.['bandcamp.connected'] ?? false
+  // KAMP-650/807: gates the Bandcamp views (BANDCAMP_PANEL_VIEWS). Null until
+  // loadConfig() resolves — see the ringPanels filter and the force-switch
+  // effect below, both of which have to distinguish "not loaded yet" from
+  // "disconnected".
+  const configValues = useStore((s) => s.configValues)
+  const bandcampConnected = configValues?.['bandcamp.connected'] ?? false
   // The keyboard's transport keys go to the daemon undecided (KAMP-736) — see
   // the handler below. Deliberately NOT togglePlayPause/next/prev, which assume
   // the main player is the subject and belong to the transport bar's buttons.
@@ -601,17 +623,31 @@ export default function App(): React.JSX.Element {
     return window.api.onCycleView((direction) => cycleViewRef.current(direction))
   }, [])
 
-  // KAMP-650: leave the Crate if Bandcamp gets disconnected while you are in it.
-  // The tab is filtered out of ringPanels when disconnected, and cycleView
-  // early-returns when the current view is not a ring member, so without this
-  // Ctrl+Tab goes dead. Gated on configValues being loaded: it is null until
-  // loadConfig() resolves and `?? false` reads that as disconnected, so an
-  // ungated switch would bounce a connected user out of the Crate on every
-  // launch — ui.active_view is persisted, so relaunching into it is normal.
+  // KAMP-650/807: leave a Bandcamp view if Bandcamp gets disconnected while you
+  // are in it. Its tab is filtered out of ringPanels when disconnected, and
+  // cycleView early-returns when the current view is not a ring member, so
+  // without this Ctrl+Tab goes dead. Gated on configValues being loaded: it is
+  // null until loadConfig() resolves and `?? false` reads that as disconnected,
+  // so an ungated switch would bounce a connected user out on every launch —
+  // ui.active_view is persisted, so relaunching into it is normal.
   useEffect(() => {
-    if (configValuesForCrate === null) return
-    if (activeView === 'crate' && !bandcampConnected) void setActiveView('library')
-  }, [configValuesForCrate, bandcampConnected, activeView, setActiveView])
+    if (configValues === null) return
+    if (BANDCAMP_VIEWS.has(activeView) && !bandcampConnected) void setActiveView('library')
+  }, [configValues, bandcampConnected, activeView, setActiveView])
+
+  // KAMP-807: an account change empties the wishlist. The daemon drops the old
+  // account's rows on login and logout without publishing, so without this the
+  // view would keep showing the previous account's wishlist until a reload.
+  // Skips the first load (null → loaded), which the on-connect seed covers.
+  const lastBandcampConnected = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (configValues === null) return
+    const previous = lastBandcampConnected.current
+    lastBandcampConnected.current = bandcampConnected
+    if (previous === null || previous === bandcampConnected) return
+    useStore.getState().resetWishlist()
+    if (bandcampConnected) void useStore.getState().loadWishlist()
+  }, [configValues, bandcampConnected])
 
   // Discover and load frontend extensions.
   // extState.disabledIds is captured at mount; re-runs if the disabled set changes
@@ -747,13 +783,15 @@ export default function App(): React.JSX.Element {
   // The view-cycle ring (KAMP-560) is exactly the rendered top-level tabs: main-slot
   // panels minus modal views. Downloads (KAMP-585) is an icon, not a tab, so it is
   // excluded. Single source of truth — used by both the rail render and cycleView.
-  // Crate (KAMP-650) is additionally gated on Bandcamp: with no account there
-  // is nothing to dig. `configValues` is null until loadConfig() resolves and
-  // `?? false` reads that as disconnected, so the tab appears a beat after launch
-  // rather than flickering out — and the force-switch below is gated on the same
-  // null so a connected user is never bounced out of the Crate on startup.
+  // The Bandcamp views (Crate, KAMP-650; Wishlist, KAMP-807) are additionally
+  // gated on Bandcamp: with no account there is nothing in them. `configValues`
+  // is null until loadConfig() resolves and `?? false` reads that as
+  // disconnected, so their tabs appear a beat after launch rather than
+  // flickering out — and the force-switch above is gated on the same null so a
+  // connected user is never bounced out of one on startup.
   const ringPanels = mainPanels.filter(
-    (panel) => panel.id !== 'kamp.downloads' && (panel.id !== 'kamp.crate' || bandcampConnected)
+    (panel) =>
+      panel.id !== 'kamp.downloads' && (!BANDCAMP_PANEL_VIEWS.has(panel.id) || bandcampConnected)
   )
 
   // Determine whether a given main-slot panel tab is active.
@@ -765,6 +803,7 @@ export default function App(): React.JSX.Element {
     if (panel.kind === 'builtin' && panel.id === 'kamp.now-playing')
       return activeView === 'now-playing'
     if (panel.kind === 'builtin' && panel.id === 'kamp.crate') return activeView === 'crate'
+    if (panel.kind === 'builtin' && panel.id === 'kamp.wishlist') return activeView === 'wishlist'
     return false
   }
 
@@ -794,6 +833,13 @@ export default function App(): React.JSX.Element {
       setActiveExtPanel(null)
     } else if (panel.kind === 'builtin' && panel.id === 'kamp.crate') {
       void setActiveView('crate')
+      setActiveExtPanel(null)
+    } else if (panel.kind === 'builtin' && panel.id === 'kamp.wishlist') {
+      // Same rule as Playlists (KAMP-795): a click on the tab you are already
+      // on returns to the grid, and Ctrl+Tab cycling past keeps the open album.
+      const { wishlist, closeWishlistItem } = useStore.getState()
+      if (fromTabClick && wasCurrent && wishlist.selected) closeWishlistItem()
+      void setActiveView('wishlist')
       setActiveExtPanel(null)
     } else if (panel.kind === 'extension') {
       setActiveExtPanel(panel.id)
@@ -861,6 +907,7 @@ export default function App(): React.JSX.Element {
     const isNowPlayingPane = !searchQuery && !activeExtPanel && activeView === 'now-playing'
     const isDownloadsPane = !searchQuery && !activeExtPanel && activeView === 'downloads'
     const isCratePane = !searchQuery && !activeExtPanel && activeView === 'crate'
+    const isWishlistPane = !searchQuery && !activeExtPanel && activeView === 'wishlist'
     return (
       <>
         {/* key=panel.id forces a fresh component+DOM node on extension panel
@@ -884,6 +931,9 @@ export default function App(): React.JSX.Element {
         </div>
         <div className={isCratePane ? 'view-pane view-pane--active' : 'view-pane'}>
           <CrateView active={isCratePane} />
+        </div>
+        <div className={isWishlistPane ? 'view-pane view-pane--active' : 'view-pane'}>
+          <WishlistView />
         </div>
       </>
     )

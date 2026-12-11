@@ -27,6 +27,7 @@ import { appendStderrTail, describeDaemonExit } from './daemonFatal'
 import { guardHelperProcess } from './helperPipe'
 import { shouldInjectKampToken } from './kampTokenScope'
 import { isBandcampCookieDomain, relayRedirectAllowed } from './relayRedirect'
+import { isOpenableExternalUrl } from './externalUrl'
 import type { FrameIds } from './kampTokenScope'
 import {
   diagnosticsEnabled,
@@ -78,6 +79,21 @@ function readMainToken(): string | null {
 function mainAuthHeaders(): Record<string, string> {
   const main = readMainToken()
   return authHeaders(main ? { 'X-Kamp-Main-Token': main } : undefined)
+}
+
+// The one route from a renderer-supplied URL to the OS (KAMP-791). Anything
+// that is not a web page is refused and logged rather than handed to whatever
+// protocol handler claims it; see externalUrl.ts. The URL is logged only by
+// scheme, so a refused value cannot smuggle anything long into the log.
+function openExternalWebPage(url: unknown, via: string): void {
+  if (!isOpenableExternalUrl(url)) {
+    const scheme = typeof url === 'string' ? url.split(':', 1)[0].slice(0, 32) : typeof url
+    console.warn(`[kamp] refused to open a non-web URL via ${via} (scheme: ${scheme})`)
+    return
+  }
+  shell.openExternal(url).catch((err) => {
+    console.error(`[kamp] openExternal via ${via} failed: ${String(err)}`)
+  })
 }
 
 // webContents ids whose MAIN FRAME may receive the injected X-Kamp-Token.
@@ -1389,7 +1405,8 @@ function createWindow(): void {
   mainWindow.webContents.once('destroyed', () => trustedWebContents.delete(wcId))
 
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    // Same gate as the shell:open-external IPC (KAMP-791): web pages only.
+    openExternalWebPage(details.url, 'window.open')
     return { action: 'deny' }
   })
 
@@ -1821,8 +1838,8 @@ app.whenReady().then(async () => {
     })
   })
 
-  ipcMain.on('shell:open-external', (_event, url: string) => {
-    void shell.openExternal(url)
+  ipcMain.on('shell:open-external', (_event, url: unknown) => {
+    openExternalWebPage(url, 'shell:open-external')
   })
 
   // KAMP-631: sync the native window chrome to the active palette. Deriving

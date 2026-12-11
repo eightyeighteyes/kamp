@@ -581,6 +581,14 @@ Two further notes for future Windows work on this code path:
 - The non-mac branches of `set_session`/`get_session`/`clear_session` in `library.py` should always have a final `except Exception` arm in addition to the typed keyring catches — the keyring exception hierarchy does not cover backend bugs.
 - Don't add `pywin32` for Credential Manager work — `keyring` 25.x's WinVault and our DPAPI wrapper both use ctypes directly, so the dependency is unnecessary.
 
+## Key order in the renderer: React root, then document, then window — KAMP-791
+A view's keys and a menu's keys run in a fixed order: the view container's React `onKeyDown` (React listens at the root, below document), then `document` listeners (ContextMenu, every modal), then `window` listeners (CrateView/DownloadsView Escape, App's shortcuts). Window capture listeners (App's focus-modality tracking) run before all of them.
+- **A portalled menu does not take focus, so the view's own key handler still runs under it.** The Crate's Space/`,`/`.`/C/W acted on the focused record while a menu for another record was open. Guard the container handler on the menu's state.
+- **That guard must let Escape through.** Stopping Escape in the React handler means ContextMenu's document listener never sees it, and the menu can't be closed.
+- `ContextMenu` stops Escape's propagation, so window-level "Escape leaves the view" handlers don't also fire. Modals are document listeners too, so this does not protect a menu opened inside a dialog.
+- **Every renderer URL to `shell.openExternal` goes through `openExternalWebPage` in main** (`externalUrl.ts`: http/https only, no host allowlist because of custom artist domains). Both the `shell:open-external` IPC and `setWindowOpenHandler` use it; a new call site must too.
+- `prettier --write src/main/index.ts` reflows KAMP-638's `onHeadersReceived` block. Check `git diff` after formatting and revert unrelated hunks.
+
 ## HTML5 drag and Escape-cancel in Electron (KAMP-456)
 
 **Never attempt to cancel an HTML5 drag ghost via JavaScript.** The OS drag session (AppKit on macOS, OLE on Windows) owns the ghost. Nothing in JS can terminate it early — not synthetic `MouseEvent('mouseup')`, not synthetic `DragEvent('dragend')`, not `sendInputEvent({type:'mouseUp'})`, not `sendInputEvent({type:'keyDown', keyCode:'Escape'})`. The ~1s delay on Escape is OS drag session teardown time, not JS latency.

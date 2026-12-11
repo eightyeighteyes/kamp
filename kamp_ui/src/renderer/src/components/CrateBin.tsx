@@ -48,7 +48,8 @@ function BinSleeve({
   away,
   onFocus,
   onPlay,
-  onDragStart
+  onDragStart,
+  onContextMenu
 }: {
   item: CrateItem
   index: number
@@ -69,6 +70,10 @@ function BinSleeve({
   // Begin a pointer drag toward the deck. Offered on the same sleeve as onPlay
   // and for the same reason.
   onDragStart: (item: CrateItem, startX: number, startY: number) => void
+  // Right-click: the record's Bandcamp menu (KAMP-791). Offered on EVERY
+  // sleeve, unlike play and drag — a right-click is aimed at whatever is under
+  // the cursor, and CrateView focuses that sleeve so the header names it.
+  onContextMenu: (item: CrateItem, index: number, e: React.MouseEvent) => void
 }): React.JSX.Element {
   const [artFailed, setArtFailed] = useState(false)
   const showArt = Boolean(item.art_url) && !artFailed
@@ -132,6 +137,7 @@ function BinSleeve({
       // for. Dragging it back onto the deck is not: that is a misdrop, and the
       // cost of honouring it is an album restarting from track 1.
       onDoubleClick={focused ? () => onPlay(item) : undefined}
+      onContextMenu={(e) => onContextMenu(item, index, e)}
       onPointerDown={
         focused && !away
           ? (e) => {
@@ -211,6 +217,7 @@ export function CrateBin({
   onFocus,
   onPlay,
   onDragStart,
+  onContextMenu,
   stocking
 }: {
   items: CrateItem[]
@@ -221,6 +228,7 @@ export function CrateBin({
   onFocus: (index: number) => void
   onPlay: (item: CrateItem) => void
   onDragStart: (item: CrateItem, startX: number, startY: number) => void
+  onContextMenu: (item: CrateItem, index: number, e: React.MouseEvent) => void
   // Whether a crate is landing right now, decided by CrateView (KAMP-693).
   //
   // It used to be decided here, and it never once ran. This component is inside
@@ -258,6 +266,7 @@ export function CrateBin({
             onFocus={onFocus}
             onPlay={onPlay}
             onDragStart={onDragStart}
+            onContextMenu={onContextMenu}
           />
         ))}
       </ul>

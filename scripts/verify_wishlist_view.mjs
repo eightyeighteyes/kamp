@@ -243,7 +243,26 @@ async function connect() {
       throw new Error(`${expression}: ${r.result.exceptionDetails.text}`);
     return r.result?.result?.value;
   };
-  return { ws, send, evaluate };
+  // Run `fn` in the page with `args` passed as real CDP arguments, never
+  // spliced into source text. Values that come from the API (or anywhere
+  // else) must go through here, not into an evaluate() template.
+  const call = async (fn, ...args) => {
+    // A fresh handle per call: object ids die on every reload.
+    const g = await send("Runtime.evaluate", { expression: "globalThis" });
+    const objectId = g.result?.result?.objectId;
+    if (!objectId) throw new Error("no page global to call on");
+    const r = await send("Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration: fn.toString(),
+      arguments: args.map((value) => ({ value })),
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (r.result?.exceptionDetails)
+      throw new Error(`call failed: ${r.result.exceptionDetails.text}`);
+    return r.result?.result?.value;
+  };
+  return { ws, send, evaluate, call };
 }
 
 async function waitFor(cdp, expression, what, ms = 15000) {
@@ -268,9 +287,14 @@ const activeTab = (cdp) =>
     `(${TABS}.find((b) => b.classList.contains('active')) ?? {}).textContent?.trim() ?? null`,
   );
 const clickTab = (cdp, title) =>
-  cdp.evaluate(
-    `(() => { const b = ${TABS}.find((b) => b.textContent.trim() === ${JSON.stringify(title)}); if (!b) return false; b.click(); return true })()`,
-  );
+  cdp.call((wanted) => {
+    const b = [
+      ...document.querySelectorAll(".view-tabs__group--left button"),
+    ].find((el) => el.textContent.trim() === wanted);
+    if (!b) return false;
+    b.click();
+    return true;
+  }, title);
 const PANE = ".view-pane--active";
 const paneState = (cdp) =>
   cdp.evaluate(
@@ -360,29 +384,39 @@ async function phaseGrid() {
 
     // Grid.
     const snap = (await api("/api/v1/wishlist")).body;
-    const apiKeys = snap.items.map(keyOf);
-    await waitFor(
-      cdp,
-      `document.querySelectorAll('${PANE} [data-wishlist-key]').length === ${apiKeys.length}`,
-      "all cards",
-      30000,
-    );
+    const expectedOrder = snap.items.map(keyOf);
+    // Compare in Node: nothing from the API goes into page source.
+    const cardsDeadline = Date.now() + 30000;
+    while (
+      Date.now() < cardsDeadline &&
+      (await cdp.evaluate(
+        `document.querySelectorAll('${PANE} [data-wishlist-key]').length`,
+      )) !== expectedOrder.length
+    ) {
+      await sleep(200);
+    }
     const domKeys = await cardKeys(cdp);
     check(
-      domKeys.length === apiKeys.length && apiKeys.length === SEED - 1,
+      domKeys.length === expectedOrder.length &&
+        expectedOrder.length === SEED - 1,
       "one card per wishlist row, owned item excluded",
-      `dom=${domKeys.length} api=${apiKeys.length} seeded=${SEED}`,
+      `dom=${domKeys.length} api=${expectedOrder.length} seeded=${SEED}`,
     );
     check(
-      JSON.stringify(domKeys) === JSON.stringify(apiKeys),
+      JSON.stringify(domKeys) === JSON.stringify(expectedOrder),
       "cards are in API order (newest first, undated last)",
     );
     check(!domKeys.includes("a:1000007"), "the owned release is not shown");
     const track = snap.items.find((i) => i.tralbum_type === "t");
     check(
       !!track &&
-        (await cdp.evaluate(
-          `document.querySelector('${PANE} [data-wishlist-key="${keyOf(track)}"] .wishlist-track-badge')?.textContent === 'Track'`,
+        (await cdp.call(
+          (pane, key) =>
+            [...document.querySelectorAll(`${pane} [data-wishlist-key]`)]
+              .find((c) => c.dataset.wishlistKey === key)
+              ?.querySelector(".wishlist-track-badge")?.textContent === "Track",
+          PANE,
+          keyOf(track),
         )),
       "a single-track item carries the Track label",
     );

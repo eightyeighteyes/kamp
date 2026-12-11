@@ -345,7 +345,7 @@ class TestPlaybackQueue:
         q.load(tracks)
         q.next()
         q.next()
-        q.next()  # exhausts queue, _pos → -1
+        q.next()  # exhausts queue: finished, nothing current (KAMP-794)
         q.clear()
         assert q.current() is None
         ordered, pos = q.queue_tracks()
@@ -1068,6 +1068,213 @@ class TestPlaybackQueue:
         assert q.shuffle is True
 
 
+def _finished(n: int = 3) -> tuple[PlaybackQueue, list[Track]]:
+    """A queue of *n* tracks that played to the end with repeat off."""
+    q = PlaybackQueue()
+    tracks = [_track(i) for i in range(n)]
+    q.load(tracks)
+    while q.next() is not None:
+        pass
+    return q, tracks
+
+
+class TestFinishedQueue:
+    """KAMP-794: a queue that played to the end keeps every track as history.
+
+    Finished is one past the end (pos == len), distinct from an empty queue
+    (pos == -1), so history = order[:pos] is the whole queue.
+    """
+
+    def test_finishing_keeps_every_track_as_history(self) -> None:
+        q, tracks = _finished()
+        ordered, pos = q.queue_tracks()
+        assert ordered == tracks
+        assert pos == 3
+        assert q.current() is None
+        assert q.is_finished
+
+    def test_playing_and_empty_queues_are_not_finished(self) -> None:
+        q = PlaybackQueue()
+        assert not q.is_finished
+        q.load([_track(i) for i in range(2)])
+        assert not q.is_finished
+        q.next()
+        assert not q.is_finished
+
+    def test_next_from_finished_stays_finished(self) -> None:
+        q, _ = _finished()
+        assert q.next() is None
+        assert q.queue_tracks()[1] == 3
+
+    def test_next_from_finished_with_repeat_queue_wraps_to_first(self) -> None:
+        q, tracks = _finished()
+        q.set_repeat_mode("queue")
+        assert q.next() == tracks[0]
+
+    def test_next_from_finished_with_repeat_album_does_not_crash(self) -> None:
+        q, tracks = _finished()
+        q.set_repeat_mode("album")
+        assert q.next() == tracks[0]
+
+    @pytest.mark.parametrize("mode", ["off", "queue", "album", "single"])
+    def test_peek_next_is_none_when_finished_in_every_repeat_mode(
+        self, mode: str
+    ) -> None:
+        # Anything else makes callers preload track 0 into an idle mpv.
+        q, _ = _finished()
+        q.set_repeat_mode(mode)  # type: ignore[arg-type]
+        assert q.peek_next() is None
+
+    def test_prev_from_finished_plays_last_track(self) -> None:
+        q, tracks = _finished()
+        assert q.peek_prev() == tracks[2]
+        assert q.prev() == tracks[2]
+        assert q.current() == tracks[2]
+
+    def test_skip_to_from_finished_plays_that_track(self) -> None:
+        q, tracks = _finished()
+        assert q.skip_to(1) == tracks[1]
+        assert q.queue_tracks()[1] == 1
+
+    def test_clear_when_finished_empties_everything(self) -> None:
+        q, _ = _finished()
+        q.clear()
+        assert q.queue_tracks() == ([], -1)
+        assert not q.is_finished
+
+    def test_clear_remaining_when_finished_stays_finished(self) -> None:
+        q, tracks = _finished(5)
+        q.clear_remaining(1)
+        assert q.queue_tracks() == (tracks[:2], 2)
+        assert q.current() is None
+
+    @pytest.mark.parametrize("shuffle_first", [False, True])
+    def test_shuffle_toggle_when_finished_stays_finished(
+        self, shuffle_first: bool
+    ) -> None:
+        q, tracks = _finished(4)
+        if shuffle_first:
+            # Off → on → off: off restores natural order, still finished.
+            q.set_shuffle(True)
+        q.set_shuffle(not q.shuffle)
+        ordered, pos = q.queue_tracks()
+        assert pos == 4
+        assert q.current() is None
+        assert {t.id for t in ordered} == {t.id for t in tracks}
+        if shuffle_first:
+            assert ordered == tracks
+
+    def test_album_shuffle_toggle_when_finished_stays_finished(self) -> None:
+        q, _ = _finished(4)
+        q.set_shuffle(True, album_mode=True)
+        assert q.queue_tracks()[1] == 4
+        assert q.current() is None
+
+    def test_reorder_when_finished_stays_finished(self) -> None:
+        q, tracks = _finished()
+        q.reorder([2, 1, 0])
+        assert q.queue_tracks() == ([tracks[2], tracks[1], tracks[0]], 3)
+
+    def test_move_when_finished_stays_finished(self) -> None:
+        q, tracks = _finished()
+        q.move(0, 2)
+        assert q.queue_tracks() == ([tracks[1], tracks[2], tracks[0]], 3)
+
+    def test_remove_at_cannot_remove_history(self) -> None:
+        q, tracks = _finished()
+        q.remove_at([0, 1, 2])
+        assert q.queue_tracks() == (tracks, 3)
+
+    # The add family. Adding to a finished queue makes the NEW track current
+    # (the server then plays it). The old code set pos to 0 and replayed the
+    # first track of the old queue instead (KAMP-554: one test per sibling).
+
+    def test_add_to_queue_when_finished_makes_new_track_current(self) -> None:
+        q, tracks = _finished()
+        extra = _track(10)
+        q.add_to_queue(extra)
+        assert q.current() == extra
+        assert q.queue_tracks() == (tracks + [extra], 3)
+
+    def test_add_album_when_finished_makes_its_first_track_current(self) -> None:
+        q, tracks = _finished()
+        album = [_track(10), _track(11)]
+        q.add_album_to_queue(album)
+        assert q.current() == album[0]
+        assert q.queue_tracks() == (tracks + album, 3)
+
+    def test_play_next_when_finished_makes_new_track_current(self) -> None:
+        q, tracks = _finished()
+        extra = _track(10)
+        q.play_next(extra)
+        assert q.current() == extra
+        assert q.queue_tracks() == (tracks + [extra], 3)
+
+    def test_play_next_of_a_history_track_when_finished_plays_it(self) -> None:
+        # The duplicate in history is removed (the pos -= 1 path) and the
+        # re-added copy is still the one that becomes current.
+        q, tracks = _finished()
+        q.play_next(_track(0))
+        assert q.current() == _track(0)
+        ordered, pos = q.queue_tracks()
+        assert ordered == [tracks[1], tracks[2], _track(0)]
+        assert pos == 2
+
+    def test_play_album_next_when_finished_makes_its_first_track_current(
+        self,
+    ) -> None:
+        q, tracks = _finished()
+        album = [_track(10), _track(11)]
+        q.play_album_next(album)
+        assert q.current() == album[0]
+        assert q.queue_tracks() == (tracks + album, 3)
+        assert q.next() == album[1]
+
+    @pytest.mark.parametrize("idx", [0, 1, 3, 99])
+    def test_insert_at_when_finished_makes_inserted_track_current(
+        self, idx: int
+    ) -> None:
+        q, _ = _finished()
+        extra = _track(10)
+        q.insert_at(extra, idx)
+        assert q.current() == extra
+
+    def test_insert_album_at_when_finished_makes_its_first_track_current(
+        self,
+    ) -> None:
+        q, tracks = _finished()
+        album = [_track(10), _track(11)]
+        q.insert_album_at(album, 3)
+        assert q.current() == album[0]
+        assert q.queue_tracks() == (tracks + album, 3)
+
+    def test_add_to_empty_queue_still_starts_at_zero(self) -> None:
+        q = PlaybackQueue()
+        q.add_to_queue(_track(1))
+        assert q.queue_tracks() == ([_track(1)], 0)
+
+    # Persistence round-trip.
+
+    def test_finished_state_round_trips_through_get_state_and_restore(
+        self,
+    ) -> None:
+        q, tracks = _finished()
+        _ids, order, pos, shuffle, repeat = q.get_state()
+        r = PlaybackQueue()
+        r.restore(tracks, order, pos, shuffle, repeat)
+        assert r.is_finished
+        assert r.queue_tracks() == (tracks, 3)
+
+    @pytest.mark.parametrize("bad_pos", [-1, 7])
+    def test_restore_clamps_an_out_of_range_position(self, bad_pos: int) -> None:
+        tracks = [_track(i) for i in range(3)]
+        r = PlaybackQueue()
+        r.restore(tracks, [0, 1, 2], bad_pos, False, "off")
+        _, pos = r.queue_tracks()
+        assert 0 <= pos <= 3
+        r.current()  # must not raise
+
+
 # ---------------------------------------------------------------------------
 # IPC transport (Unix socket / Windows named pipe)
 # ---------------------------------------------------------------------------
@@ -1217,7 +1424,7 @@ class TestShuffleArtistDiversity:
         assert {t.file_path for t in ordered} == {t.file_path for t in tracks}
 
     def test_anchor_neg_one_with_tracks_no_crash(self) -> None:
-        # Queue exhausted (_pos==-1) then shuffle toggled — must not crash
+        # Queue exhausted (finished, KAMP-794) then shuffle toggled — must not crash
         tracks = [_track_for(i, "A", "Album") for i in range(3)]
         q = PlaybackQueue()
         q.load(tracks)
@@ -1226,7 +1433,7 @@ class TestShuffleArtistDiversity:
             pass
         assert q.current() is None
         q.set_shuffle(True)  # should not raise
-        # After set_shuffle with pos==-1, anchor_idx==-1; all tracks remain
+        # No anchor track; all tracks remain
         ordered, _ = q.queue_tracks()
         assert len(ordered) == 3
 

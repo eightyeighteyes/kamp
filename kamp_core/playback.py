@@ -151,8 +151,28 @@ class PlaybackQueue:
             if t.id == track_id:
                 self._tracks[i] = updated
 
+    # Positions: -1 means the queue is empty; 0..len-1 is the current track;
+    # len (one past the end) means the queue played to the end with repeat off
+    # (KAMP-794). Finished keeps every track as history (order[:pos] is the
+    # whole queue) instead of looking like an empty queue, and an append lands
+    # exactly at pos, so the added track becomes current with no special case.
+
+    @property
+    def is_finished(self) -> bool:
+        """True when the queue played to its end and nothing is current."""
+        return bool(self._order) and self._pos >= len(self._order)
+
+    def _has_current(self) -> bool:
+        return 0 <= self._pos < len(self._order)
+
+    def _after_current(self) -> int:
+        """The slot right after the current track; pos itself when finished."""
+        if self._has_current():
+            return self._pos + 1
+        return max(self._pos, 0)
+
     def current(self) -> Track | None:
-        if not self._tracks or self._pos < 0:
+        if not self._tracks or not self._has_current():
             return None
         return self._tracks[self._order[self._pos]]
 
@@ -165,7 +185,7 @@ class PlaybackQueue:
         window.  In regular shuffle the run may be as short as one track;
         album repeat degrades to near-single behaviour, which is acceptable.
         """
-        if self._pos < 0 or not self._order:
+        if not self._has_current():
             return 0, max(0, len(self._order) - 1)
         current = self._tracks[self._order[self._pos]]
         key = (current.album_artist, current.album)
@@ -206,14 +226,17 @@ class PlaybackQueue:
             if self._repeat_mode == "queue":
                 next_pos = 0
             else:
-                self._pos = -1
+                # Finished: keep the tracks as history (KAMP-794).
+                self._pos = len(self._order)
                 return None
         self._pos = next_pos
         return self.current()
 
     def peek_next(self) -> Track | None:
         """Return the next track without advancing the position."""
-        if not self._tracks:
+        # Nothing is next once finished, whatever the repeat mode: callers
+        # preload this into mpv, and Play/Next restart the queue explicitly.
+        if not self._tracks or self.is_finished:
             return None
         if self._repeat_mode == "single":
             return self.current()
@@ -275,9 +298,10 @@ class PlaybackQueue:
     def clear(self) -> None:
         """Clear the queue, keeping the currently playing track (if any).
 
-        If no track is playing the queue is emptied entirely.
+        If no track is playing (including a finished queue) the queue is
+        emptied entirely.
         """
-        if self._pos < 0 or not self._tracks:
+        if not self._has_current() or not self._tracks:
             self._tracks = []
             self._order = []
             self._pos = -1
@@ -296,19 +320,33 @@ class PlaybackQueue:
         """
         if not self._order or from_position < 0 or from_position >= len(self._order):
             return
+        was_finished = self.is_finished
         kept = self._order[: from_position + 1]
         kept_set = set(kept)
         old_to_new = {old: new for new, old in enumerate(sorted(kept_set))}
         self._tracks = [self._tracks[i] for i in sorted(kept_set)]
         self._order = [old_to_new[i] for i in kept]
-        # Clamp _pos in case it pointed past the new end.
-        self._pos = min(self._pos, len(self._order) - 1)
+        if was_finished:
+            # Still finished: trimming history must not resurrect a track.
+            self._pos = len(self._order)
+        else:
+            # Clamp _pos in case it pointed past the new end.
+            self._pos = min(self._pos, len(self._order) - 1)
 
     def set_shuffle(self, shuffle: bool, album_mode: bool = False) -> None:
         if shuffle == self._shuffle:
             return
         self._shuffle = shuffle
         if not self._tracks:
+            return
+        if self.is_finished:
+            # Reorder the history for the next restart, but stay finished:
+            # toggling shuffle must not start anything (KAMP-794).
+            if shuffle:
+                self._shuffled_order(-1)
+            else:
+                self._order = list(range(len(self._tracks)))
+            self._pos = len(self._order)
             return
         current_track_idx = self._order[self._pos] if self._pos >= 0 else -1
         if shuffle:
@@ -380,7 +418,9 @@ class PlaybackQueue:
         """
         self._tracks = list(tracks)
         self._order = list(order) if order else list(range(len(tracks)))
-        self._pos = pos if tracks else -1
+        # Clamp so a corrupt saved position can't IndexError; len (finished)
+        # is a valid position since KAMP-794.
+        self._pos = max(0, min(pos, len(self._order))) if self._order else -1
         self._shuffle = shuffle
         _valid: tuple[RepeatMode, ...] = ("off", "queue", "album", "single")
         self._repeat_mode = repeat if repeat in _valid else "off"
@@ -402,9 +442,13 @@ class PlaybackQueue:
         idx = len(self._tracks)
         self._tracks.append(track)
         insert_pos = max(0, min(display_idx, len(self._order)))
+        was_finished = self.is_finished
         self._order.insert(insert_pos, idx)
         if self._pos < 0:
             self._pos = 0
+        elif was_finished:
+            # Adding to a finished queue plays the added track (KAMP-794).
+            self._pos = insert_pos
         elif insert_pos <= self._pos:
             self._pos += 1
 
@@ -419,8 +463,9 @@ class PlaybackQueue:
         Each track is inserted at a successive offset so the album plays in
         the correct sequence.
         """
+        base = self._after_current()
         for offset, track in enumerate(tracks):
-            insert_at = (self._pos + 1 + offset) if self._pos >= 0 else offset
+            insert_at = base + offset
             idx = len(self._tracks)
             self._tracks.append(track)
             self._order.insert(insert_at, idx)
@@ -460,8 +505,7 @@ class PlaybackQueue:
 
         idx = len(self._tracks)
         self._tracks.append(track)
-        insert_at = self._pos + 1 if self._pos >= 0 else 0
-        self._order.insert(insert_at, idx)
+        self._order.insert(self._after_current(), idx)
         if self._pos < 0:
             self._pos = 0
 
@@ -501,7 +545,7 @@ class PlaybackQueue:
         n = len(self._order)
         if sorted(new_order) != list(range(n)):
             raise ValueError(f"Invalid permutation: {new_order}")
-        current_track_idx = self._order[self._pos] if self._pos >= 0 else None
+        current_track_idx = self._order[self._pos] if self._has_current() else None
         self._order = [self._order[i] for i in new_order]
         if current_track_idx is not None:
             self._pos = self._order.index(current_track_idx)

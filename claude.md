@@ -112,6 +112,12 @@ The wishlist storage spike (`docs/spikes/kamp-804-wishlist-storage.md`, probe `s
 - **`update_remote_track_date_added` is MIN-wins.** It can't move a date later, so any adoption must set `date_added` itself.
 - **`poetry run python` may not resolve the in-project venv here.** It failed with `No module named 'keyring'`. Run scripts with `.venv/bin/python`, which is the interpreter the pre-commit hook uses.
 
+## Bandcamp's play cap is client-side — KAMP-805
+- **The streaming limit lives in Bandcamp's web player, not the server.** The page carries `play_cap_data {streaming_limits_enabled, streaming_limit}` and per-track `play_count` / `is_capped` / `has_free_download`. The player counts completed plays itself, POSTs `/capture_play`, and refuses `play`, `seek` and `play_track` on a capped track. The signed `bcbits` stream URL serves the whole file with no cookies. So anything that plays the URL directly, such as mpv, is never capped and never counted, and Kamp has to enforce the cap itself (`docs/spikes/kamp-805-streaming-limits.md`).
+- **When page data is ambiguous, read the player's JavaScript.** The `s4.bcbits.com/client-bundle/...` bundles are static, uncounted, and name every field's meaning. Three of them answered what no number of page fetches could.
+- **`file: null` isn't always a pre-order.** An artist can disable streaming per track (Bandcamp Pro). The track then has `file: null`, `streaming: null` and `unreleased_track: false`. Use `unreleased_track` / `album_is_preorder` to tell a pre-order apart.
+- **Don't trip a limit to measure it** when tripping it means sending fake play events: they inflate a real artist's stats.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

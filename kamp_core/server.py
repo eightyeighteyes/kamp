@@ -1163,10 +1163,11 @@ def _track_out(index: LibraryIndex, track: Track) -> TrackOut:
 async def _validate_proxy_url(url: str, index: LibraryIndex) -> str:
     """Admit *url* to the Electron relay, or raise 422 and log why.
 
-    Two sources of trust (KAMP-638): the static Bandcamp hosts, and the custom
-    artist domains of albums in the user's own collection, which Bandcamp's
-    authenticated API supplied -- never the caller. Both go through the strict
-    parse first, so Python and Chromium cannot disagree about which host this is.
+    Three sources of trust: the static Bandcamp hosts, and the custom artist
+    domains of albums in the user's collection (KAMP-638) or on their wishlist
+    (KAMP-813). Bandcamp's authenticated API supplied both lists -- never the
+    caller. Everything goes through the strict parse first, so Python and
+    Chromium cannot disagree about which host this is.
     """
     host = strict_https_host(url)
     if host is not None:
@@ -1174,8 +1175,11 @@ async def _validate_proxy_url(url: str, index: LibraryIndex) -> str:
             return url
         # Only now touch the DB, off the event loop: a lock wait behind the
         # sync subprocess must not stall the WebSocket and playback control.
-        collection_hosts = await asyncio.to_thread(index.collection_album_hosts)
-        if proxy_host_allowed(host, _ALLOWED_PROXY_HOSTS, collection_hosts):
+        # One thread hop for both reads rather than two.
+        album_hosts = await asyncio.to_thread(
+            lambda: index.collection_album_hosts() | index.wishlist_album_hosts()
+        )
+        if proxy_host_allowed(host, _ALLOWED_PROXY_HOSTS, album_hosts):
             return url
     # A caller only sees the 422; without this line the skip is invisible in
     # the daemon log (the original KAMP-638 symptom).

@@ -78,8 +78,10 @@ def mock_index() -> MagicMock:
     # identity (KAMP-633). Real dict (not a MagicMock) so `.get()` yields None and
     # from_track leaves the canonical fields None; tests needing them override.
     index.album_identity_for_ids.return_value = {}
-    # Default: no custom artist domains in the collection (KAMP-638).
+    # Default: no custom artist domains in the collection (KAMP-638) or the
+    # wishlist (KAMP-813).
     index.collection_album_hosts.return_value = frozenset()
+    index.wishlist_album_hosts.return_value = frozenset()
     return index
 
 
@@ -4521,6 +4523,8 @@ class TestBandcampProxyEndpoints:
             "https://t4.bcbits.com/stream/some-track",
             # KAMP-638: a custom artist domain from the user's own collection.
             "https://music.acampbellpayne.com/album/trails-stations",
+            # KAMP-813: a custom artist domain of a wishlisted album.
+            "https://music.wishlisted-artist.com/album/one",
         ],
     )
     def test_proxy_fetch_allows_bandcamp_urls(
@@ -4536,6 +4540,9 @@ class TestBandcampProxyEndpoints:
 
         mock_index.collection_album_hosts.return_value = frozenset(
             {"music.acampbellpayne.com"}
+        )
+        mock_index.wishlist_album_hosts.return_value = frozenset(
+            {"music.wishlisted-artist.com"}
         )
         app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
         c = TestClient(app)
@@ -4582,6 +4589,9 @@ class TestBandcampProxyEndpoints:
             "https://evil.example.com/steal",
             # Exact match only: a collection apex admits none of its subdomains.
             "https://evil.snappedankles.com/album/a",
+            # KAMP-813: the same exact-match rule for a wishlist apex.
+            "https://evil.wishlisted-artist.com/album/one",
+            "http://wishlisted-artist.com/album/one",
             # Python reads bandcamp.com here; Chromium would request evil.com.
             "https://evil.com\\@bandcamp.com/api",
             "http://bandcamp.com/api",
@@ -4599,6 +4609,9 @@ class TestBandcampProxyEndpoints:
         """Non-Bandcamp URLs are rejected with 422 before any broadcast, and logged."""
         mock_index.collection_album_hosts.return_value = frozenset(
             {"music.acampbellpayne.com", "snappedankles.com"}
+        )
+        mock_index.wishlist_album_hosts.return_value = frozenset(
+            {"wishlisted-artist.com"}
         )
         with caplog.at_level(logging.WARNING, logger="kamp_core.server"):
             response = client.post(

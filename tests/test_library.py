@@ -8562,6 +8562,63 @@ class TestBandcampCollection:
         assert index.collection_album_hosts() == expected
         index.close()
 
+    def test_wishlist_album_hosts_keeps_only_walked_plain_https_hosts(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-813: a wishlisted album's custom domain is relayable, under the
+        same strict parse as the collection's, and only from a walked row."""
+        index = LibraryIndex(tmp_path / "library.db")
+        urls = {
+            "1": "https://Music.Wishlisted-Artist.com/album/one",
+            "2": "https://shop.other-artist.com/album/a",
+            "3": "https://shop.other-artist.com/album/b",  # duplicate host
+            "4": "https://artist.bandcamp.com/album/c",
+            "5": "http://plain.example.com/album/d",
+            "6": "https://ported.example.com:8443/album/e",
+            "7": "https://user@userinfo.example.com/album/f",
+            "8": "https://evil.com\\@bandcamp.com/album/g",
+            "9": "",
+        }
+        index.upsert_wishlist_items(
+            [{"tralbum_id": tid, "item_url": url} for tid, url in urls.items()],
+            walked_at=1000.0,
+        )
+        # A row no walk wrote can carry no URL today (add_wishlist_item is
+        # id-only), but the guard must not depend on that: a future writer that
+        # skips the walk stamp is not trusted.
+        index.upsert_wishlist_items(
+            [{"tralbum_id": "10", "item_url": "https://unwalked.example.com/a"}],
+            walked_at=None,
+        )
+        index.add_wishlist_item("11")
+
+        hosts = index.wishlist_album_hosts()
+        index.close()
+
+        assert hosts == frozenset(
+            {
+                "music.wishlisted-artist.com",
+                "shop.other-artist.com",
+                "artist.bandcamp.com",
+            }
+        )
+
+    def test_wishlist_album_hosts_tracks_the_table(self, tmp_path: Path) -> None:
+        """Read live: an album pruned from the wishlist stops being relayable."""
+        index = LibraryIndex(tmp_path / "library.db")
+        row = {"tralbum_id": "1", "item_url": "https://music.example-artist.com/a"}
+        expected = frozenset({"music.example-artist.com"})
+        index.upsert_wishlist_items([row], walked_at=1000.0)
+        assert index.wishlist_album_hosts() == expected
+
+        assert index.prune_wishlist(2000.0) == 1
+        assert index.wishlist_album_hosts() == frozenset()
+
+        index.upsert_wishlist_items([row], walked_at=3000.0)
+        index.clear_wishlist()
+        assert index.wishlist_album_hosts() == frozenset()
+        index.close()
+
     def test_migration_v19_imports_state_file(self, tmp_path: Path) -> None:
         import json
         import sqlite3

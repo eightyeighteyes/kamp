@@ -804,7 +804,6 @@ export function MagicPlaylistModal({
   const createMagicPlaylist = useStore((s) => s.createMagicPlaylist)
   const updateMagicPlaylistCriteria = useStore((s) => s.updateMagicPlaylistCriteria)
   const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const setCollectionType = useStore((s) => s.setCollectionType)
 
   const isEditMode = !!playlist
 
@@ -863,7 +862,6 @@ export function MagicPlaylistModal({
         } else {
           const title = state.title.trim() || 'Magic Playlist'
           const pl = await createMagicPlaylist(title, criteria)
-          setCollectionType('playlists')
           await selectPlaylist(pl)
           onClose()
         }

@@ -6,6 +6,7 @@ import { PanelToggleTabs } from './components/PanelToggleTabs'
 import { BaseKampView } from './components/BaseKampView'
 import { ExtensionPanel } from './components/ExtensionPanel'
 import { LibraryView } from './components/LibraryView'
+import { PlaylistsView } from './components/PlaylistsView'
 import { NowPlayingView } from './components/NowPlayingView'
 import { DownloadsView } from './components/DownloadsView'
 import { CrateView } from './components/CrateView'
@@ -73,6 +74,16 @@ registerBuiltInPanel({
   defaultSlot: 'main',
   compatibleSlots: ['main'],
   component: LibraryView
+})
+// KAMP-795: registered between Library and Now Playing, which is where it
+// shows, both on a fresh install and in an existing saved layout
+// (placeNewPanel follows registration order).
+registerBuiltInPanel({
+  id: 'kamp.playlists',
+  title: 'Playlists',
+  defaultSlot: 'main',
+  compatibleSlots: ['main'],
+  component: PlaylistsView
 })
 registerBuiltInPanel({
   id: 'kamp.now-playing',
@@ -745,14 +756,17 @@ export default function App(): React.JSX.Element {
     if (activeExtPanel) return panel.id === activeExtPanel
     if (panel.kind === 'builtin' && panel.id === 'kamp.base-kamp') return activeView === 'home'
     if (panel.kind === 'builtin' && panel.id === 'kamp.library') return activeView === 'library'
+    if (panel.kind === 'builtin' && panel.id === 'kamp.playlists') return activeView === 'playlists'
     if (panel.kind === 'builtin' && panel.id === 'kamp.now-playing')
       return activeView === 'now-playing'
     if (panel.kind === 'builtin' && panel.id === 'kamp.crate') return activeView === 'crate'
     return false
   }
 
-  // Activate a main-slot panel tab.
-  const activateMain = (panel: UnifiedPanel): void => {
+  // Activate a main-slot panel tab. `fromTabClick` is false for Ctrl+Tab cycling.
+  const activateMain = (panel: UnifiedPanel, fromTabClick = false): void => {
+    // Read before setSearchQuery('') below: a tab under a search isn't "current".
+    const wasCurrent = isActiveMain(panel) && !searchQuery
     void setSearchQuery('')
     if (panel.kind === 'builtin' && panel.id === 'kamp.base-kamp') {
       void setActiveView('home')
@@ -762,6 +776,14 @@ export default function App(): React.JSX.Element {
       setActiveExtPanel(null)
       const { selectedArtist, selectedAlbum } = useStore.getState().library
       if (selectedArtist !== null || selectedAlbum !== null) selectArtist(null)
+    } else if (panel.kind === 'builtin' && panel.id === 'kamp.playlists') {
+      const { selectPlaylist, loadPlaylists, library } = useStore.getState()
+      // Clicking the tab you are already on returns to the grid. Only a click:
+      // Ctrl+Tab also lands here, and cycling past must not close the open playlist.
+      if (fromTabClick && wasCurrent && library.selectedPlaylist) void selectPlaylist(null)
+      void setActiveView('playlists')
+      setActiveExtPanel(null)
+      void loadPlaylists()
     } else if (panel.kind === 'builtin' && panel.id === 'kamp.now-playing') {
       void setActiveView('now-playing')
       setActiveExtPanel(null)
@@ -830,6 +852,7 @@ export default function App(): React.JSX.Element {
     // (.view-pane--active) so it has no layout box of its own.
     const isHomePane = !searchQuery && !activeExtPanel && activeView === 'home'
     const isLibraryPane = !searchQuery && !activeExtPanel && activeView === 'library'
+    const isPlaylistsPane = !searchQuery && !activeExtPanel && activeView === 'playlists'
     const isNowPlayingPane = !searchQuery && !activeExtPanel && activeView === 'now-playing'
     const isDownloadsPane = !searchQuery && !activeExtPanel && activeView === 'downloads'
     const isCratePane = !searchQuery && !activeExtPanel && activeView === 'crate'
@@ -844,6 +867,9 @@ export default function App(): React.JSX.Element {
         </div>
         <div className={isLibraryPane ? 'view-pane view-pane--active' : 'view-pane'}>
           <LibraryView />
+        </div>
+        <div className={isPlaylistsPane ? 'view-pane view-pane--active' : 'view-pane'}>
+          <PlaylistsView />
         </div>
         <div className={isNowPlayingPane ? 'view-pane view-pane--active' : 'view-pane'}>
           <NowPlayingView active={isNowPlayingPane} />
@@ -884,7 +910,7 @@ export default function App(): React.JSX.Element {
             <button
               key={panel.id}
               className={isActiveMain(panel) && !searchQuery ? 'active' : ''}
-              onClick={() => activateMain(panel)}
+              onClick={() => activateMain(panel, true)}
             >
               {panel.title}
             </button>

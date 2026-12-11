@@ -79,7 +79,6 @@ type LibraryState = {
   selectedAlbum: Album | null
   tracks: Track[]
   tracksAlbumKey: string | null // "artist\0album" key for the loaded track list
-  collectionType: 'albums' | 'playlists'
   playlists: Playlist[]
   selectedPlaylist: Playlist | null
   playlistTracks: PlaylistTrack[]
@@ -321,7 +320,6 @@ type PlayerStore = {
   renameGenre: (oldName: string, newName: string) => Promise<void>
   selectAlbum: (album: Album | null) => Promise<void>
   loadTracks: (albumArtist: string, album: string, trackId?: number | null) => Promise<void>
-  setCollectionType: (type: 'albums' | 'playlists') => void
   playPlaylist: (playlistId: number, startIndex?: number) => Promise<void>
   playFiles: (trackIds: number[], startIndex?: number) => Promise<void>
   recordPlaylistPlayed: (playlistId: number) => Promise<void>
@@ -330,6 +328,9 @@ type PlayerStore = {
   createMagicPlaylist: (title: string, criteria: CriteriaDoc) => Promise<Playlist>
   updateMagicPlaylistCriteria: (id: number, criteria: CriteriaDoc) => Promise<Playlist>
   selectPlaylist: (playlist: Playlist | null) => Promise<void>
+  // Navigate to a playlist from anywhere: clears search, switches to the
+  // Playlists view and opens it (KAMP-795).
+  openPlaylist: (playlist: Playlist) => Promise<void>
   loadPlaylistTracks: (playlistId: number) => Promise<void>
   addTrackToPlaylist: (playlistId: number, trackId: number) => Promise<void>
   addAlbumToPlaylist: (playlistId: number, albumArtist: string, album: string) => Promise<void>
@@ -525,7 +526,6 @@ export const useStore = create<PlayerStore>((set, get) => ({
     selectedAlbum: null,
     tracks: [],
     tracksAlbumKey: null,
-    collectionType: 'albums',
     playlists: [],
     selectedPlaylist: null,
     playlistTracks: [],
@@ -1313,7 +1313,10 @@ export const useStore = create<PlayerStore>((set, get) => ({
     try {
       const ui = await api.getUiState()
       set({
-        activeView: ui.active_view,
+        // The daemon stores whatever a build wrote, and a newer build may have
+        // written a view this one lacks. Unknown would match no pane and leave
+        // the main area empty, so fall back to Library (KAMP-795).
+        activeView: api.isActiveView(ui.active_view) ? ui.active_view : 'library',
         sortOrder: ui.sort_order,
         sortDir: ui.sort_dir ?? 'asc',
         queueVisible: ui.queue_panel_open
@@ -1487,7 +1490,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
 
   selectAlbum: async (album) => {
     set((s) => ({
-      library: { ...s.library, selectedAlbum: album, collectionType: 'albums' },
+      library: { ...s.library, selectedAlbum: album },
       albumEditMode: false
     }))
     if (album) await get().loadTracks(album.album_artist, album.album, album.track_id)
@@ -1501,8 +1504,6 @@ export const useStore = create<PlayerStore>((set, get) => ({
     const tracks = await api.getTracksForAlbum(albumArtist, album, trackId)
     set((s) => ({ library: { ...s.library, tracks, tracksAlbumKey: key } }))
   },
-
-  setCollectionType: (type) => set((s) => ({ library: { ...s.library, collectionType: type } })),
 
   playPlaylist: async (playlistId, startIndex = 0) => {
     await api.playPlaylist(playlistId, startIndex)
@@ -1564,6 +1565,14 @@ export const useStore = create<PlayerStore>((set, get) => ({
       }
     }))
     if (playlist) await get().loadPlaylistTracks(playlist.id)
+  },
+
+  openPlaylist: async (playlist) => {
+    // Search overlays every pane, so a playlist opened from a search result (or
+    // a context menu inside one) would otherwise stay hidden behind it.
+    get().setSearchQuery('')
+    void get().setActiveView('playlists')
+    await get().selectPlaylist(playlist)
   },
 
   loadPlaylistTracks: async (playlistId) => {

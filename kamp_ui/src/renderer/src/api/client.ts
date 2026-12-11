@@ -427,12 +427,17 @@ export const scanLibrary = (): Promise<ScanResult> => post('/api/v1/library/scan
 export const setLibraryPath = (path: string): Promise<{ ok: boolean }> =>
   post('/api/v1/config/library-path', { path })
 
-// Keep in step with the allowlists in kamp_core/server.py and kamp_daemon/config.py:
-// a view the server rejects silently reverts to library on the next relaunch.
-export type ActiveView = 'library' | 'now-playing' | 'home' | 'downloads' | 'crate'
+// Keep in step with ACTIVE_VIEWS in kamp_core/ui_views.py: a view the server
+// rejects silently reverts to library on the next relaunch.
+const ACTIVE_VIEWS = ['home', 'library', 'playlists', 'now-playing', 'downloads', 'crate'] as const
+export type ActiveView = (typeof ACTIVE_VIEWS)[number]
+
+export const isActiveView = (v: string): v is ActiveView =>
+  (ACTIVE_VIEWS as readonly string[]).includes(v)
 
 export type UiState = {
-  active_view: ActiveView
+  // A plain string: a newer build may have persisted a view this one lacks.
+  active_view: string
   sort_order:
     'album_artist' | 'album' | 'date_added' | 'last_played' | 'most_played' | 'release_date'
   sort_dir: 'asc' | 'desc'

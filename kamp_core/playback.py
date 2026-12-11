@@ -1415,6 +1415,12 @@ class MpvPlaybackEngine:
                 # occupancy first if anyone is tempted again.
                 "--no-video",
                 "--idle=yes",
+                # Start paused (KAMP-794). An idle mpv otherwise reports
+                # pause=false, which reads as playing=True with nothing loaded,
+                # so after a restart the play button sent pause instead of
+                # resume. play() always unpauses and load_paused() pauses, so
+                # neither depends on the startup value.
+                "--pause",
                 # Open the gapless lookahead (slot 1) before the boundary
                 # (KAMP-799). With mpv's default, the next entry is opened only
                 # when the current one ends: instant for a local file, but a TLS

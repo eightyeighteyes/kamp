@@ -3155,6 +3155,29 @@ class TestMpvPlaybackEngine:
 
         assert "--prefetch-playlist=yes" in cmd
 
+    # -- KAMP-794: an idle engine must not report itself as playing ---------
+
+    def test_mpv_starts_paused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An idle mpv reports pause=false, which read as playing=True with
+        nothing loaded. After a restart restored a finished queue, the play
+        button then sent pause instead of resume and Play did nothing."""
+        cmd = self._spawn_argv(monkeypatch)
+
+        assert "--pause" in cmd
+
+    def test_idle_engine_reports_not_playing_until_play(self) -> None:
+        with patch("kamp_core.playback.MpvPlaybackEngine._start_mpv"):
+            engine = MpvPlaybackEngine()
+        engine._send_command = MagicMock(return_value=None)  # type: ignore[method-assign]
+        # What a --pause mpv emits for the initial observe_property.
+        engine._handle_event(
+            {"event": "property-change", "name": "pause", "data": True}
+        )
+        assert engine.state.playing is False
+        engine.play("/music/a.mp3")
+        # play() must unpause explicitly, or --pause would silence every play.
+        engine._send_command.assert_any_call("set_property", "pause", False)
+
     def test_shutdown_reaps_the_child(self) -> None:
         """Dropping the Popen without waiting leaves a zombie — harmless for the
         one long-lived engine, not for a preview engine spawned and killed on

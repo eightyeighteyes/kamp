@@ -85,13 +85,16 @@ def make_queue_advance(
             # will fire shortly and preload_next will queue the new next track.
         else:
             engine.stop()
-            # Queue exhausted: reset the in-memory queue so a later add or
-            # play-next starts fresh rather than appending to stale tracks.
-            queue.clear()
-            # Clear saved state so a restart starts fresh rather than restoring
-            # the last track a few seconds from its end.
+            # Queue exhausted: keep every track as history (KAMP-794). The
+            # queue is now finished (one past the end), so a later add plays
+            # the added track, and Previous or Play can pick the history up.
+            # It used to be cleared here, which lost everything the user queued.
+            # The track position is meaningless now; drop it so a restart does
+            # not cue the last track a few seconds from its end.
             index.clear_player_state()
-            index.clear_queue_state()
+            # Persist the finished queue now: the state saver only writes on
+            # change, but this is the moment a restart must see.
+            index.save_queue_state(*queue.get_state())
 
     return _on_track_end
 

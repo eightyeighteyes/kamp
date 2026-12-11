@@ -100,6 +100,7 @@ def mock_queue() -> MagicMock:
     queue.peek_next.return_value = None
     queue.peek_prev.return_value = None
     queue.queue_tracks.return_value = ([], -1)
+    queue.is_finished = False  # a bare MagicMock attribute is truthy (KAMP-794)
     queue.shuffle = False
     queue.repeat = "off"
     return queue
@@ -8920,3 +8921,150 @@ class TestPrevRestartsOrSteps:
         c, queue, tracks = self._setup(mock_index, mock_engine, at=2, position=5.0)
         c.post("/api/v1/player/transport", json={"action": "prev"})
         self._assert_restarted(mock_engine, queue, tracks[2])
+
+
+# ---------------------------------------------------------------------------
+# A finished queue keeps its history (KAMP-794)
+# ---------------------------------------------------------------------------
+
+
+class TestFinishedQueue:
+    """After the last track ends with repeat off, the queue keeps every track.
+    Adding plays the added track, not the old first track; Play restarts the
+    queue from the top. A real queue, so the finished state is the real one."""
+
+    def _setup(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> tuple[TestClient, PlaybackQueue, list[Track]]:
+        tracks = [_track(n) for n in range(3)]
+        queue = PlaybackQueue()
+        queue.load(tracks)
+        while queue.next() is not None:
+            pass
+        assert queue.is_finished
+        mock_engine.state.playing = False
+        app = create_app(index=mock_index, engine=mock_engine, queue=queue)
+        return TestClient(app), queue, tracks
+
+    def _assert_plays(
+        self, mock_engine: MagicMock, queue: PlaybackQueue, track: Track
+    ) -> None:
+        mock_engine.play.assert_called_once_with(str(track.file_path))
+        assert queue.current() == track
+
+    def test_queue_reports_every_track_as_history(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, _, tracks = self._setup(mock_index, mock_engine)
+        mock_index.get_track_by_id.return_value = None
+        body = c.get("/api/v1/player/queue").json()
+        assert len(body["tracks"]) == 3
+        assert body["position"] == 3
+
+    @pytest.mark.parametrize(
+        "endpoint, payload",
+        [
+            ("/api/v1/player/queue/add", {"id": 11}),
+            ("/api/v1/player/queue/play-next", {"id": 11}),
+            ("/api/v1/player/queue/insert", {"id": 11, "index": 1}),
+        ],
+    )
+    def test_adding_a_track_plays_it(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        endpoint: str,
+        payload: dict[str, int],
+    ) -> None:
+        c, queue, _ = self._setup(mock_index, mock_engine)
+        extra = _track(10)
+        mock_index.get_track_by_id.return_value = extra
+        assert c.post(endpoint, json=payload).status_code == 200
+        self._assert_plays(mock_engine, queue, extra)
+
+    @pytest.mark.parametrize(
+        "endpoint, payload",
+        [
+            ("/api/v1/player/queue/add-album", {}),
+            ("/api/v1/player/queue/play-album-next", {}),
+            ("/api/v1/player/queue/insert-album", {"index": 0}),
+        ],
+    )
+    def test_adding_an_album_plays_its_first_track(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        endpoint: str,
+        payload: dict[str, int],
+    ) -> None:
+        c, queue, _ = self._setup(mock_index, mock_engine)
+        album = [_track(10, album="New"), _track(11, album="New")]
+        mock_index.tracks_for_album.return_value = album
+        body = {"album_artist": "Artist", "album": "New", **payload}
+        assert c.post(endpoint, json=body).status_code == 200
+        self._assert_plays(mock_engine, queue, album[0])
+
+    def test_inserting_into_an_empty_queue_plays_it(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        # The two insert endpoints now behave like their four siblings.
+        queue = PlaybackQueue()
+        app = create_app(index=mock_index, engine=mock_engine, queue=queue)
+        extra = _track(10)
+        mock_index.get_track_by_id.return_value = extra
+        TestClient(app).post("/api/v1/player/queue/insert", json={"id": 11, "index": 0})
+        self._assert_plays(mock_engine, queue, extra)
+
+    def test_inserting_while_playing_does_not_interrupt(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        tracks = [_track(n) for n in range(3)]
+        queue = PlaybackQueue()
+        queue.load(tracks)
+        app = create_app(index=mock_index, engine=mock_engine, queue=queue)
+        mock_index.get_track_by_id.return_value = _track(10)
+        TestClient(app).post("/api/v1/player/queue/insert", json={"id": 11, "index": 2})
+        mock_engine.play.assert_not_called()
+        assert queue.current() == tracks[0]
+
+    def test_resume_restarts_from_the_first_track(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, tracks = self._setup(mock_index, mock_engine)
+        c.post("/api/v1/player/resume")
+        mock_engine.resume.assert_not_called()
+        self._assert_plays(mock_engine, queue, tracks[0])
+
+    @pytest.mark.parametrize("action", ["play", "toggle"])
+    def test_transport_play_restarts_from_the_first_track(
+        self, mock_index: MagicMock, mock_engine: MagicMock, action: str
+    ) -> None:
+        """Media keys and the now-playing helpers arrive through /transport."""
+        c, queue, tracks = self._setup(mock_index, mock_engine)
+        c.post("/api/v1/player/transport", json={"action": action})
+        mock_engine.resume.assert_not_called()
+        self._assert_plays(mock_engine, queue, tracks[0])
+
+    def test_prev_plays_the_last_track(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, tracks = self._setup(mock_index, mock_engine)
+        c.post("/api/v1/player/prev")
+        self._assert_plays(mock_engine, queue, tracks[2])
+
+    def test_next_stays_finished(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, _ = self._setup(mock_index, mock_engine)
+        c.post("/api/v1/player/next")
+        mock_engine.play.assert_not_called()
+        assert queue.is_finished
+
+    def test_switching_repeat_preloads_nothing(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, _ = self._setup(mock_index, mock_engine)
+        c.post("/api/v1/player/repeat", json={"mode": "queue"})
+        for call_ in mock_engine.preload_next.call_args_list:
+            assert call_.args[0] is None
+        assert queue.is_finished

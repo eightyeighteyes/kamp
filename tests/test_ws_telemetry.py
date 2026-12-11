@@ -182,6 +182,7 @@ def test_sink_depth_is_exposed_for_diagnostics() -> None:
     queue = MagicMock()
     queue.current.return_value = None
     queue.peek_next.return_value = None
+    queue.is_finished = False  # a bare MagicMock attribute is truthy
     app = create_app(index=MagicMock(), engine=engine, queue=queue)
 
     # No clients connected yet: a reading of zero, not a crash on max(()).

@@ -208,7 +208,14 @@ async function main() {
   }
 
   // 6. With no playlists the toolbar and its create buttons still show. Runs
-  // last because it deletes every playlist (in the scratch copy).
+  // last because it deletes every playlist (in the scratch copy). Step 5 left
+  // a playlist open; deleting it behind the UI's back would leave that view
+  // up, so first return to the grid the way a user does.
+  const openBefore = await inActivePane(cdp, '.breadcrumb')
+  if (openBefore) {
+    await clickTab(cdp, 'Playlists')
+    await waitFor(cdp, "!document.querySelector('.view-pane--active .breadcrumb')", 'the grid')
+  }
   for (const p of (await api('/api/v1/playlists')).body ?? []) {
     await api(`/api/v1/playlists/${p.id}`, { method: 'DELETE' })
   }
@@ -222,7 +229,7 @@ async function main() {
   check(
     left === 0 && emptyShown && ctas.includes('New Playlist') && ctas.includes('New Magic Playlist'),
     'with no playlists the toolbar still offers New Playlist and New Magic Playlist',
-    `left=${left} buttons=${JSON.stringify(ctas)}`
+    `left=${left} openBefore=${openBefore} empty=${emptyShown} breadcrumb=${await inActivePane(cdp, '.breadcrumb')} buttons=${JSON.stringify(ctas)}`
   )
 
   cdp.ws.close()

@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kamp_core.library import AlbumInfo, ArtistInfo, LibraryStats, Track
-from kamp_core.playback import PlaybackState
+from kamp_core.playback import PlaybackQueue, PlaybackState
 from kamp_core.server import TrackOut, create_app, resolve_playback_uri
 from kamp_core.transport_floor import MAIN, PREVIEW
 
@@ -87,6 +87,9 @@ def mock_index() -> MagicMock:
 def mock_engine() -> MagicMock:
     engine = MagicMock()
     engine.state = PlaybackState()
+    # Previous reads the position through this accessor (KAMP-793); a bare
+    # MagicMock would return another mock and every comparison would raise.
+    engine.current_position.side_effect = lambda: engine.state.position
     return engine
 
 
@@ -95,6 +98,7 @@ def mock_queue() -> MagicMock:
     queue = MagicMock()
     queue.current.return_value = None
     queue.peek_next.return_value = None
+    queue.peek_prev.return_value = None
     queue.queue_tracks.return_value = ([], -1)
     queue.shuffle = False
     queue.repeat = "off"
@@ -1112,20 +1116,26 @@ class TestPlayerControlEndpoints:
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
     ) -> None:
         prev_track = _track(1)
+        mock_queue.current.return_value = _track(2)
+        mock_queue.peek_prev.return_value = prev_track
         mock_queue.prev.return_value = prev_track
         app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
         c = TestClient(app)
         assert c.post("/api/v1/player/prev").status_code == 200
         mock_engine.play.assert_called_once_with(str(prev_track.file_path))
 
-    def test_prev_at_start_of_queue_is_noop(
+    def test_prev_with_nothing_loaded_does_nothing(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
     ) -> None:
+        """No current track (empty queue, or it ran off the end): there is
+        nothing to restart, so Previous must not seek."""
         mock_queue.prev.return_value = None
+        mock_engine.state.position = 30.0
         app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
         c = TestClient(app)
         assert c.post("/api/v1/player/prev").status_code == 200
         mock_engine.play.assert_not_called()
+        mock_engine.restart.assert_not_called()
 
     def test_set_shuffle(self, client: TestClient, mock_queue: MagicMock) -> None:
         response = client.post("/api/v1/player/shuffle", json={"shuffle": True})
@@ -8767,3 +8777,146 @@ class TestFloorDemandExemptions:
         client.post("/api/v1/player/resume")
 
         assert "release_for_main" in preview.calls
+
+
+# ---------------------------------------------------------------------------
+# Previous: restart or step (KAMP-793)
+# ---------------------------------------------------------------------------
+
+
+class TestPrevRestartsOrSteps:
+    """Previous restarts the track 2 s or more in, steps back before that, and
+    restarts when there is nowhere to step back to. A real queue, so the
+    repeat-mode wrapping under test is the real one."""
+
+    def _setup(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        *,
+        at: int,
+        position: float,
+        mode: str = "off",
+        albums: tuple[int, ...] = (5,),
+    ) -> tuple[TestClient, PlaybackQueue, list[Track]]:
+        tracks = [
+            _track(n, album=f"Album{a}")
+            for a, size in enumerate(albums)
+            for n in range(size)
+        ]
+        queue = PlaybackQueue()
+        queue.load(tracks)
+        queue.skip_to(at)
+        queue.set_repeat_mode(mode)  # type: ignore[arg-type]
+        mock_engine.state.position = position
+        app = create_app(index=mock_index, engine=mock_engine, queue=queue)
+        return TestClient(app), queue, tracks
+
+    def _assert_restarted(
+        self, mock_engine: MagicMock, queue: PlaybackQueue, track: Track
+    ) -> None:
+        mock_engine.restart.assert_called_once()
+        mock_engine.play.assert_not_called()
+        assert queue.current() == track
+
+    def _assert_stepped(
+        self, mock_engine: MagicMock, queue: PlaybackQueue, track: Track
+    ) -> None:
+        mock_engine.restart.assert_not_called()
+        mock_engine.play.assert_called_once_with(str(track.file_path))
+        assert queue.current() == track
+
+    @pytest.mark.parametrize("position", [2.0, 5.0, 180.0])
+    def test_two_seconds_in_restarts_the_track(
+        self, mock_index: MagicMock, mock_engine: MagicMock, position: float
+    ) -> None:
+        c, queue, tracks = self._setup(mock_index, mock_engine, at=2, position=position)
+        c.post("/api/v1/player/prev")
+        self._assert_restarted(mock_engine, queue, tracks[2])
+
+    def test_first_track_two_seconds_in_restarts_it(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        """The reported bug: Previous on track 1 did nothing at all."""
+        c, queue, tracks = self._setup(mock_index, mock_engine, at=0, position=5.0)
+        c.post("/api/v1/player/prev")
+        self._assert_restarted(mock_engine, queue, tracks[0])
+
+    def test_under_two_seconds_steps_back(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, tracks = self._setup(mock_index, mock_engine, at=2, position=1.9)
+        c.post("/api/v1/player/prev")
+        self._assert_stepped(mock_engine, queue, tracks[1])
+
+    def test_first_track_repeat_off_under_two_seconds_restarts(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, tracks = self._setup(mock_index, mock_engine, at=0, position=0.5)
+        c.post("/api/v1/player/prev")
+        self._assert_restarted(mock_engine, queue, tracks[0])
+
+    @pytest.mark.parametrize("position", [0.0, 0.5, 30.0])
+    def test_repeat_single_always_restarts(
+        self, mock_index: MagicMock, mock_engine: MagicMock, position: float
+    ) -> None:
+        c, queue, tracks = self._setup(
+            mock_index, mock_engine, at=2, position=position, mode="single"
+        )
+        c.post("/api/v1/player/prev")
+        self._assert_restarted(mock_engine, queue, tracks[2])
+
+    def test_repeat_album_wraps_to_the_last_track_of_the_album(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        # Album0 = tracks 0..2, Album1 = tracks 3..4; start on Album1's first.
+        c, queue, tracks = self._setup(
+            mock_index, mock_engine, at=3, position=0.5, mode="album", albums=(3, 2)
+        )
+        c.post("/api/v1/player/prev")
+        self._assert_stepped(mock_engine, queue, tracks[4])
+
+    def test_repeat_queue_wraps_to_the_last_track_of_the_queue(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        c, queue, tracks = self._setup(
+            mock_index, mock_engine, at=0, position=0.5, mode="queue"
+        )
+        c.post("/api/v1/player/prev")
+        self._assert_stepped(mock_engine, queue, tracks[4])
+
+    def test_restart_is_not_a_new_play(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        """A restart starts no Last Played timer and broadcasts no
+        track.changed (which would replay the backgrounds' track-change moment)."""
+        c, _, _ = self._setup(mock_index, mock_engine, at=2, position=30.0)
+        app = c.app
+        with patch("kamp_core.server._threading.Timer") as timer:
+            with c.websocket_connect("/api/v1/ws") as ws:
+                ws.receive_json()  # initial player.state
+                c.post("/api/v1/player/prev")
+                # A known broadcast after the request: if prev had sent
+                # track.changed, it would arrive first.
+                app.state.notify_play_state_changed()  # type: ignore[attr-defined]
+                msg = ws.receive_json()
+        assert msg["type"] == "play_state.changed"
+        timer.assert_not_called()
+
+    def test_restart_re_arms_the_lookahead(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        """A restart from inside the gapless guard window leaves slot 1 empty,
+        and seek(0) fires no file-loaded to re-arm it."""
+        c, _, tracks = self._setup(mock_index, mock_engine, at=2, position=250.0)
+        mock_engine.preload_next.reset_mock()
+        c.post("/api/v1/player/prev")
+        mock_engine.preload_next.assert_called_once_with(tracks[3], retry=True)
+
+    def test_media_key_prev_restarts_too(
+        self, mock_index: MagicMock, mock_engine: MagicMock
+    ) -> None:
+        """Media keys and SMTC arrive through /player/transport."""
+        c, queue, tracks = self._setup(mock_index, mock_engine, at=2, position=5.0)
+        c.post("/api/v1/player/transport", json={"action": "prev"})
+        self._assert_restarted(mock_engine, queue, tracks[2])

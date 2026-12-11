@@ -231,25 +231,39 @@ class PlaybackQueue:
                 return None
         return self._tracks[self._order[next_pos]]
 
-    def prev(self) -> Track | None:
+    def _prev_pos(self) -> int | None:
+        """Where prev() would move to, or None when there is no previous track.
+
+        Shared by prev() and peek_prev() so the wrap rules live in one place.
+        """
         if not self._tracks:
             return None
         if self._repeat_mode == "album":
             album_start, album_end = self._album_run_bounds()
             prev_pos = self._pos - 1
-            if prev_pos < album_start:
-                prev_pos = album_end
-            self._pos = prev_pos
-            return self.current()
+            return album_end if prev_pos < album_start else prev_pos
         prev_pos = self._pos - 1
         if prev_pos < 0:
-            # single mode: user navigates backward normally (only next() loops)
+            # single mode: the queue navigates backward normally (only next()
+            # loops); the player endpoint is what restarts the track instead.
             if self._repeat_mode == "queue":
-                prev_pos = len(self._order) - 1
-            else:
-                return None
+                return len(self._order) - 1
+            return None
+        return prev_pos
+
+    def prev(self) -> Track | None:
+        prev_pos = self._prev_pos()
+        if prev_pos is None:
+            return None
         self._pos = prev_pos
         return self.current()
+
+    def peek_prev(self) -> Track | None:
+        """Return the track prev() would move to, without moving (KAMP-793)."""
+        prev_pos = self._prev_pos()
+        if prev_pos is None:
+            return None
+        return self._tracks[self._order[prev_pos]]
 
     def skip_to(self, position: int) -> Track | None:
         """Jump directly to *position* in the queue. Returns the track, or None if invalid."""
@@ -1769,6 +1783,30 @@ class MpvPlaybackEngine:
         # Raw, not clamped: mpv's own bounds are authoritative, and second-
         # guessing them here would mean trusting our duration over its.
         self._send_command("seek", position, "absolute")
+
+    def current_position(self) -> float:
+        """Where the current track is, or will be once a restore lands (KAMP-793).
+
+        After a session restore, load_paused() reports 0.0 and holds the real
+        offset in _pending_seek until file-loaded, which for a stream can take
+        seconds. Anything deciding on the position (Previous's 2-second rule)
+        must see the offset the user is about to resume from.
+        """
+        pending = self._pending_seek
+        return pending if pending is not None else self.state.position
+
+    def restart(self) -> None:
+        """Return the current track to its start, keeping it loaded (KAMP-793).
+
+        While a restore seek is pending, mpv has not finished opening the file,
+        so a seek sent now would be dropped and the pending one would then land
+        on the old offset. The file is loading at 0 anyway, so restarting there
+        means cancelling the pending seek. Plays-or-pauses state is untouched.
+        """
+        if self._pending_seek is not None:
+            self._pending_seek = None
+            return
+        self.seek(0.0)
 
     def stop(self) -> None:
         # Pause and seek to the beginning rather than unloading the file.

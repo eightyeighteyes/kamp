@@ -207,6 +207,24 @@ async function main() {
     )
   }
 
+  // 6. With no playlists the toolbar and its create buttons still show. Runs
+  // last because it deletes every playlist (in the scratch copy).
+  for (const p of (await api('/api/v1/playlists')).body ?? []) {
+    await api(`/api/v1/playlists/${p.id}`, { method: 'DELETE' })
+  }
+  const left = ((await api('/api/v1/playlists')).body ?? []).length
+  await clickTab(cdp, 'Library')
+  await clickTab(cdp, 'Playlists') // the tab click reloads the list
+  const emptyShown = await waitFor(cdp, "!!document.querySelector('.view-pane--active .album-grid-empty')", 'the empty state')
+  const ctas = await cdp.evaluate(
+    "[...document.querySelectorAll('.view-pane--active .album-grid-toolbar .playlist-cta-btn')].map((b) => b.textContent.trim())"
+  )
+  check(
+    left === 0 && emptyShown && ctas.includes('New Playlist') && ctas.includes('New Magic Playlist'),
+    'with no playlists the toolbar still offers New Playlist and New Magic Playlist',
+    `left=${left} buttons=${JSON.stringify(ctas)}`
+  )
+
   cdp.ws.close()
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)
   process.exit(failures === 0 ? 0 : 1)

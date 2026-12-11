@@ -128,13 +128,30 @@ export function PlaylistGrid(): React.JSX.Element {
 
   const visible = sortPlaylists(typeFiltered, sortOrder, sortDir)
 
-  if (playlists.length === 0) {
-    return (
-      <div className="album-grid-container">
+  // The toolbar renders even with no playlists: its New Playlist / New Magic
+  // Playlist buttons are the obvious way to make the first one (KAMP-795).
+  const renderBody = (): React.JSX.Element => {
+    if (playlists.length === 0) {
+      return (
         <div className="album-grid-empty">
-          No playlists yet. Right-click any track or album and choose Add to Playlist &rsaquo; New
-          Playlist.
+          No playlists yet. Start one above, or right-click any track or album and choose Add to
+          Playlist &rsaquo; New Playlist.
         </div>
+      )
+    }
+    if (visible.length === 0 && typeFilter === 'magic') {
+      return (
+        <div className="album-grid-empty">
+          No magic playlists yet. Set some rules and Kamp builds the playlist for you &mdash;
+          automatically.
+        </div>
+      )
+    }
+    return (
+      <div className="album-grid">
+        {visible.map((pl) => (
+          <PlaylistCard key={pl.id} playlist={pl} />
+        ))}
       </div>
     )
   }
@@ -182,18 +199,7 @@ export function PlaylistGrid(): React.JSX.Element {
           </button>
         </div>
       </div>
-      {visible.length === 0 && typeFilter === 'magic' ? (
-        <div className="album-grid-empty">
-          No magic playlists yet. Set some rules and Kamp builds the playlist for you &mdash;
-          automatically.
-        </div>
-      ) : (
-        <div className="album-grid">
-          {visible.map((pl) => (
-            <PlaylistCard key={pl.id} playlist={pl} />
-          ))}
-        </div>
-      )}
+      {renderBody()}
       <MagicPlaylistModal
         key={magicModalKey}
         open={magicModalOpen}

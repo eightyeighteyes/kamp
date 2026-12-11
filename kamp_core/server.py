@@ -59,6 +59,7 @@ from kamp_core.discovery_api import (
     register_discovery_routes,
 )
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
+from kamp_core.wishlist_api import register_wishlist_routes
 from kamp_core.proxy_hosts import (
     ALLOWED_PROXY_HOSTS,
     proxy_host_allowed,
@@ -5243,6 +5244,14 @@ def create_app(
         art_cache_dir=art_cache_dir,
         preview=preview_player,
         wishlist_write=wishlist_write,
+    )
+    # KAMP-806: the read side of the wishlist, for the Wishlist view. Same
+    # module-per-surface style; it never walks (see wishlist_api).
+    register_wishlist_routes(
+        app,
+        index=index,
+        broadcast=_broadcast,
+        art_cache_dir=art_cache_dir,
     )
 
     return app

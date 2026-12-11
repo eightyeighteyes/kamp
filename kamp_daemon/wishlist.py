@@ -30,9 +30,13 @@ a genuinely complete result.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time as _time
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Protocol
+from urllib.parse import urlparse
+
+from kamp_core.proxy_hosts import ART_HOSTS, host_allowed
 
 from .bandcamp_ratelimit import BandcampGovernor, get_governor
 from .discovery import FANCOLLECTION
@@ -61,6 +65,36 @@ MAX_PAGES = 30
 #: suppressed for the rest of the session -- exclusion is supposed to reflect
 #: the state at assembly time, not at launch.
 WALK_TTL_SECS = 3600.0
+
+#: How long after a Bandcamp sync the wishlist walk waits (KAMP-806).
+#:
+#: Deferred rather than forwarding the sync worker's rate-limit signal to the
+#: governor. The sync's collection fetch runs in a spawn subprocess, and the
+#: governor refuses to exist there, so the worker's 429s never reach the parent.
+#: Forwarding them would mean a new message type on result_q and a governor call
+#: from the syncer's result loop, for one consumer. A delay achieves the same
+#: separation with nothing new crossing the process boundary: the limit is
+#: "three walks a minute", so two minutes puts the walk well clear of the
+#: collection fetch, and the governor's own cooldown is still consulted when the
+#: timer fires. The cost is a wishlist up to two minutes staler after a launch,
+#: which nobody can see against a one-hour TTL.
+POST_SYNC_DELAY_SECS = 120.0
+
+# The CDN art id inside a crate pick's art_url, which is stored as
+# https://f4.bcbits.com/img/a<art_id>_<size>.jpg.
+_ART_ID_IN_URL = re.compile(r"^/img/a(\d+)_\d+\.jpg$")
+
+
+def _art_id_from_url(art_url: str) -> str:
+    """The bcbits art id in *art_url*, or "" for anything else.
+
+    The host is checked as well as the shape: art_url is remote data, and the
+    id it yields goes into a URL the daemon will fetch.
+    """
+    if not art_url or not host_allowed(art_url, ART_HOSTS):
+        return ""
+    m = _ART_ID_IN_URL.match(urlparse(art_url).path)
+    return m.group(1) if m else ""
 
 
 class WalkResult(NamedTuple):
@@ -287,7 +321,15 @@ def write_wishlist(
     # next walk with nothing to explain why.
     if walker is not None:
         if add:
-            walker.add(candidate.provider_item_id)
+            # The metadata the crate already has, so the Wishlist view shows a
+            # real card rather than a blank one until the next walk (KAMP-806).
+            walker.add(
+                candidate.provider_item_id,
+                band_name=candidate.artist,
+                item_title=candidate.title,
+                item_url=candidate.item_url,
+                item_art_id=_art_id_from_url(str(item.get("art_url") or "")),
+            )
         else:
             walker.discard(candidate.provider_item_id)
     return "ok"
@@ -359,7 +401,16 @@ class WishlistWalker:
         walked_at = self._index.wishlist_walked_at()
         return walked_at is not None and self._now() - walked_at < self._ttl
 
-    def add(self, tralbum_id: str, tralbum_type: str = "a") -> None:
+    def add(
+        self,
+        tralbum_id: str,
+        tralbum_type: str = "a",
+        *,
+        band_name: str = "",
+        item_title: str = "",
+        item_url: str = "",
+        item_art_id: str = "",
+    ) -> None:
         """Record a wishlist addition kamp made itself (KAMP-653).
 
         Covers only kamp's own writes. A wishlist change made in a browser is
@@ -370,7 +421,13 @@ class WishlistWalker:
             # A re-add after a mid-walk removal must not be re-deleted when the
             # walk lands: last write wins, and Bandcamp has confirmed this one.
             self._removed_during_walk.discard(key)
-        self._index.add_wishlist_item(*key)
+        self._index.add_wishlist_item(
+            *key,
+            band_name=band_name,
+            item_title=item_title,
+            item_url=item_url,
+            item_art_id=item_art_id,
+        )
 
     def discard(self, tralbum_id: str, tralbum_type: str = "a") -> None:
         """Record a wishlist removal kamp made itself (KAMP-653).
@@ -401,22 +458,27 @@ class WishlistWalker:
         fan_id: int,
         *,
         governor: BandcampGovernor | None = None,
-    ) -> None:
-        """Walk, write, and prune — unless fresh, cooling down, or already walking."""
+    ) -> bool:
+        """Walk, write, and prune — unless fresh, cooling down, or already walking.
+
+        Returns whether a walk ran, so a caller publishes a Wishlist snapshot
+        only when the rows may have moved (KAMP-806). A partial walk counts: it
+        still writes the rows it got.
+        """
         gov = governor or get_governor()
         with self._lock:
             if self._walking:
                 logger.info("wishlist: a walk is already in flight; skipping")
-                return
+                return False
             walked_at = self._index.wishlist_walked_at()
             if walked_at is not None and self._now() - walked_at < self._ttl:
-                return
+                return False
             # Consulted, never waited on: a cooldown means skip this round and
             # try on the next build, rather than parking a thread for minutes on
             # the endpoint that limits hardest.
             if gov.blocked_for(FANCOLLECTION) > 0:
                 logger.info("wishlist: skipping the walk, endpoint is cooling down")
-                return
+                return False
             self._walking = True
             self._removed_during_walk.clear()
             started = self._now()
@@ -432,6 +494,7 @@ class WishlistWalker:
             with self._lock:
                 self._walking = False
                 self._removed_during_walk.clear()
+        return True
 
     def _apply(self, result: WalkResult, started: float) -> None:
         """Land a walk's rows, then prune and stamp only if it was complete."""
@@ -458,3 +521,73 @@ class WishlistWalker:
         pruned = self._index.prune_wishlist(started)
         self._index.set_wishlist_walked_at(started)
         logger.info("wishlist: %d row(s) walked, %d pruned", len(result.rows), pruned)
+
+
+class _Timer(Protocol):
+    daemon: bool
+
+    def start(self) -> None: ...
+
+    def cancel(self) -> None: ...
+
+
+class PostSyncWishlistRefresh:
+    """Walk the wishlist a little while after each Bandcamp sync (KAMP-806).
+
+    Before KAMP-806 the only walk ran behind a crate build, so a user who never
+    dug kept a wishlist weeks out of date: 16 days on the account measured in
+    KAMP-804, with 15 bought albums still listed. The sync runs at every launch
+    (and on the poll interval if one is set), which makes it the natural clock.
+
+    The walk is deferred by :data:`POST_SYNC_DELAY_SECS` rather than run as the
+    sync finishes; see that constant for why. Coalesced: a sync landing while a
+    walk is still pending does not schedule a second one, since the TTL and the
+    single-walk guard in :class:`WishlistWalker` would only skip it anyway.
+
+    *run* does the actual walk and owns its own session handling; this class
+    owns only timing. It runs on a daemon timer thread, so it never holds the
+    syncer's thread and never keeps the process alive at shutdown.
+    """
+
+    def __init__(
+        self,
+        run: Callable[[], None],
+        *,
+        delay: float = POST_SYNC_DELAY_SECS,
+        timer_factory: Callable[[float, Callable[[], None]], _Timer] = (
+            threading.Timer
+        ),
+    ) -> None:
+        self._run = run
+        self._delay = delay
+        self._timer_factory = timer_factory
+        self._lock = threading.Lock()
+        self._pending: _Timer | None = None
+
+    def schedule(self) -> None:
+        """Arm the deferred walk, unless one is already pending."""
+        with self._lock:
+            if self._pending is not None:
+                return
+            timer = self._timer_factory(self._delay, self._fire)
+            timer.daemon = True
+            self._pending = timer
+        timer.start()
+
+    def cancel(self) -> None:
+        """Drop a pending walk, e.g. at shutdown."""
+        with self._lock:
+            timer, self._pending = self._pending, None
+        if timer is not None:
+            timer.cancel()
+
+    def _fire(self) -> None:
+        # Free the slot first, so a sync that lands during a ~40s walk can
+        # schedule the next one. That one is then skipped by the TTL, which is
+        # the right outcome and costs nothing.
+        with self._lock:
+            self._pending = None
+        try:
+            self._run()
+        except Exception:  # noqa: BLE001 - a background nicety must not die loud
+            logger.warning("wishlist: post-sync walk failed", exc_info=True)

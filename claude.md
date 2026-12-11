@@ -118,6 +118,10 @@ The wishlist storage spike (`docs/spikes/kamp-804-wishlist-storage.md`, probe `s
 - **`file: null` isn't always a pre-order.** An artist can disable streaming per track (Bandcamp Pro). The track then has `file: null`, `streaming: null` and `unreleased_track: false`. Use `unreleased_track` / `album_is_preorder` to tell a pre-order apart.
 - **Don't trip a limit to measure it** when tripping it means sending fake play events: they inflate a real artist's stats.
 
+## A daemon harness on macOS dev can sync live; worktrees have no venv — KAMP-806
+- **A scratch `HOME` does not isolate a real daemon from Bandcamp.** `core.start()` starts the Syncer, which calls `sync_once()` immediately. On macOS dev the session can come from the Login Keychain (the ctypes path, KAMP-743), and pointing `HOME` at a scratch dir doesn't change that. A "scratch" daemon can therefore walk the live collection, spending the `fancollection` budget (KAMP-637/639) and possibly raising a keychain prompt. For behaviour that doesn't need the sync, run the real `create_app` under uvicorn on a free port, over a `LibraryIndex` on a scratch DB copy, with `requests.Session.get`/`post` patched to raise. Give the mocked engine a real `PlaybackState`, or the WS accept frame fails on its first `>` comparison.
+- **A git worktree has no `.venv`.** Use the main checkout's interpreter. `pytest` run from the worktree imports the worktree's packages, because the rootdir goes first on `sys.path`. A script run by path does not, since it puts its own directory first and the editable install points at the main checkout. Set `PYTHONPATH=<worktree>`, and check with `python -c "import kamp_core; print(kamp_core.__file__)"`.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

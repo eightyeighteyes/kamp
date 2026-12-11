@@ -260,3 +260,143 @@ class TestClear:
 
         assert index.wishlist_walked_at() is None
         index.close()
+
+
+class TestWishlistItemsForDisplay:
+    """The read behind GET /api/v1/wishlist (KAMP-806).
+
+    Until KAMP-806 the table had exactly one reader, the album-id set for crate
+    exclusion. Display needs every column, both types, newest first -- and it
+    must not show what the user has since bought.
+    """
+
+    def _row(
+        self, tralbum_id: str, added: str, *, tralbum_type: str = "a"
+    ) -> dict[str, str]:
+        return {
+            "tralbum_id": tralbum_id,
+            "tralbum_type": tralbum_type,
+            "band_name": f"Band {tralbum_id}",
+            "item_title": f"Title {tralbum_id}",
+            "item_url": f"https://b.bandcamp.com/album/{tralbum_id}",
+            "item_art_id": f"9{tralbum_id}",
+            "band_id": "7",
+            "added": added,
+        }
+
+    def test_rows_come_back_newest_added_first(self, tmp_path: Path) -> None:
+        """`added` is Bandcamp's RFC 2822 string, which does not sort as text:
+        "01 Feb" < "15 Jan" lexically. The order has to come from the date."""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [
+                self._row("1", "15 Jan 2026 10:00:00 GMT"),
+                self._row("2", "01 Feb 2026 10:00:00 GMT"),
+                self._row("3", "20 Dec 2025 10:00:00 GMT"),
+            ],
+            walked_at=100.0,
+        )
+        items = index.wishlist_items()
+        assert [i["tralbum_id"] for i in items] == ["2", "1", "3"]
+        assert items[0]["added_at"] > items[1]["added_at"]
+        index.close()
+
+    def test_every_display_column_and_the_type_are_returned(
+        self, tmp_path: Path
+    ) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [self._row("5", "01 Feb 2026 10:00:00 GMT", tralbum_type="t")],
+            walked_at=100.0,
+        )
+        (item,) = index.wishlist_items()
+        assert item["tralbum_type"] == "t"
+        assert item["band_name"] == "Band 5"
+        assert item["item_title"] == "Title 5"
+        assert item["item_url"] == "https://b.bandcamp.com/album/5"
+        assert item["item_art_id"] == "95"
+        index.close()
+
+    def test_an_owned_release_is_hidden(self, tmp_path: Path) -> None:
+        """A purchase disappears the moment the sync writes it, with no walk.
+
+        Filtered at read time rather than deleted: the walk would put the row
+        straight back if Bandcamp keeps bought items on the wishlist.
+        """
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [
+                self._row("1", "15 Jan 2026 10:00:00 GMT"),
+                self._row("2", "01 Feb 2026 10:00:00 GMT"),
+            ],
+            walked_at=100.0,
+        )
+        index.upsert_collection_item("900", mode="remote", tralbum_id="2")
+        assert [i["tralbum_id"] for i in index.wishlist_items()] == ["1"]
+        # Hidden, not deleted.
+        assert index.wishlist_album_ids() == {"1", "2"}
+        index.close()
+
+    def test_a_collection_row_with_no_tralbum_id_hides_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """Two real collection rows carry an empty tralbum_id; an empty string
+        must never be treated as a match."""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [self._row("1", "15 Jan 2026 10:00:00 GMT")], walked_at=100.0
+        )
+        index.upsert_collection_item("900", mode="remote", tralbum_id="")
+        assert [i["tralbum_id"] for i in index.wishlist_items()] == ["1"]
+        index.close()
+
+    def test_an_unparseable_date_sorts_last_rather_than_raising(
+        self, tmp_path: Path
+    ) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [
+                self._row("1", "not a date"),
+                self._row("2", "01 Feb 2026 10:00:00 GMT"),
+            ],
+            walked_at=100.0,
+        )
+        items = index.wishlist_items()
+        assert [i["tralbum_id"] for i in items] == ["2", "1"]
+        assert items[1]["added_at"] is None
+        index.close()
+
+    def test_kamps_own_add_carries_metadata_and_sorts_as_newest(
+        self, tmp_path: Path
+    ) -> None:
+        """An add made from the Crate lands before any walk has seen it. With
+        an id-only row the Wishlist view would show a blank card until the next
+        walk."""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [self._row("1", "01 Feb 2026 10:00:00 GMT")], walked_at=100.0
+        )
+        index.add_wishlist_item(
+            "2",
+            "a",
+            band_name="Crate Band",
+            item_title="Crate Title",
+            item_url="https://c.bandcamp.com/album/x",
+            item_art_id="77",
+        )
+        items = index.wishlist_items()
+        assert items[0]["tralbum_id"] == "2"
+        assert items[0]["band_name"] == "Crate Band"
+        assert items[0]["item_art_id"] == "77"
+        assert items[0]["added_at"] is not None
+        index.close()
+
+    def test_kamps_own_add_never_blanks_what_a_walk_knows(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [self._row("1", "01 Feb 2026 10:00:00 GMT")], walked_at=100.0
+        )
+        index.add_wishlist_item("1", "a")
+        (item,) = index.wishlist_items()
+        assert item["band_name"] == "Band 1"
+        index.close()

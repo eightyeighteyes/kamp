@@ -10,6 +10,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { PanelManifest, SlotId } from '../../../shared/kampAPI'
 import { useRegisteredPanels } from './useRegisteredPanels'
+import { placeNewPanel } from '../../../shared/panelPlacement'
 
 // ---------------------------------------------------------------------------
 // Built-in panel type (React components, not subject to contextBridge)
@@ -146,8 +147,15 @@ export function usePanelLayout(): PanelLayoutApi {
     const newPanels = allPanels.filter((p) => !placed.has(p.id))
     if (newPanels.length === 0) return baseLayout
     const next: LayoutState = { ...baseLayout, slots: { ...baseLayout.slots } }
+    // KAMP-795: a built-in added in a later release takes its registration
+    // position, not the end of a slot the saved layout already fills.
+    const registryOrder = builtInRegistry.map((p) => p.id)
     for (const panel of newPanels) {
-      next.slots[panel.defaultSlot] = [...next.slots[panel.defaultSlot], panel.id]
+      next.slots[panel.defaultSlot] = placeNewPanel(
+        next.slots[panel.defaultSlot],
+        panel.id,
+        registryOrder
+      )
     }
     return next
   }, [baseLayout, allPanels])

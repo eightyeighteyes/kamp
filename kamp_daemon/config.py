@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from kamp_core.ui_views import ACTIVE_VIEWS
+
 if TYPE_CHECKING:
     from kamp_core.library import LibraryIndex
 
@@ -230,9 +232,7 @@ _CONFIG_KEY_CHOICES: dict[str, frozenset[str]] = {
         {"mp3-v0", "mp3-320", "flac", "aac-hi", "vorbis", "alac", "wav"}
     ),
     "bandcamp.collection_mode": frozenset({"stream", "download"}),
-    "ui.active_view": frozenset(
-        {"library", "now-playing", "home", "downloads", "crate"}
-    ),
+    "ui.active_view": ACTIVE_VIEWS,
     "ui.sort_order": frozenset(
         {"album_artist", "album", "date_added", "last_played", "release_date"}
     ),

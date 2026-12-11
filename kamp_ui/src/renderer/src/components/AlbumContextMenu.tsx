@@ -40,9 +40,7 @@ export function AlbumContextMenu({ x, y, album, onClose }: Props): React.JSX.Ele
   const playlists = useStore((s) => s.library.playlists)
   const addTrackToPlaylist = useStore((s) => s.addTrackToPlaylist)
   const createPlaylist = useStore((s) => s.createPlaylist)
-  const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const setCollectionType = useStore((s) => s.setCollectionType)
-  const setActiveView = useStore((s) => s.setActiveView)
+  const openPlaylist = useStore((s) => s.openPlaylist)
 
   const [duplicateModal, setDuplicateModal] = useState<DuplicateModalState | null>(null)
 
@@ -103,9 +101,7 @@ export function AlbumContextMenu({ x, y, album, onClose }: Props): React.JSX.Ele
     onClose()
     void (async () => {
       const pl = await createPlaylist('New Playlist')
-      void setActiveView('library')
-      setCollectionType('playlists')
-      await selectPlaylist(pl)
+      await openPlaylist(pl)
       const albumTracks = await getTracksForAlbum(album.album_artist, album.album, album.track_id)
       for (const t of albumTracks) {
         await addTrackToPlaylist(pl.id, t.id)

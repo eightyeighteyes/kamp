@@ -14,17 +14,13 @@ export function PlaylistCard({
   playlist: Playlist
   onAfterSelect?: () => void
 }): React.JSX.Element {
-  const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const setCollectionType = useStore((s) => s.setCollectionType)
-  const setActiveView = useStore((s) => s.setActiveView)
+  const openPlaylist = useStore((s) => s.openPlaylist)
   const [menu, setMenu] = useState<MenuPos | null>(null)
   const [artLoaded, setArtLoaded] = useState(false)
 
   const handleSelect = (): void => {
     if (menu) return
-    setCollectionType('playlists')
-    void selectPlaylist(playlist)
-    void setActiveView('library')
+    void openPlaylist(playlist)
     onAfterSelect?.()
   }
 

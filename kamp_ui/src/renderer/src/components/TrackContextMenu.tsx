@@ -51,7 +51,6 @@ export function TrackContextMenu({
   const addTrackToPlaylist = useStore((s) => s.addTrackToPlaylist)
   const createPlaylist = useStore((s) => s.createPlaylist)
   const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const setCollectionType = useStore((s) => s.setCollectionType)
   const albums = useStore((s) => s.library.albums)
   const selectAlbum = useStore((s) => s.selectAlbum)
   const selectArtist = useStore((s) => s.selectArtist)
@@ -113,7 +112,8 @@ export function TrackContextMenu({
     onClose()
     void (async () => {
       const pl = await createPlaylist('New Playlist')
-      setCollectionType('playlists')
+      // Stays on the current view (KAMP-795): the new playlist is waiting,
+      // open, in Playlists.
       await selectPlaylist(pl)
       for (const t of targets) {
         await addTrackToPlaylist(pl.id, t.id)
@@ -224,7 +224,6 @@ export function TrackContextMenu({
                 onClick={() => {
                   void setSearchQuery('') // KAMP-555: dismiss search overlay
                   void setActiveView('library')
-                  setCollectionType('albums')
                   selectArtist(track.album_artist)
                   onClose()
                 }}

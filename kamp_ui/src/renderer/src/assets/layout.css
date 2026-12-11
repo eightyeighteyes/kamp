@@ -495,21 +495,6 @@ html[data-fullscreen='true'] .view-tabs {
   padding-top: 0;
 }
 
-/* When the track-list is active, track-list.css zeroes out .main-content's
-   padding entirely.  The .library-view wrapper (added for the collection
-   selector) is also inside .main-content, so it loses the 16px left/right
-   inset and the selector tabs jump 16px left relative to the grid views.
-   Restore the inset on .library-view itself, then pull .track-list-view back
-   out with a matching negative margin so the hero still bleeds edge-to-edge. */
-.main-content:has(.view-pane--active .track-list-view) .library-view {
-  height: 100%;
-  padding: 0 16px;
-}
-
-.main-content:has(.view-pane--active .track-list-view) .library-view .track-list-view {
-  margin: 0 -16px;
-}
-
 /* Collection panel --------------------------------------------------------- */
 
 .collection-panel {
@@ -706,7 +691,6 @@ html[data-fullscreen='true'] .view-tabs {
    ring, a text-input outline:none, or a non-focus (drag / new-arrival) outline.
    Elements inside overflow/tight containers get an inset offset in the next
    block so the ring isn't clipped. */
-.library-collection-tab:focus-visible,
 .toolbar-dropdown-trigger:focus-visible,
 .toolbar-dropdown-item:focus-visible,
 .toolbar-dropdown-clear:focus-visible,

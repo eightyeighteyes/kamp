@@ -61,7 +61,6 @@ export function QueueContextMenu({
   const addTrackToPlaylist = useStore((s) => s.addTrackToPlaylist)
   const createPlaylist = useStore((s) => s.createPlaylist)
   const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const setCollectionType = useStore((s) => s.setCollectionType)
   const showFlashToast = useStore((s) => s.showFlashToast)
 
   const [duplicateModal, setDuplicateModal] = useState<DuplicateModalState | null>(null)
@@ -120,7 +119,8 @@ export function QueueContextMenu({
     onClose()
     void (async () => {
       const pl = await createPlaylist('New Playlist')
-      setCollectionType('playlists')
+      // Stays on the current view (KAMP-795): the new playlist is waiting,
+      // open, in Playlists.
       await selectPlaylist(pl)
       for (const t of playlistTargets) {
         await addTrackToPlaylist(pl.id, t.id)
@@ -168,7 +168,6 @@ export function QueueContextMenu({
                 onClick={() => {
                   void setSearchQuery('') // KAMP-555: dismiss search overlay
                   void setActiveView('library')
-                  setCollectionType('albums')
                   selectArtist(track.album_artist)
                   onClose()
                 }}

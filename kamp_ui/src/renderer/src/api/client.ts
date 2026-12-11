@@ -341,6 +341,35 @@ export const crateArtUrl = (itemId: number, size?: 0 | 10): string => {
   return size != null ? `${base}&s=${size}` : base
 }
 
+// KAMP-806/807: one Bandcamp wishlist row, newest `added` first. Identity is the
+// (tralbum_id, tralbum_type) pair, never the id alone (see shared/wishlistView).
+// added_at is `added` parsed to Unix seconds, or null when Bandcamp's string
+// would not parse. Releases the user has since bought are already filtered out.
+export type WishlistItem = {
+  tralbum_id: string
+  tralbum_type: string // 'a' album, 't' single track
+  band_name: string
+  item_title: string
+  item_url: string
+  item_art_id: string
+  added: string
+  added_at: number | null
+  // A daemon-relative path to the cover proxy, or null with no art id.
+  art_url: string | null
+}
+
+// walked_at is the last COMPLETE walk in Unix seconds, or null if there has
+// never been one. Rows can exist without it (a partial walk).
+export type WishlistSnapshot = { items: WishlistItem[]; walked_at: number | null }
+
+export const getWishlist = (): Promise<WishlistSnapshot> => get('/api/v1/wishlist')
+
+// art_url is relative to the daemon. Prefix it like every other <img> source:
+// from the packaged renderer's file:// origin a bare path resolves to
+// file:///api/..., and Electron only adds the auth token to daemon requests.
+export const wishlistArtUrl = (item: WishlistItem): string | null =>
+  item.art_url ? `${BASE_URL}${item.art_url}` : null
+
 export type Artist = {
   name: string
   play_time: number // total elapsed playback seconds
@@ -429,7 +458,15 @@ export const setLibraryPath = (path: string): Promise<{ ok: boolean }> =>
 
 // Keep in step with ACTIVE_VIEWS in kamp_core/ui_views.py: a view the server
 // rejects silently reverts to library on the next relaunch.
-const ACTIVE_VIEWS = ['home', 'library', 'playlists', 'now-playing', 'downloads', 'crate'] as const
+const ACTIVE_VIEWS = [
+  'home',
+  'library',
+  'playlists',
+  'now-playing',
+  'downloads',
+  'crate',
+  'wishlist'
+] as const
 export type ActiveView = (typeof ACTIVE_VIEWS)[number]
 
 export const isActiveView = (v: string): v is ActiveView =>
@@ -1270,7 +1307,12 @@ export type DiscoveryPurchasedMessage = {
   items: PurchasedPick[]
 }
 
+// KAMP-806: the whole wishlist, pushed after a walk, after each sync and after
+// a wishlist write from the Crate. Same shape as GET /api/v1/wishlist.
+export type WishlistItemsMessage = { type: 'wishlist.items' } & WishlistSnapshot
+
 export type ServerMessage =
+  | WishlistItemsMessage
   | StateMessage
   | TrackChangedMessage
   | LibraryChangedMessage
@@ -1322,6 +1364,8 @@ export type StateStreamHandlers = {
   onDiscoveryPreview?: (state: PreviewState) => void
   // KAMP-654: crate picks the user has bought, batched per sync.
   onDiscoveryPurchased?: (items: PurchasedPick[]) => void
+  // KAMP-807: the whole wishlist snapshot for the Wishlist view.
+  onWishlist?: (snapshot: WishlistSnapshot) => void
 }
 
 export function connectStateStream({
@@ -1339,7 +1383,8 @@ export function connectStateStream({
   onDownloadQueue,
   onDiscoveryCrate,
   onDiscoveryPreview,
-  onDiscoveryPurchased
+  onDiscoveryPurchased,
+  onWishlist
 }: StateStreamHandlers): () => void {
   const ws = new WebSocket(`${WS_BASE}/api/v1/ws`)
 
@@ -1367,6 +1412,8 @@ export function connectStateStream({
       else if (msg.type === 'discovery.crate') onDiscoveryCrate?.(msg)
       else if (msg.type === 'discovery.preview') onDiscoveryPreview?.(msg)
       else if (msg.type === 'discovery.purchased') onDiscoveryPurchased?.(msg.items)
+      else if (msg.type === 'wishlist.items')
+        onWishlist?.({ items: msg.items, walked_at: msg.walked_at })
     } catch {
       // malformed message — ignore
     }

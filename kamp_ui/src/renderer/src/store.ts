@@ -29,8 +29,12 @@ import type {
   ScanProgress,
   ScanResult,
   SearchResult,
-  Track
+  Track,
+  WishlistItem,
+  WishlistSnapshot
 } from './api/client'
+import { sameWishlistItem } from '../../shared/wishlistView'
+import type { WishlistIdentity } from '../../shared/wishlistView'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
 import type { ThemeName } from '../../shared/theme'
@@ -200,6 +204,16 @@ type PlayerStore = {
   // reload, so this is seeded from GET .../preview/state on every WS connect
   // and kept live by the `discovery.preview` event, never invented locally.
   preview: PreviewState | null
+  // KAMP-807: the Bandcamp wishlist. Seeded by loadWishlist() on every WS
+  // (re)connect and kept live by the `wishlist.items` event. `loaded` tells the
+  // view "not fetched yet" from "fetched and empty". `selected` is the open album
+  // page, by its (tralbum_id, tralbum_type) pair, or null for the grid.
+  wishlist: {
+    items: WishlistItem[]
+    walkedAt: number | null
+    loaded: boolean
+    selected: WishlistIdentity | null
+  }
   flashToast: string | null
   // KAMP-571: tone for the current flashToast; 'error' renders the red variant.
   flashToastTone: 'error' | null
@@ -263,6 +277,14 @@ type PlayerStore = {
   // KAMP-654: a sync found crate picks the user has bought. Batched, because
   // attribution runs once per sync and can turn up several at once.
   celebrateCratePurchases: (items: PurchasedPick[]) => void
+  // KAMP-807: the Wishlist view.
+  loadWishlist: () => Promise<void>
+  setWishlist: (snapshot: WishlistSnapshot) => void
+  // Forget every row. For an account change: the daemon drops the old account's
+  // rows without publishing, so the view must not keep showing them.
+  resetWishlist: () => void
+  openWishlistItem: (item: WishlistIdentity) => void
+  closeWishlistItem: () => void
   // KAMP-651: preview transport. Every action returns the authoritative state,
   // so none of these guess locally.
   loadPreview: () => Promise<void>
@@ -651,6 +673,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
   crateWishlistPending: [],
   crateWishlistError: null,
   preview: null,
+  wishlist: { items: [], walkedAt: null, loaded: false, selected: null },
   flashToast: null,
   flashToastTone: null,
   styleRailVisible: false,
@@ -1003,6 +1026,47 @@ export const useStore = create<PlayerStore>((set, get) => ({
       void get().loadDownloads()
     }
   },
+  // ---------------------------------------------------------------------------
+  // Wishlist (KAMP-807)
+  // ---------------------------------------------------------------------------
+  loadWishlist: async () => {
+    try {
+      get().setWishlist(await api.getWishlist())
+    } catch {
+      // Best-effort, like loadCrate: the next `wishlist.items` push fills it in.
+      // Mark it loaded anyway, or the pane would say "loading" forever.
+      set((s) => ({ wishlist: { ...s.wishlist, loaded: true } }))
+    }
+  },
+  // The REST snapshot and the WS push carry the same shape, so both land here.
+  // An open album page that the new snapshot no longer contains (removed, or
+  // bought and so filtered out) closes back to the grid instead of showing a
+  // page for a row that is gone.
+  setWishlist: (snapshot) => {
+    set((s) => {
+      const selected = s.wishlist.selected
+      const stillThere =
+        selected !== null && snapshot.items.some((i) => sameWishlistItem(i, selected))
+      return {
+        wishlist: {
+          items: snapshot.items,
+          walkedAt: snapshot.walked_at,
+          loaded: true,
+          selected: stillThere ? selected : null
+        }
+      }
+    })
+  },
+  resetWishlist: () =>
+    set({ wishlist: { items: [], walkedAt: null, loaded: false, selected: null } }),
+  openWishlistItem: (item) =>
+    set((s) => ({
+      wishlist: {
+        ...s.wishlist,
+        selected: { tralbum_id: item.tralbum_id, tralbum_type: item.tralbum_type }
+      }
+    })),
+  closeWishlistItem: () => set((s) => ({ wishlist: { ...s.wishlist, selected: null } })),
   // ---------------------------------------------------------------------------
   // Crate (KAMP-650)
   // ---------------------------------------------------------------------------

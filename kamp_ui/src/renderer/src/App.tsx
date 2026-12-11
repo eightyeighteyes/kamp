@@ -360,6 +360,7 @@ export default function App(): React.JSX.Element {
           void useStore.getState().loadDownloads() // KAMP-568: seed Downloads view
           void useStore.getState().loadCrate() // KAMP-650: seed the Crate
           void useStore.getState().loadPreview() // KAMP-651: seed the preview
+          void useStore.getState().loadWishlist() // KAMP-807: seed the Wishlist
           // Reconcile pip state in case deferred_op.completed was missed
           // while the WS was disconnected.
           void getDeferredOps().then((ops) => {
@@ -451,6 +452,10 @@ export default function App(): React.JSX.Element {
         // KAMP-654: crate picks the user bought, found by a collection sync.
         onDiscoveryPurchased: (items) => {
           useStore.getState().celebrateCratePurchases(items)
+        },
+        // KAMP-807: the whole wishlist, after a walk, a sync or a Crate write.
+        onWishlist: (snapshot) => {
+          useStore.getState().setWishlist(snapshot)
         }
       })
     }

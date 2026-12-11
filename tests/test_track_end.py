@@ -183,13 +183,14 @@ class TestFailedLoad:
         h.index.record_played.assert_not_called()
         h.net.scrobble.assert_not_called()
 
-    def test_failure_on_the_last_track_stops_and_clears(self) -> None:
+    def test_failure_on_the_last_track_stops_and_keeps_the_queue(self) -> None:
         h = _Harness([A])
         h.end("error")
         assert h.engine.stopped == 1
         h.index.clear_player_state.assert_called_once()
-        h.index.clear_queue_state.assert_called_once()
+        h.index.clear_queue_state.assert_not_called()
         h.index.record_played.assert_not_called()
+        assert h.queue.is_finished
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +268,53 @@ class TestCleanEnd:
         h.end("eof")
         assert h.played_paths() == [A.file_path]
         assert h.queue.current() == B
+
+
+# ---------------------------------------------------------------------------
+# The end of the queue keeps it as history (KAMP-794)
+# ---------------------------------------------------------------------------
+
+
+class TestQueueFinished:
+    """The last track ending used to clear the queue and its saved state, so
+    the user lost every track they had queued. A real LibraryIndex, not a
+    mock, so the persisted row is what a restart would read (KAMP-737)."""
+
+    def _harness(self, tmp_path: Path, tracks: list[Track]) -> _Harness:
+        from kamp_core.library import LibraryIndex
+
+        h = _Harness(tracks, scrobbler=False)
+        index = LibraryIndex(tmp_path / "library.db")
+        h.index = index  # type: ignore[assignment]
+        h.chain = make_queue_advance(
+            engine=h.engine,  # type: ignore[arg-type]
+            queue=h.queue,
+            index=index,
+            uri_for=lambda t: f"uri:{t.title}",
+        )
+        return h
+
+    def test_last_track_ending_keeps_every_track(self, tmp_path: Path) -> None:
+        h = self._harness(tmp_path, [A, B])
+        h.end("eof")
+        h.end("eof")
+        assert h.engine.stopped == 1
+        assert h.queue.queue_tracks() == ([A, B], 2)
+        assert h.queue.is_finished
+        h.index.close()  # type: ignore[attr-defined]
+
+    def test_finished_queue_is_persisted_for_a_restart(self, tmp_path: Path) -> None:
+        h = self._harness(tmp_path, [A, B])
+        h.index.save_player_state(1, 200.0)  # type: ignore[attr-defined]
+        h.end("eof")
+        h.end("eof")
+        saved = h.index.load_queue_state()  # type: ignore[attr-defined]
+        assert saved is not None
+        _entries, order, pos, _shuffle, _repeat = saved
+        assert (order, pos) == ([0, 1], 2)
+        # The track position is meaningless once the queue has finished.
+        assert h.index.load_player_state() is None  # type: ignore[attr-defined]
+        h.index.close()  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

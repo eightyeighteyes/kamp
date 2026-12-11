@@ -28,8 +28,8 @@ export function queueRemaining(
 ): QueueRemaining {
   let seconds = 0
   let unknown = 0
-  // position -1 means not started or finished: the daemon resets to -1 at the
-  // end of the queue, and the panel then lists every track as upcoming.
+  // position -1 means the queue is empty. Once the queue has played to its end
+  // the daemon reports tracks.length (KAMP-794), so the loop sums nothing.
   const start = position < 0 ? 0 : position
   for (let i = start; i < tracks.length; i++) {
     const track = tracks[i]

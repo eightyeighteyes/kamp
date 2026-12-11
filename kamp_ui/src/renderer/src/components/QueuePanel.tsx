@@ -145,6 +145,9 @@ export function QueuePanel(): React.JSX.Element {
   // on renders where queue is null, which would otherwise invalidate nextUpItems every render.
   const tracks = useMemo(() => queue?.tracks ?? [], [queue])
   const position = queue?.position ?? -1
+  // The daemon reports one past the end once the queue has played to its end
+  // with repeat off (KAMP-794): every track is history, and nothing is current.
+  const isFinished = tracks.length > 0 && position >= tracks.length
 
   useEffect(() => {
     historyListRef.current?.scrollTo({
@@ -615,7 +618,7 @@ export function QueuePanel(): React.JSX.Element {
         ]
           .filter(Boolean)
           .join(' ')}
-        draggable={!isCurrent}
+        draggable={!isCurrent && !isFinished}
         onMouseDown={(e) => handleRowMouseDown(e, idx)}
         onMouseUp={() => handleRowMouseUp(idx)}
         onDragStart={(e) => {
@@ -667,7 +670,18 @@ export function QueuePanel(): React.JSX.Element {
             e.currentTarget.classList.remove('drag-over')
           }
         }}
-        onDrop={(e) => handleDrop(e, idx)}
+        onDrop={(e) => {
+          if (isFinished) {
+            // Every row is history once the queue has finished (KAMP-794).
+            // A drop anywhere appends, and the daemon plays what was added.
+            // Inserting mid-history would replay the rest of it as Next Up.
+            e.stopPropagation()
+            e.currentTarget.classList.remove('drag-over')
+            handleListDrop(e)
+          } else {
+            handleDrop(e, idx)
+          }
+        }}
         onDoubleClick={() => void skipToQueueTrack(idx)}
         onContextMenu={(e) => {
           e.preventDefault()
@@ -954,25 +968,40 @@ export function QueuePanel(): React.JSX.Element {
           </div>
         </>
       ) : (
-        // Nothing playing — flat list
-        <ol
-          ref={listRef}
-          className="queue-track-list"
-          onContextMenu={listContextMenu}
-          onDragOver={(e) => {
-            if (!isQueueDrop(e.dataTransfer.types)) return
-            e.preventDefault()
-            e.currentTarget.classList.add('queue-tail-drop')
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-              e.currentTarget.classList.remove('queue-tail-drop')
-            }
-          }}
-          onDrop={handleListDrop}
-        >
-          {tracks.map((track, idx) => renderTrackRow(track, idx))}
-        </ol>
+        // Nothing playing — flat list. Once finished, every row is history
+        // (rows already dim as played), so it is headed as History.
+        <>
+          {isFinished && (
+            <div
+              className="queue-section-header queue-section-header--history"
+              onMouseDown={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.stopPropagation()
+                e.preventDefault()
+              }}
+            >
+              <span>HISTORY ({tracks.length})</span>
+            </div>
+          )}
+          <ol
+            ref={listRef}
+            className="queue-track-list"
+            onContextMenu={listContextMenu}
+            onDragOver={(e) => {
+              if (!isQueueDrop(e.dataTransfer.types)) return
+              e.preventDefault()
+              e.currentTarget.classList.add('queue-tail-drop')
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                e.currentTarget.classList.remove('queue-tail-drop')
+              }
+            }}
+            onDrop={handleListDrop}
+          >
+            {tracks.map((track, idx) => renderTrackRow(track, idx))}
+          </ol>
+        </>
       )}
       {menu && (
         <QueueContextMenu

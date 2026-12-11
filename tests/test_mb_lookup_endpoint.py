@@ -78,6 +78,7 @@ def mock_queue() -> MagicMock:
     queue = MagicMock()
     queue.current.return_value = None
     queue.peek_next.return_value = None
+    queue.is_finished = False  # a bare MagicMock attribute is truthy
     return queue
 
 

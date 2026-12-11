@@ -287,6 +287,7 @@ def _mock_queue() -> MagicMock:
     queue = MagicMock()
     queue.current.return_value = None
     queue.peek_next.return_value = None
+    queue.is_finished = False  # a bare MagicMock attribute is truthy
     queue.queue_tracks.return_value = ([], -1)
     queue.set_shuffle = MagicMock()
     queue.set_repeat = MagicMock()

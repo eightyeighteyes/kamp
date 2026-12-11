@@ -1092,6 +1092,7 @@ class TestMainTransportWins:
         queue = MagicMock()
         queue.current.return_value = None
         queue.peek_next.return_value = None
+        queue.is_finished = False  # a bare MagicMock attribute is truthy
         return TestClient(
             create_app(index=index, engine=engine, queue=queue, preview_player=preview)
         )
@@ -1159,6 +1160,7 @@ class TestServerWiring:
         queue = MagicMock()
         queue.current.return_value = None
         queue.peek_next.return_value = None
+        queue.is_finished = False  # a bare MagicMock attribute is truthy
         return create_app(index=index, engine=engine, queue=queue, **kw)
 
     def test_routes_are_registered_by_create_app(self, index: LibraryIndex) -> None:
@@ -1210,6 +1212,7 @@ class TestServerWiring:
         queue = MagicMock()
         queue.current.return_value = None
         queue.peek_next.return_value = None
+        queue.is_finished = False  # a bare MagicMock attribute is truthy
 
         from kamp_core.server import create_app
 

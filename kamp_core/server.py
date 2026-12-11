@@ -613,7 +613,9 @@ class SearchOut(BaseModel):
 
 class QueueOut(BaseModel):
     tracks: list[TrackOut]
-    position: int  # index of the currently playing track; -1 if empty
+    # Index of the current track; -1 if empty; len(tracks) once the queue has
+    # played to its end with repeat off, every track then history (KAMP-794).
+    position: int
     shuffle: bool
     repeat: str
 
@@ -4477,6 +4479,23 @@ def create_app(
             logger.warning("could not read the preview state", exc_info=True)
             return "idle"
 
+    def _resume_main() -> None:
+        """Resume the main queue, or restart it from the top once finished.
+
+        A finished queue (KAMP-794) has nothing loaded in mpv, so a bare
+        engine.resume() would silently do nothing.
+        """
+        if queue.is_finished:
+            old_lookahead = queue.peek_next()
+            track = queue.skip_to(0)
+            if track is not None:
+                engine.play(_resolve_playback(track))
+                _record_track_started_immediate(track.file_path)
+            _notify_track_changed()
+            _drain_unlocked(None, old_lookahead)
+            return
+        engine.resume()
+
     def _resume_most_recent() -> None:
         """Give the floor back to whichever player was audible last."""
         if _floor.holder() == PREVIEW and preview_player is not None:
@@ -4490,7 +4509,7 @@ def create_app(
                 preview_player.release_for_main()
             except Exception:  # noqa: BLE001 - never break the transport
                 logger.warning("could not park the preview", exc_info=True)
-        engine.resume()
+        _resume_main()
 
     @app.post("/api/v1/player/transport")
     def transport(req: TransportRequest) -> dict[str, Any]:
@@ -4549,7 +4568,7 @@ def create_app(
 
     @app.post("/api/v1/player/resume")
     def resume() -> dict[str, Any]:
-        engine.resume()
+        _resume_main()
         return {"ok": True}
 
     @app.post("/api/v1/player/stop")
@@ -4652,13 +4671,14 @@ def create_app(
         _drain_unlocked(old_current, old_lookahead)
         return {"ok": True}
 
-    @app.post("/api/v1/player/queue/add")
-    def queue_add(req: AddToQueueRequest) -> dict[str, Any]:
-        track = index.get_track_by_id(req.id)
-        if track is None:
-            raise HTTPException(status_code=404, detail="Track not found")
-        was_stopped = queue.current() is None
-        queue.add_to_queue(track)
+    def _play_if_was_stopped(was_stopped: bool) -> None:
+        """After an add or insert: play the new current track if nothing was
+        playing before, else re-arm the gapless lookahead.
+
+        Shared by all six add/insert endpoints so they cannot drift apart
+        (KAMP-554). Adding to a finished queue makes the added track current,
+        so this plays it rather than the old queue's first track (KAMP-794).
+        """
         current = queue.current()
         if was_stopped and current is not None:
             engine.play(_resolve_playback(current))
@@ -4666,6 +4686,15 @@ def create_app(
             _notify_track_changed()
         else:
             engine.preload_next(queue.peek_next())
+
+    @app.post("/api/v1/player/queue/add")
+    def queue_add(req: AddToQueueRequest) -> dict[str, Any]:
+        track = index.get_track_by_id(req.id)
+        if track is None:
+            raise HTTPException(status_code=404, detail="Track not found")
+        was_stopped = queue.current() is None
+        queue.add_to_queue(track)
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/play-next")
@@ -4675,13 +4704,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Track not found")
         was_stopped = queue.current() is None
         queue.play_next(track)
-        current = queue.current()
-        if was_stopped and current is not None:
-            engine.play(_resolve_playback(current))
-            _record_track_started_immediate(current.file_path)
-            _notify_track_changed()
-        else:
-            engine.preload_next(queue.peek_next())
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/insert")
@@ -4689,8 +4712,9 @@ def create_app(
         track = index.get_track_by_id(req.id)
         if track is None:
             raise HTTPException(status_code=404, detail="Track not found")
+        was_stopped = queue.current() is None
         queue.insert_at(track, req.index)
-        engine.preload_next(queue.peek_next())
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/add-album")
@@ -4708,13 +4732,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Album not found")
         was_stopped = queue.current() is None
         queue.add_album_to_queue(tracks)
-        current = queue.current()
-        if was_stopped and current is not None:
-            engine.play(_resolve_playback(current))
-            _record_track_started_immediate(current.file_path)
-            _notify_track_changed()
-        else:
-            engine.preload_next(queue.peek_next())
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/play-album-next")
@@ -4732,13 +4750,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Album not found")
         was_stopped = queue.current() is None
         queue.play_album_next(tracks)
-        current = queue.current()
-        if was_stopped and current is not None:
-            engine.play(_resolve_playback(current))
-            _record_track_started_immediate(current.file_path)
-            _notify_track_changed()
-        else:
-            engine.preload_next(queue.peek_next())
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/insert-album")
@@ -4754,8 +4766,9 @@ def create_app(
             ]
         if not tracks:
             raise HTTPException(status_code=404, detail="Album not found")
+        was_stopped = queue.current() is None
         queue.insert_album_at(tracks, req.index)
-        engine.preload_next(queue.peek_next())
+        _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
     @app.post("/api/v1/player/queue/move")

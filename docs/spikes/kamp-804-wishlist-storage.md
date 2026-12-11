@@ -157,7 +157,12 @@ Making B work means inventing a second id space (negative ids, or string keys) a
 ## Lifecycle
 
 - **Materialize on queue or play, not on view.** KAMP-808 fetches the track list for display and keeps it out of the database. Rows are written when a wishlist album or track is first queued. That keeps the rows down to what the user has actually listened to, which is also the set worth carrying over on purchase, and it limits the downgrade leak.
-- **Garbage collection** runs after a wishlist walk prunes an item, and after KAMP-811 removes one. Delete the materialized tracks unless something still references them: the current queue, a playlist, or a non-zero play count or favourite. A referenced track stays, with its play count, but becomes unplayable once its stream URL expires, because nothing can refresh it. The queue skips it and shows it as unreachable, like a missing remote track today.
+- **Garbage collection** runs after a wishlist walk prunes an item, and after KAMP-811 removes one.
+  - **Unreferenced tracks are deleted.** A track is referenced if it is in the current queue or a playlist, or has a non-zero play count or a favourite.
+  - **Referenced tracks are kept but dimmed (decided at review).** The wishlist source is set to `is_available = 0`, and its cached stream URL is cleared. The tracks then render exactly like an unreleased pre-order track: dimmed in track lists (`TrackList.tsx`) and skipped by album play, which already filters to available tracks. Every play and insert handler must apply the same filter (KAMP-554).
+  - **Removal through Kamp warns first.** A removal made from inside Kamp shows a confirmation when the album has tracks in playlists ("N tracks are in M playlists. They'll stay there, unavailable."). A removal made on Bandcamp gets the same outcome without a prompt, since no one is there to ask.
+  - **Re-wishlisting or buying revives the same rows.** Matching on `provider_item_id` (`<type><tralbum_id>`) makes a re-wishlisted album flip its sources back to available, and a purchase goes through the promotion step. Either way the track ids, play counts and playlist entries survive.
+  - **Garbage collection never deletes a track whose `tralbum_id` is in `bandcamp_collection`**, so a purchase the walk sees before the sync can still be promoted.
 - **No stored stream URL outlives its expiry.** `track_sources.stream_url` / `stream_url_expires_at` are the resolver's cache with a TTL, which is compatible with the KAMP-666 rule against persisting URLs in `bandcamp_wishlist`.
 
 ## Purchase transition
@@ -182,11 +187,11 @@ Order matters, and the probe's naive run is the proof.
 
 ## Recommendation and re-estimates
 
-Adopt C. Recommended answers to the epic's open questions:
-- Wishlist plays count and scrobble. They're real listening, and KAMP-814's nudge needs the count.
-- Wishlist plays credit artist play time.
-- Single-track items appear and play.
-- Wishlist tracks can be added to playlists.
+Adopt C. The epic's open questions, as decided at review:
+- **Wishlist plays count and scrobble.** It's real listening, and KAMP-814's nudge needs the count.
+- **Wishlist plays credit artist play time**, which also feeds the Crate's taste seed through `top_artists`.
+- **Single-track items appear and play, following the Library's single rules.** A wishlisted track is materialized the way `fetch_album_tracks` already shapes a standalone single (KAMP-526): one track, `track_number` 1, the item title as its album.
+- **Wishlist tracks can be added to playlists.** When the album later leaves the wishlist, the entries stay but become unavailable (see Lifecycle).
 
 | Ticket | Was | Now | Why |
 |---|---|---|---|

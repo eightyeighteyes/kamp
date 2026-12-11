@@ -11,28 +11,25 @@ import React, { useEffect, useState } from 'react'
 import { useStore } from '../store'
 import { wishlistArtUrl } from '../api/client'
 import type { WishlistItem } from '../api/client'
-import { isWishlistStale, wishlistKey, wishlistPaneState } from '../../../shared/wishlistView'
+import {
+  formatWishlistAge,
+  isWishlistStale,
+  wishlistKey,
+  wishlistPaneState
+} from '../../../shared/wishlistView'
 import { WishlistAlbumView } from './WishlistAlbumView'
 
 // The stale note has to appear on its own while the view stays open, so the
-// clock it compares against moves. A minute is plenty for a day-sized threshold.
+// clock it compares against ticks each minute.
 const CLOCK_TICK_MS = 60_000
 
-function useNowSeconds(): number {
+function useTickSeconds(): number {
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now() / 1000), CLOCK_TICK_MS)
     return () => clearInterval(id)
   }, [])
   return now
-}
-
-function ago(seconds: number): string {
-  const days = Math.floor(seconds / 86_400)
-  if (days >= 2) return `${days} days ago`
-  if (days === 1) return 'yesterday'
-  const hours = Math.floor(seconds / 3_600)
-  return hours >= 1 ? `${hours} hours ago` : 'just now'
 }
 
 export function WishlistCover({
@@ -84,8 +81,12 @@ function WishlistCard({ item }: { item: WishlistItem }): React.JSX.Element {
 }
 
 function WishlistGrid(): React.JSX.Element {
-  const { items, walkedAt, loaded } = useStore((s) => s.wishlist)
-  const now = useNowSeconds()
+  const { items, walkedAt, loaded, receivedAt } = useStore((s) => s.wishlist)
+  // A tick can be up to a minute old, and a snapshot stamped after it would
+  // then age backwards ("2 days ago" for a three-day-old wishlist). The
+  // snapshot's own arrival time is never earlier than its walk, so measure
+  // from whichever is later.
+  const now = Math.max(useTickSeconds(), receivedAt)
   const state = wishlistPaneState({ loaded, itemCount: items.length, walkedAt })
 
   const renderBody = (): React.JSX.Element => {
@@ -116,7 +117,7 @@ function WishlistGrid(): React.JSX.Element {
     <div className="album-grid-container" data-wishlist-state={state}>
       {state === 'items' && isWishlistStale(walkedAt, now) && walkedAt !== null && (
         <div className="wishlist-stale-note" data-wishlist-stale="true">
-          Last updated {ago(now - walkedAt)}. It refreshes after a Bandcamp sync.
+          Last updated {formatWishlistAge(now - walkedAt)}. It refreshes after a Bandcamp sync.
         </div>
       )}
       {renderBody()}

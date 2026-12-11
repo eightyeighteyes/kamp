@@ -413,7 +413,15 @@ async function phaseGrid() {
       `!!document.querySelector('${PANE} [data-wishlist-stale]')`,
       "the stale note",
     );
-    check(staleShown, "a three-day-old wishlist shows the stale note");
+    // The wording too: a clock held in state once made this read "2 days ago".
+    const staleText = await cdp.evaluate(
+      `document.querySelector('${PANE} [data-wishlist-stale]')?.textContent ?? ''`,
+    );
+    check(
+      staleShown && staleText.includes("3 days ago"),
+      "a three-day-old wishlist shows the stale note, saying 3 days",
+      staleText,
+    );
     await harness("wishlist/walked-at", { age_seconds: 0 });
     const staleGone = await waitFor(
       cdp,

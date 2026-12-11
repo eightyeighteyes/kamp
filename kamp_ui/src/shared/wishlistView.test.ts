@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   STALE_AFTER_SECONDS,
+  formatWishlistAge,
   isWishlistStale,
   sameWishlistItem,
   wishlistKey,
@@ -46,4 +47,13 @@ test('stale only once a stamped walk is older than the threshold', () => {
   assert.equal(isWishlistStale(null, now), false)
   assert.equal(isWishlistStale(now - STALE_AFTER_SECONDS + 1, now), false)
   assert.equal(isWishlistStale(now - STALE_AFTER_SECONDS - 1, now), true)
+})
+
+test('the age reads in whole units, rounded down', () => {
+  assert.equal(formatWishlistAge(3 * 86_400), '3 days ago')
+  assert.equal(formatWishlistAge(2 * 86_400 + 5), '2 days ago')
+  assert.equal(formatWishlistAge(86_400 + 60), 'yesterday')
+  assert.equal(formatWishlistAge(5 * 3_600), '5 hours ago')
+  assert.equal(formatWishlistAge(3_600), 'an hour ago')
+  assert.equal(formatWishlistAge(59), 'just now')
 })

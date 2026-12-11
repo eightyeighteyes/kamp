@@ -213,6 +213,10 @@ type PlayerStore = {
     walkedAt: number | null
     loaded: boolean
     selected: WishlistIdentity | null
+    // When the current snapshot arrived (Unix seconds, 0 before any). The stale
+    // note measures from at least this, because the view's minute tick can be
+    // older than a walk that just landed.
+    receivedAt: number
   }
   flashToast: string | null
   // KAMP-571: tone for the current flashToast; 'error' renders the red variant.
@@ -673,7 +677,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
   crateWishlistPending: [],
   crateWishlistError: null,
   preview: null,
-  wishlist: { items: [], walkedAt: null, loaded: false, selected: null },
+  wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 },
   flashToast: null,
   flashToastTone: null,
   styleRailVisible: false,
@@ -1052,13 +1056,14 @@ export const useStore = create<PlayerStore>((set, get) => ({
           items: snapshot.items,
           walkedAt: snapshot.walked_at,
           loaded: true,
-          selected: stillThere ? selected : null
+          selected: stillThere ? selected : null,
+          receivedAt: Date.now() / 1000
         }
       }
     })
   },
   resetWishlist: () =>
-    set({ wishlist: { items: [], walkedAt: null, loaded: false, selected: null } }),
+    set({ wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 } }),
   openWishlistItem: (item) =>
     set((s) => ({
       wishlist: {

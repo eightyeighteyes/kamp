@@ -38,3 +38,14 @@ export const STALE_AFTER_SECONDS = 24 * 60 * 60
 // "not loaded yet" or a partial walk, neither of which a date can describe.
 export const isWishlistStale = (walkedAt: number | null, now: number): boolean =>
   walkedAt !== null && now - walkedAt > STALE_AFTER_SECONDS
+
+// "N days ago" for the stale note. Whole units, rounded down, so a wishlist is
+// never described as older than it is.
+export function formatWishlistAge(seconds: number): string {
+  const days = Math.floor(seconds / 86_400)
+  if (days >= 2) return `${days} days ago`
+  if (days === 1) return 'yesterday'
+  const hours = Math.floor(seconds / 3_600)
+  if (hours >= 2) return `${hours} hours ago`
+  return hours === 1 ? 'an hour ago' : 'just now'
+}

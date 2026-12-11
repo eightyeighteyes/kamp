@@ -65,6 +65,7 @@ from kamp_core.proxy_hosts import (
     strict_https_host,
 )
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
+from kamp_core.ui_views import ACTIVE_VIEWS
 
 # ---------------------------------------------------------------------------
 # Playback URI resolution
@@ -3831,7 +3832,7 @@ def create_app(
     @app.post("/api/v1/ui/active-view")
     def set_active_view(req: dict[str, Any]) -> dict[str, Any]:
         view = req.get("view", "library")
-        if view not in ("library", "now-playing", "home", "downloads", "crate"):
+        if view not in ACTIVE_VIEWS:
             raise HTTPException(status_code=422, detail="Invalid view")
         _state["ui_active_view"] = view
         if on_ui_state_set is not None:

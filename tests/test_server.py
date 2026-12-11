@@ -2296,6 +2296,24 @@ class TestUiStateEndpoints:
         assert resp.status_code == 200
         assert client.get("/api/v1/ui").json()["active_view"] == "crate"
 
+    def test_set_active_view_playlists_persists(
+        self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        """Playlists became a top-level view in KAMP-795. The POST must reach
+        on_ui_state_set, or the view reverts on relaunch."""
+        callback = MagicMock()
+        app = create_app(
+            index=mock_index,
+            engine=mock_engine,
+            queue=mock_queue,
+            on_ui_state_set=callback,
+        )
+        client = TestClient(app)
+        resp = client.post("/api/v1/ui/active-view", json={"view": "playlists"})
+        assert resp.status_code == 200
+        assert client.get("/api/v1/ui").json()["active_view"] == "playlists"
+        callback.assert_called_once_with("ui.active_view", "playlists")
+
     def test_set_active_view_invalid_returns_422(self, client: TestClient) -> None:
         resp = client.post("/api/v1/ui/active-view", json={"view": "bogus"})
         assert resp.status_code == 422

@@ -42,6 +42,17 @@
   flex-shrink: 0;
 }
 
+/* KAMP-792: remaining play time, between the header and History. */
+.queue-remaining {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  /* Fixed-width digits so the countdown doesn't jitter each second. */
+  font-variant-numeric: tabular-nums;
+}
+
 .queue-panel-header-left {
   display: flex;
   align-items: center;

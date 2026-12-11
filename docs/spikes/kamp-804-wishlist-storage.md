@@ -202,5 +202,9 @@ Adopt C. The epic's open questions, as decided at review:
 | KAMP-812 purchase hand-off | LP | LP | Prototype proven. Adds the `date_added` reset, both orders, and the re-upgrade heal. |
 
 Follow-ups:
-- **Refresh the wishlist without a crate build.** The 16-day-stale walk makes the Wishlist view wrong for anyone who doesn't dig. This belongs in KAMP-806, through the governor, never on a read.
+- **Refresh the wishlist as part of the Bandcamp sync (KAMP-806).** The 16-day-stale walk makes the Wishlist view wrong for anyone who doesn't dig. Constraints from the code:
+  - **The walk can't run inside the sync worker.** `BandcampGovernor` refuses to exist in a subprocess (`bandcamp_ratelimit.py`), because a child instance would carry no backoff state. Run it from the sync's existing parent-side completion hook, `Syncer.on_collection_synced` (wired in `__main__.py` for KAMP-654 purchase attribution), on a background thread. Use the existing `WishlistWalker.refresh`, so the 1 h TTL, the single-walk guard and the governor's cooldown all apply unchanged. Because the hook already exists, no new `Syncer` callback is needed, and the KAMP-436 wrapper-setter trap doesn't arise.
+  - **Don't stack the walk on the sync's own collection fetch.** Both hit the `fancollection` endpoint family, which allows three walks a minute before a 429, but the subprocess's 429s never reach the parent governor. Defer the walk by a few minutes after the sync, or forward the worker's rate-limit signal to the governor through `result_q`.
+  - **The sync runs at every app start** (and on the poll interval, if one is set), so the wishlist is at most one launch plus the TTL stale.
+  - **Hide owned items when reading, not by deleting them.** The Wishlist view should filter out `tralbum_id`s present in `bandcamp_collection`. That needs no request, takes effect the moment the sync writes the purchase, and doesn't depend on whether Bandcamp actually drops bought items from the wishlist (unverified). Deleting the row instead would be undone by the next walk if Bandcamp keeps it.
 - KAMP-813 is unaffected. 10 wishlist items live on custom domains.

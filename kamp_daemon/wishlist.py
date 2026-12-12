@@ -623,6 +623,28 @@ class TracklistResult:
     retry_after: float = 0.0
     reason: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        """The plain-dict form ``kamp_core.wishlist_api`` takes.
+
+        No ``stream_url``: those are signed CDN URLs for the playback resolver
+        alone (KAMP-809), and the endpoint is the renderer's.
+        """
+        return {
+            "status": self.status,
+            "item_url": self.item_url,
+            "retry_after": self.retry_after,
+            "reason": self.reason,
+            "tracks": [
+                {
+                    "track_num": t.track_num,
+                    "title": t.title,
+                    "duration": t.duration,
+                    "status": t.status,
+                }
+                for t in self.tracks
+            ],
+        }
+
 
 class WishlistTracklists:
     """Fetch and cache wishlist album track lists, one page per open.

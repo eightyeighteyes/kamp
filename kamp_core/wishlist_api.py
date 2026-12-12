@@ -29,6 +29,7 @@ from kamp_core.discovery_api import (
     _fetch_art_bytes,
     cached_art_response,
 )
+from kamp_core.proxy_hosts import strict_https_host
 
 if TYPE_CHECKING:  # pragma: no cover - types only
     from kamp_core.library import LibraryIndex
@@ -64,6 +65,7 @@ def register_wishlist_routes(
     broadcast: Callable[[dict[str, Any]], None],
     art_cache_dir: Path | None = None,
     fetch_bytes: Callable[[str], bytes | None] | None = None,
+    tracks: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> None:
     """Register the wishlist routes on *app*.
 
@@ -97,6 +99,44 @@ def register_wishlist_routes(
         read must never walk, however stale ``walked_at`` is.
         """
         return _snapshot()
+
+    @app.get("/api/v1/wishlist/tracks")
+    def get_wishlist_tracks(tralbum_id: str, tralbum_type: str = "a") -> dict[str, Any]:
+        """One wishlist album's track list, fetched when its page opens (KAMP-808).
+
+        *tracks* is the daemon's ``WishlistTracklists`` behind a plain-dict
+        adapter (``kamp_core`` cannot import ``kamp_daemon``). A sync def, so
+        the page fetch runs on the threadpool, not the event loop.
+
+        Two things never cross into the renderer: a track's ``stream_url`` (a
+        signed CDN URL, only KAMP-809's resolver may use it), and an
+        ``item_url`` that fails the relay's strict parse. ``buy_url`` is the
+        vetted form, so remote data reaches ``openExternal`` only as a plain
+        https URL on a real DNS host.
+        """
+        if tracks is None:
+            # No provider (a test app, or a daemon built without Bandcamp):
+            # still a 404 for a row that doesn't exist.
+            if index.wishlist_item(tralbum_id, tralbum_type) is None:
+                raise HTTPException(status_code=404, detail="Not on the wishlist")
+            return {"status": "not_connected", "tracks": [], "buy_url": None}
+
+        result = tracks(tralbum_id, tralbum_type)
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Not on the wishlist")
+        url = str(result.get("item_url") or "")
+        return {
+            "status": result.get("status", "unavailable"),
+            "retry_after": float(result.get("retry_after") or 0.0),
+            "reason": str(result.get("reason") or ""),
+            "buy_url": url if strict_https_host(url) else None,
+            # A whitelist, not a blocklist: a field added to the daemon's
+            # track later must be chosen to reach the renderer.
+            "tracks": [
+                {k: t.get(k) for k in ("track_num", "title", "duration", "status")}
+                for t in result.get("tracks") or []
+            ],
+        }
 
     _fetch = fetch_bytes or _fetch_art_bytes
 

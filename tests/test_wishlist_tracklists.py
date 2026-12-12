@@ -228,6 +228,23 @@ class TestOutcomes:
         assert _lists(index, FakeSource()).get("1", "a").item_url == BC_URL
 
 
+class TestPayload:
+    def test_the_plain_dict_carries_no_stream_url(self, index: Any) -> None:
+        """Defence in depth: the endpoint whitelists fields too, but the
+        adapter never hands the stream URL across in the first place."""
+        _seed(index)
+        payload = _lists(index, FakeSource()).get("1", "a").to_dict()
+        assert payload["status"] == "ok"
+        assert payload["item_url"] == BC_URL
+        assert payload["tracks"][0] == {
+            "track_num": 1,
+            "title": "T1",
+            "duration": 60.0,
+            "status": "playable",
+        }
+        assert "bcbits" not in repr(payload)
+
+
 class TestInFlightDedupe:
     def test_concurrent_opens_share_one_request(self, index: Any) -> None:
         """StrictMode mounts twice; a quick reopen races the first fetch. Both

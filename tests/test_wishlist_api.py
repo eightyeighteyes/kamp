@@ -50,6 +50,7 @@ class _Harness:
         index: LibraryIndex,
         art_cache_dir: Path | None = None,
         art_bytes: bytes | None = b"JPEGDATA",
+        tracks: Any = None,
     ) -> None:
         self.events: list[dict[str, Any]] = []
         self.fetched: list[str] = []
@@ -66,6 +67,7 @@ class _Harness:
             broadcast=self.events.append,
             art_cache_dir=art_cache_dir,
             fetch_bytes=_fetch,
+            tracks=tracks,
         )
         self.client = TestClient(self.app)
 
@@ -179,6 +181,105 @@ class TestArt:
         assert r.status_code == 404
 
 
+def _payload(**kw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "status": "ok",
+        "item_url": "https://b.bandcamp.com/album/1",
+        "retry_after": 0.0,
+        "reason": "",
+        "tracks": [
+            {
+                "track_num": 1,
+                "title": "One",
+                "duration": 60.0,
+                "status": "playable",
+                "stream_url": "https://t4.bcbits.com/stream/abc/mp3-128/1?ts=1",
+            }
+        ],
+    }
+    base.update(kw)
+    return base
+
+
+class TestTracks:
+    """GET /api/v1/wishlist/tracks: the album page's track list (KAMP-808)."""
+
+    def _get(self, h: _Harness, tid: str = "1", ttype: str = "a") -> Any:
+        return h.client.get(
+            "/api/v1/wishlist/tracks",
+            params={"tralbum_id": tid, "tralbum_type": ttype},
+        )
+
+    def test_returns_the_tracks_and_a_buy_url(self, index: LibraryIndex) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def tracks(tid: str, ttype: str) -> dict[str, Any]:
+            calls.append((tid, ttype))
+            return _payload()
+
+        r = self._get(_Harness(index, tracks=tracks))
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "ok"
+        assert body["buy_url"] == "https://b.bandcamp.com/album/1"
+        assert body["tracks"] == [
+            {"track_num": 1, "title": "One", "duration": 60.0, "status": "playable"}
+        ]
+        assert calls == [("1", "a")]
+
+    def test_no_stream_url_ever_reaches_the_renderer(self, index: LibraryIndex) -> None:
+        r = self._get(_Harness(index, tracks=lambda *_: _payload()))
+        assert "bcbits" not in r.text
+        assert "mp3-128" not in r.text
+
+    def test_not_found_is_a_404(self, index: LibraryIndex) -> None:
+        r = self._get(_Harness(index, tracks=lambda *_: {"status": "not_found"}))
+        assert r.status_code == 404
+
+    def test_a_rate_limit_carries_retry_after(self, index: LibraryIndex) -> None:
+        h = _Harness(
+            index,
+            tracks=lambda *_: _payload(
+                status="rate_limited", retry_after=42.5, tracks=[]
+            ),
+        )
+        body = self._get(h).json()
+        assert (body["status"], body["retry_after"], body["tracks"]) == (
+            "rate_limited",
+            42.5,
+            [],
+        )
+        # Buy still works while the track list is refused.
+        assert body["buy_url"] == "https://b.bandcamp.com/album/1"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://b.bandcamp.com/album/1",
+            "https://evil.com\\@b.bandcamp.com/album/1",
+            "javascript:alert(1)",
+            "",
+        ],
+    )
+    def test_an_unvetted_url_yields_no_buy_url(
+        self, index: LibraryIndex, url: str
+    ) -> None:
+        """item_url is remote data; it only reaches openExternal after the
+        same strict parse the relay applies."""
+        h = _Harness(index, tracks=lambda *_: _payload(item_url=url))
+        assert self._get(h).json()["buy_url"] is None
+
+    def test_without_a_provider_it_is_not_connected(self, index: LibraryIndex) -> None:
+        _seed(index, _row("1"))
+        body = self._get(_Harness(index)).json()
+        assert body["status"] == "not_connected"
+
+    def test_without_a_provider_an_unknown_pair_is_still_a_404(
+        self, index: LibraryIndex
+    ) -> None:
+        assert self._get(_Harness(index)).status_code == 404
+
+
 class TestThroughCreateApp:
     def test_the_routes_are_wired_and_authenticated(self, index: LibraryIndex) -> None:
         from unittest.mock import MagicMock
@@ -199,6 +300,33 @@ class TestThroughCreateApp:
         r = client.get("/api/v1/wishlist", headers={"X-Kamp-Token": "secret"})
         assert r.status_code == 200
         assert [i["tralbum_id"] for i in r.json()["items"]] == ["1"]
+
+    def test_the_tracks_route_is_wired_and_authenticated(
+        self, index: LibraryIndex
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from kamp_core.playback import PlaybackQueue
+        from kamp_core.server import create_app
+
+        app = create_app(
+            library_path=None,
+            index=index,
+            engine=MagicMock(),
+            queue=PlaybackQueue(),
+            auth_token="secret",
+            wishlist_tracks=lambda *_: _payload(),
+        )
+        client = TestClient(app)
+        params = {"tralbum_id": "1", "tralbum_type": "a"}
+        assert client.get("/api/v1/wishlist/tracks", params=params).status_code == 401
+        r = client.get(
+            "/api/v1/wishlist/tracks",
+            params=params,
+            headers={"X-Kamp-Token": "secret"},
+        )
+        assert r.status_code == 200
+        assert r.json()["tracks"][0]["title"] == "One"
 
     def test_reading_the_wishlist_never_walks_it(
         self, index: LibraryIndex, monkeypatch: pytest.MonkeyPatch

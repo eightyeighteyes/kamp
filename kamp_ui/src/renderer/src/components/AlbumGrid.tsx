@@ -1,9 +1,7 @@
-import React, { useLayoutEffect, useRef } from 'react'
+import React from 'react'
 
-// Persists scroll position across AlbumGrid mount/unmount cycles (e.g. open
-// album → back). Module-level so it survives React unmounting the component.
-let savedScrollTop = 0
 import { useStore } from '../store'
+import { useRetainedScroll } from '../hooks/useRetainedScroll'
 import { AlbumCard } from './AlbumCard'
 import { SortControl } from './SortControl'
 import { FilterControl } from './FilterControl'
@@ -31,18 +29,8 @@ export function AlbumGrid(): React.JSX.Element {
   const setSortOrder = useStore((s) => s.setSortOrder)
   const setSortDir = useStore((s) => s.setSortDir)
 
-  const containerRef = useRef<HTMLDivElement>(null)
-
-  useLayoutEffect(() => {
-    const scroller = containerRef.current?.closest<HTMLElement>('.main-content')
-    // Restore scroll position synchronously before paint to avoid a visible
-    // jump to the top when navigating back from a track list.
-    if (scroller) scroller.scrollTop = savedScrollTop
-    return () => {
-      // Save scroll position when navigating into an album.
-      if (scroller) savedScrollTop = scroller.scrollTop
-    }
-  }, [])
+  // Open album → back lands where the grid was.
+  const containerRef = useRetainedScroll<HTMLDivElement>('library')
 
   // Genre takes precedence over artist (KAMP-550). The two are mutually
   // exclusive via the store actions, but precedence keeps the grid deterministic

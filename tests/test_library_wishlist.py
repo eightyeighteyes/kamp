@@ -400,3 +400,37 @@ class TestWishlistItemsForDisplay:
         (item,) = index.wishlist_items()
         assert item["band_name"] == "Band 1"
         index.close()
+
+
+class TestWishlistItemLookup:
+    """One row by its (id, type) pair, for the album page (KAMP-808)."""
+
+    def test_reads_one_row_with_its_walk_stamp(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        _seed(index, "5", walked_at=123.0)
+        item = index.wishlist_item("5", "a")
+        assert item is not None
+        assert item["item_url"] == "https://b.bandcamp.com/album/5"
+        assert item["walked_at"] == 123.0
+        index.close()
+
+    def test_the_type_is_part_of_the_identity(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        _seed(index, "5", tralbum_type="t")
+        assert index.wishlist_item("5", "a") is None
+        assert index.wishlist_item("5", "t") is not None
+        index.close()
+
+    def test_an_owned_release_reads_as_absent(self, tmp_path: Path) -> None:
+        """The same filter the grid applies: a bought album is not a wishlist
+        page, whatever is cached."""
+        index = LibraryIndex(tmp_path / "library.db")
+        _seed(index, "5")
+        index.upsert_collection_item("900", mode="remote", tralbum_id="5")
+        assert index.wishlist_item("5", "a") is None
+        index.close()
+
+    def test_an_unknown_pair_is_none(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        assert index.wishlist_item("404", "a") is None
+        index.close()

@@ -58,6 +58,7 @@ from kamp_core.discovery_api import (
     PREVIEW_EVENT as CRATE_PREVIEW_EVENT,
     register_discovery_routes,
 )
+from kamp_core.playability import first_playable, playable_now
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
 from kamp_core.wishlist_api import register_wishlist_routes, wishlist_art_response
 from kamp_core.wishlist_identity import parse_wishlist_uri
@@ -4486,6 +4487,8 @@ def create_app(
         old_lookahead = queue.peek_next()
         if req.id is not None:  # KAMP-554: missing-album track addressed by id
             track = index.get_track_by_id(req.id)
+            if track is not None and not playable_now(index, track):
+                raise HTTPException(status_code=409, detail="unavailable")
             tracks = [track] if track else []
         else:
             all_tracks = index.tracks_for_album(req.album_artist, req.album)
@@ -4522,16 +4525,39 @@ def create_app(
         _drain_unlocked(old_current, old_lookahead)
         return {"ok": True}
 
+    def _playable_from(
+        listed: list[Track], start_index: int
+    ) -> tuple[list[Track], int]:
+        """Drop the tracks that can't play now, keeping the chosen one first.
+
+        *start_index* addresses *listed*, the list the user is looking at.
+        Dropping a track before it must not shift which track starts, so the
+        start is re-found by identity. A chosen track that can't play is
+        refused with the 409 ``unavailable`` the single-track queue endpoints
+        use (KAMP-811), rather than quietly starting a different one (KAMP-821).
+        """
+
+        # *listed* was just read from the DB, so its own is_available is
+        # current; playable_now adds reachability and covers id-less rows.
+        def can_start(t: Track) -> bool:
+            return t.is_available and playable_now(index, t)
+
+        chosen = listed[max(0, min(start_index, len(listed) - 1))]
+        if not can_start(chosen):
+            raise HTTPException(status_code=409, detail="unavailable")
+        kept = [t for t in listed if t is chosen or can_start(t)]
+        return kept, next(i for i, t in enumerate(kept) if t is chosen)
+
     @app.post("/api/v1/player/play-playlist")
     def play_playlist(req: PlayPlaylistRequest) -> dict[str, Any]:
         if index.get_playlist(req.playlist_id) is None:
             raise HTTPException(status_code=404, detail="Playlist not found")
-        tracks = index.tracks_for_playlist(req.playlist_id)
-        if not tracks:
+        listed = index.tracks_for_playlist(req.playlist_id)
+        if not listed:
             return {"ok": True}
+        tracks, start = _playable_from(listed, req.start_index)
         old_current = queue.current()
         old_lookahead = queue.peek_next()
-        start = max(0, min(req.start_index, len(tracks) - 1))
         queue.load(tracks, start_index=start)
         index.record_playlist_played(req.playlist_id)
         current = queue.current()
@@ -4550,17 +4576,14 @@ def create_app(
         view) that differs from the stored playlist order. KAMP-552: id-native.
         """
         # Unavailable tracks (pre-orders, KAMP-809's not-streamable wishlist
-        # tracks) never load, the rule the album endpoints already apply.
-        tracks = [
-            t
-            for i in req.ids
-            if (t := index.get_track_by_id(i)) is not None and t.is_available
-        ]
-        if not tracks:
+        # tracks, KAMP-814's capped ones) never load, the rule the album
+        # endpoints already apply.
+        listed = [t for i in req.ids if (t := index.get_track_by_id(i)) is not None]
+        if not listed:
             return {"ok": True}
+        tracks, start = _playable_from(listed, req.start_index)
         old_current = queue.current()
         old_lookahead = queue.peek_next()
-        start = max(0, min(req.start_index, len(tracks) - 1))
         queue.load(tracks, start_index=start)
         current = queue.current()
         if current:
@@ -4592,7 +4615,7 @@ def create_app(
         """
         if queue.is_finished:
             old_lookahead = queue.peek_next()
-            track = queue.skip_to(0)
+            track = first_playable(index, queue, queue.skip_to(0), queue.next)
             if track is not None:
                 engine.play(_resolve_playback(track))
                 _record_track_started_immediate(track.file_path)
@@ -4709,7 +4732,8 @@ def create_app(
     def next_track() -> dict[str, Any]:
         old_current = queue.current()
         old_lookahead = queue.peek_next()
-        track = queue.next()
+        # Past anything that can't play now, as auto-advance does (KAMP-821).
+        track = first_playable(index, queue, queue.next(), queue.next)
         if track:
             engine.play(_resolve_playback(track))
             _record_track_started_debounced(track.file_path)
@@ -4729,10 +4753,16 @@ def create_app(
         used to do nothing at all.
         """
         old_current = queue.current()
-        if old_current is not None and (
-            engine.current_position() >= _PREV_RESTART_THRESHOLD_SECS
-            or queue.repeat == "single"
-            or queue.peek_prev() is None
+        # A restart is a new play, so a track that can't play now (capped,
+        # KAMP-821) steps back instead.
+        if (
+            old_current is not None
+            and (
+                engine.current_position() >= _PREV_RESTART_THRESHOLD_SECS
+                or queue.repeat == "single"
+                or queue.peek_prev() is None
+            )
+            and playable_now(index, old_current)
         ):
             # Same track, so no Last Played timer, no track.changed (which
             # would replay the backgrounds' track-change moment) and no drain.
@@ -4742,7 +4772,12 @@ def create_app(
             engine.preload_next(queue.peek_next(), retry=True)
             return {"ok": True}
         old_lookahead = queue.peek_next()
-        track = queue.prev()
+        _, was_at = queue.queue_tracks()
+        track = first_playable(index, queue, queue.prev(), queue.prev)
+        if track is None:
+            # Nothing playable behind: stay on the track that's playing, or the
+            # queue would point at a capped track while mpv plays this one.
+            queue.skip_to(was_at)
         if track:
             engine.play(_resolve_playback(track))
             _record_track_started_debounced(track.file_path)
@@ -4764,6 +4799,11 @@ def create_app(
 
     @app.post("/api/v1/player/queue/skip-to")
     def skip_to_position(req: SkipToRequest) -> dict[str, Any]:
+        # A double-click in the queue panel: refuse a track that can't play
+        # now, and leave the queue where it was (KAMP-821).
+        target = queue.track_at(req.position)
+        if target is not None and not playable_now(index, target):
+            raise HTTPException(status_code=409, detail="unavailable")
         old_current = queue.current()
         old_lookahead = queue.peek_next()
         track = queue.skip_to(req.position)

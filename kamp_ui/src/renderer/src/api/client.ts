@@ -958,8 +958,9 @@ export const moveQueueTrack = (fromIndex: number, toIndex: number): Promise<unkn
   post('/api/v1/player/queue/move', { from_index: fromIndex, to_index: toIndex })
 export const reorderQueue = (order: number[]): Promise<unknown> =>
   post('/api/v1/player/queue/reorder', { order })
+// KAMP-821: refused with 409 "unavailable" when the track can't play now.
 export const skipToQueueTrack = (position: number): Promise<unknown> =>
-  post('/api/v1/player/queue/skip-to', { position })
+  postWithDetail('/api/v1/player/queue/skip-to', { position })
 export const clearQueue = (): Promise<unknown> => post('/api/v1/player/queue/clear', {})
 export const clearRemainingQueue = (position: number): Promise<unknown> =>
   post('/api/v1/player/queue/clear-remaining', { position })
@@ -1627,12 +1628,26 @@ export async function applyPlaylistArtLocal(playlistId: number, file: File): Pro
   return res.json() as Promise<Playlist>
 }
 
+// KAMP-821: both refuse with 409 "unavailable" when the chosen track can't
+// play now (a capped wishlist track, a pre-order). See isUnavailable().
 export const playPlaylist = (playlistId: number, startIndex = 0): Promise<void> =>
-  post('/api/v1/player/play-playlist', { playlist_id: playlistId, start_index: startIndex })
+  postWithDetail('/api/v1/player/play-playlist', {
+    playlist_id: playlistId,
+    start_index: startIndex
+  })
 
 export const playFiles = (trackIds: number[], startIndex = 0): Promise<void> =>
   // KAMP-538: play-files by canonical track ids (server accepts `ids`, id-preferred).
-  post('/api/v1/player/play-files', { ids: trackIds, start_index: startIndex })
+  postWithDetail('/api/v1/player/play-files', { ids: trackIds, start_index: startIndex })
+
+/** True for the daemon refusing to start a track that can't play now (KAMP-821). */
+export function isUnavailable(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err as Error & { status?: number }).status === 409 &&
+    err.message === 'unavailable'
+  )
+}
 
 export const getPlaylists = (): Promise<Playlist[]> => get('/api/v1/playlists')
 

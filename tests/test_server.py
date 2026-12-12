@@ -5280,8 +5280,8 @@ class TestPatchAlbumMetaEndpoint:
         mock_engine: MagicMock,
         mock_queue: MagicMock,
     ) -> None:
-        """An untagged track (album_id 0) yields all-null canonical fields and the
-        batch lookup is called with the empty set (its guard short-circuits)."""
+        """An untagged track (album_id 0) yields all-null canonical fields and
+        fires no album lookup (KAMP-826: _track_out shares this path)."""
         from kamp_core.server import _tracks_out
 
         mock_index.sources_for_track_ids.return_value = {}
@@ -5292,7 +5292,7 @@ class TestPatchAlbumMetaEndpoint:
         assert out.canonical_album is None
         assert out.canonical_album_artist is None
         assert out.album_art_version is None
-        mock_index.album_identity_for_ids.assert_called_once_with(set())
+        mock_index.album_identity_for_ids.assert_not_called()
 
     def test_track_out_skips_album_lookup_when_untagged(
         self,

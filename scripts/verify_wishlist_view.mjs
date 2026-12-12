@@ -10,7 +10,9 @@
 // if 47483 or 9222 is in use: Electron would attach to the real daemon.
 //
 // Phases: album (the album page, KAMP-808), queue (play and queue actions,
-// queue grouping, Go to Album, Now Playing art, KAMP-809), grid (placement,
+// queue grouping, Go to Album, Now Playing art, KAMP-809), purchase (a queued
+// wishlist album bought and synced navigates to the owned album, KAMP-826),
+// grid (placement,
 // persistence write, grid, states, live update, navigation), restart
 // (persistence across a real restart), race (config delayed, must not
 // bounce), disconnected (tab gone, lands on Library).
@@ -47,7 +49,7 @@ const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
 const ONLY = (
   flag("--only") ??
-  "album,queue,menus,remove,sort,grid,restart,race,disconnected,seek"
+  "album,queue,purchase,menus,remove,sort,grid,restart,race,disconnected,seek"
 ).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1001,6 +1003,123 @@ async function phaseQueue() {
   }
 }
 
+// KAMP-826: a wishlist album bought while it is on the queue. The queue holds
+// snapshots; after the sync's promotion, Go to Album (queue menu) and the
+// transport's title must open the owned album in the Library, not the
+// single-track card the snapshot's NULL album_id led to.
+const PURCHASE_KEY = "a:1000010";
+const PURCHASE_TITLE = "Harness Record 0010";
+async function phasePurchase() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+    check(await openCard(cdp, PURCHASE_KEY), "the album to buy opens");
+    await tracksShown(cdp);
+    await clickIn(cdp, '[data-wishlist-action="play"]');
+    let q = null;
+    const playing = await waitUntil(
+      async () => {
+        q = await queueNow();
+        return (
+          q?.tracks?.length === 2 &&
+          q.tracks.every((t) => wishlistUriOf(t).includes("a1000010/"))
+        );
+      },
+      "the wishlist album on the queue",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    // The control: before the purchase these tracks have no album.
+    check(
+      playing && q.tracks.every((t) => t.album_id === null),
+      "the queued wishlist album starts with no library album",
+      JSON.stringify((q?.tracks ?? []).map((t) => t.album_id)),
+    );
+
+    const purchase = await harness("buy", { tralbum_id: "1000010", sync: true });
+    bought += 1; // it leaves the grid
+    check(
+      purchase.body?.promoted === 2,
+      "the sync promotes the queued wishlist tracks",
+      JSON.stringify(purchase.body),
+    );
+    const linked = await waitUntil(
+      async () => {
+        q = await queueNow();
+        return q?.tracks?.length === 2 && q.tracks.every((t) => t.album_id);
+      },
+      "the queue to carry the album id",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      linked,
+      "after the purchase the queue's tracks carry the owned album's id",
+      JSON.stringify((q?.tracks ?? []).map((t) => t.album_id)),
+    );
+    const state = (await api("/api/v1/player/state")).body;
+    check(
+      !!state?.current_track?.album_id &&
+        state.current_track.album_id === q?.tracks?.[0]?.album_id,
+      "the player state's current track carries it too",
+      `current=${state?.current_track?.album_id}`,
+    );
+
+    const ownedPage = () =>
+      waitFor(
+        cdp,
+        `(${TABS}.find((b) => b.classList.contains('active'))?.textContent.trim() === 'Library') &&
+          document.querySelector('${PANE} .track-list-album-title')?.textContent.trim() === ${JSON.stringify(PURCHASE_TITLE)} &&
+          !document.querySelector('${PANE} [data-wishlist-open]')`,
+        "the owned album's Library page",
+      );
+
+    // Go to Album from the queue panel's menu.
+    await clickTab(cdp, "Wishlist");
+    await cdp.evaluate("document.querySelector('.panel-tab--queue')?.click(); true");
+    await waitFor(cdp, "!!document.querySelector('.queue-panel')", "the queue");
+    // Track rows, not album cards: the row menu has Go to Album.
+    await cdp.evaluate(
+      "(() => { const b = document.querySelector('.queue-album-toggle'); if (b && b.getAttribute('aria-pressed') === 'true') b.click(); return true })()",
+    );
+    await waitFor(
+      cdp,
+      `!!document.querySelector('.queue-panel li[data-drop-idx="1"]')`,
+      "queue rows",
+    );
+    await rightClick(cdp, '.queue-panel li[data-drop-idx="1"]');
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the queue row menu");
+    check(await clickMenuItem(cdp, "Go to Album"), "the queue row menu offers Go to Album");
+    check(
+      await ownedPage(),
+      "Go to Album on a bought queued track opens the owned album in the Library",
+      `tab=${await activeTab(cdp)} title=${await cdp.evaluate(`document.querySelector('${PANE} .track-list-album-title')?.textContent ?? null`)}`,
+    );
+
+    // The transport's album title.
+    await clickTab(cdp, "Wishlist");
+    await waitFor(cdp, `(${TABS}.find((b) => b.classList.contains('active'))?.textContent.trim() === 'Wishlist')`, "the Wishlist tab");
+    await cdp.evaluate("document.querySelector('.track-album')?.click(); true");
+    check(
+      await ownedPage(),
+      "the transport's album title opens the owned album in the Library",
+      `tab=${await activeTab(cdp)}`,
+    );
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 // KAMP-809 follow-up: context menus and drag-and-drop for wishlist items.
 // Drags are real DragEvents with a real DataTransfer: dragstart on the source
 // (the producer's own handler writes the payload), then dragover and drop on
@@ -1668,6 +1787,7 @@ async function main() {
   if (ONLY.includes("album")) await phaseAlbum();
   // Before grid for the same reason; it needs the seeded rows.
   if (ONLY.includes("queue")) await phaseQueue();
+  if (ONLY.includes("purchase")) await phasePurchase();
   if (ONLY.includes("menus")) await phaseMenus();
   if (ONLY.includes("remove")) await phaseRemove();
   if (ONLY.includes("sort")) await phaseSort();

@@ -6682,6 +6682,28 @@ class LibraryIndex:
             result.setdefault(r["track_id"], []).append(r)
         return result
 
+    def album_links_for_track_ids(
+        self, track_ids: "list[int]"
+    ) -> "dict[int, sqlite3.Row]":
+        """Each track's current album link and album tags, keyed by id (KAMP-826).
+
+        The queue serves ``Track`` snapshots taken when it was loaded, and a
+        snapshot's album can go stale under it: KAMP-812's promotion gives a
+        bought wishlist album's tracks an ``album_id`` and the owned album's
+        names. Navigation keys on these fields, so the serializers read them
+        here, alongside the sources they already re-read. One query for the
+        batch; ids with no row (id-0 restore stubs, deleted tracks) are absent.
+        """
+        if not track_ids:
+            return {}
+        placeholders = ",".join("?" * len(track_ids))
+        rows = self._conn.execute(
+            "SELECT id, album_id, album_artist, album FROM tracks"
+            f" WHERE id IN ({placeholders})",
+            track_ids,
+        ).fetchall()
+        return {r["id"]: r for r in rows}
+
     def update_stream_url_for_source(
         self, source_id: int, stream_url: str, expires_at: float
     ) -> None:

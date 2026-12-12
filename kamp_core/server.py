@@ -13,6 +13,7 @@ WebSocket:  /api/v1/ws   — client sends "ping", server replies with a
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json as _json
 import logging
 import queue as _queue
@@ -1197,29 +1198,44 @@ def _tracks_out(index: LibraryIndex, tracks: "list[Track]") -> list[TrackOut]:
 
     KAMP-633: canonical album identity is batch-resolved in one query
     (album_identity_for_ids) so album cards / "Go to Album" don't key on the tag.
+
+    KAMP-826: the album link and album tags come from the DB, not the track
+    object. A queue's tracks are snapshots (KAMP-790), and a bought wishlist
+    album gains its album row after it was queued (KAMP-812): from the snapshot
+    it still read as album-less, so "Go to Album" missed the owned album.
     """
-    src_map = index.sources_for_track_ids([t.id for t in tracks if t.id])
-    album_map = index.album_identity_for_ids({t.album_id for t in tracks if t.album_id})
+    ids = [t.id for t in tracks if t.id]
+    src_map = index.sources_for_track_ids(ids)
+    links = index.album_links_for_track_ids(ids)
+    current = [
+        (
+            dataclasses.replace(
+                t,
+                album_id=links[t.id]["album_id"] or 0,
+                album_artist=links[t.id]["album_artist"],
+                album=links[t.id]["album"],
+            )
+            if t.id in links
+            else t
+        )
+        for t in tracks
+    ]
+    album_ids = {t.album_id for t in current if t.album_id}
+    # No query at all for untagged tracks: the player state serializes per ping.
+    album_map = index.album_identity_for_ids(album_ids) if album_ids else {}
     return [
         TrackOut.from_track(t, src_map.get(t.id, []), album_map.get(t.album_id))
-        for t in tracks
+        for t in current
     ]
 
 
 def _track_out(index: LibraryIndex, track: Track) -> TrackOut:
     """Serialize a single track to TrackOut with its sources (KAMP-537).
 
-    KAMP-633: also resolves the canonical album row; skips the lookup entirely
-    for untagged tracks (album_id 0) so no needless query fires.
+    The same reads as :func:`_tracks_out`, so the player state's
+    ``current_track`` can't drift from the queue's copy of it (KAMP-826).
     """
-    album = (
-        index.album_identity_for_ids({track.album_id}).get(track.album_id)
-        if track.album_id
-        else None
-    )
-    return TrackOut.from_track(
-        track, index.sources_for_track_ids([track.id]).get(track.id, []), album
-    )
+    return _tracks_out(index, [track])[0]
 
 
 async def _validate_proxy_url(url: str, index: LibraryIndex) -> str:

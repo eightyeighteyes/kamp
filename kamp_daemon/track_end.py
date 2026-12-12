@@ -54,6 +54,29 @@ def _playable(index: LibraryIndex, track: Track) -> bool:
     return True
 
 
+def _first_playable(
+    index: LibraryIndex, queue: PlaybackQueue, track: Track | None
+) -> Track | None:
+    """Advance past tracks that can't play, or None when none can.
+
+    Skips unreachable stub tracks (remote tracks missing from the DB) and
+    tracks unavailable NOW: a pre-order, a retired wishlist track, or one at
+    its streaming limit (KAMP-814). Reads the DB, not the queue's snapshot
+    (KAMP-790), which can be hours old.
+
+    At most one pass over the queue (KAMP-820). Under repeat single next()
+    returns the same track forever, and under repeat queue or album a queue
+    with nothing playable cycles forever; both used to spin this loop.
+    """
+    tried = 0
+    while track is not None and not _playable(index, track):
+        tried += 1
+        if tried >= max(queue.track_count, 1):
+            return None
+        track = queue.next()
+    return track
+
+
 def make_queue_advance(
     *,
     engine: MpvPlaybackEngine,
@@ -74,7 +97,7 @@ def make_queue_advance(
 
     def _on_track_end(had_lookahead: bool) -> None:
         finished = queue.current()
-        track = queue.next()
+        head = queue.next()
         if finished is not None:
             if ended_cleanly(engine):
                 index.record_played(finished.file_path)
@@ -86,26 +109,30 @@ def make_queue_advance(
                     engine.last_end_reason,
                     finished.file_path,
                 )
-        # Skip over unreachable stub tracks (remote tracks missing from the DB)
-        # and tracks that are unavailable NOW: a pre-order, a retired wishlist
-        # track, or one at its streaming limit (KAMP-814). Read from the DB,
-        # not the queue's snapshot (KAMP-790), which can be hours old.
-        while track is not None and not _playable(index, track):
-            track = queue.next()
+        track = _first_playable(index, queue, head)
+        # When the first candidate was refused, mpv may already be playing it
+        # gaplessly (KAMP-820). The lookahead refuses only tracks unavailable
+        # when it armed slot 1, but a track can turn unavailable during the
+        # very play before it: repeat single replaying a track whose last free
+        # play just ended.
+        skipped = track is not head
         if track:
             # Write last_played for the incoming track before the notification
             # chain fires so LastPlayedModule sees it on its next re-fetch.
             index.record_track_started(track.file_path)
-            if not had_lookahead:
+            if not had_lookahead or skipped:
+                # A replace load also drops whatever mpv moved onto gaplessly.
                 engine.play(uri_for(track))
-            # If had_lookahead: mpv already transitioned gaplessly. file-loaded
-            # will fire shortly and preload_next will queue the new next track.
+            # Otherwise mpv already transitioned gaplessly. file-loaded will
+            # fire shortly and preload_next will queue the new next track.
         else:
             engine.stop()
-            # Queue exhausted: keep every track as history (KAMP-794). The
+            # Nothing playable: the queue is exhausted, or every track left is
+            # unavailable. Keep every track as history (KAMP-794). An exhausted
             # queue is now finished (one past the end), so a later add plays
             # the added track, and Previous or Play can pick the history up.
-            # It used to be cleared here, which lost everything the user queued.
+            # Under repeat single it stays on the capped track, which is what
+            # shows the streaming-limit nudge (KAMP-820).
             # The track position is meaningless now; drop it so a restart does
             # not cue the last track a few seconds from its end.
             index.clear_player_state()

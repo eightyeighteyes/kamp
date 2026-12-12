@@ -158,6 +158,15 @@ class PlaybackQueue:
     # exactly at pos, so the added track becomes current with no special case.
 
     @property
+    def track_count(self) -> int:
+        """How many tracks the queue holds, played or not.
+
+        A property, not ``__len__``: that would make an empty queue falsy, and
+        callers test ``queue.current()``-style values for None, not the queue.
+        """
+        return len(self._order)
+
+    @property
     def is_finished(self) -> bool:
         """True when the queue played to its end and nothing is current."""
         return bool(self._order) and self._pos >= len(self._order)

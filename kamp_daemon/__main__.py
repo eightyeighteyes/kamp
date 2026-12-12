@@ -1024,12 +1024,14 @@ def _cmd_daemon(
     # A lambda for the same late-binding reason as uri_for above.
     engine.on_remote_lookahead = make_remote_lookahead(
         engine=engine,
-        resolve=lambda nxt: resolve_lookahead_uri(
+        queue=queue,
+        resolve=lambda nxt, playing_id: resolve_lookahead_uri(
             nxt,
             index,
             _refresh_stream_url,
             _check_stream_url,
             refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
+            playing_id=playing_id,
         ),
     )
     # Prime or refresh the gapless lookahead whenever a new file starts.

@@ -57,14 +57,34 @@ def test_the_hook_resolves_off_the_calling_thread() -> None:
     seen: list[int] = []
     done = threading.Event()
 
-    def resolve(_t: Any) -> str:
+    def resolve(_t: Any, _playing: int | None) -> str:
         seen.append(threading.get_ident())
         return "https://cdn/x.mp3"
 
     engine.preload_next_url.side_effect = lambda *_a: done.set()
-    make_remote_lookahead(engine=engine, resolve=resolve)(_track(3))
+    make_remote_lookahead(engine=engine, queue=MagicMock(), resolve=resolve)(_track(3))
     assert done.wait(5)
     assert seen and seen[0] != caller
+
+
+def test_the_resolver_is_told_which_track_is_playing() -> None:
+    """KAMP-820: repeat single's slot 1 is the playing track itself."""
+    from kamp_core.playback import PlaybackQueue
+
+    engine = MagicMock()
+    queue = PlaybackQueue()
+    queue.load([_track(4), _track(5)])
+    got: list[int | None] = []
+    done = threading.Event()
+
+    def resolve(_t: Any, playing: int | None) -> str:
+        got.append(playing)
+        done.set()
+        return "https://cdn/x.mp3"
+
+    make_remote_lookahead(engine=engine, queue=queue, resolve=resolve)(_track(5))
+    assert done.wait(5)
+    assert got == [4]
 
 
 def test_file_loaded_primes_the_next_track_with_retry() -> None:

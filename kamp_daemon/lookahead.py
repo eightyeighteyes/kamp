@@ -31,18 +31,30 @@ def prefetch_remote_lookahead(
 
 
 def make_remote_lookahead(
-    *, engine: MpvPlaybackEngine, resolve: Callable[[Track], str | None]
+    *,
+    engine: MpvPlaybackEngine,
+    queue: PlaybackQueue,
+    resolve: Callable[[Track, int | None], str | None],
 ) -> Callable[[Track], None]:
     """Return ``engine.on_remote_lookahead``: resolve on a thread of its own.
 
     The engine calls the hook from every preload_next site, including mpv's
     reader thread and API handlers, and a resolve can be an HTTP request.
+
+    *resolve* also gets the id of the track playing now, which slot 1 follows:
+    repeat single must not arm the replay of a last free play (KAMP-820). It's
+    an argument rather than something each resolver looks up, so neither the
+    daemon nor the harness can forget it.
     """
+
+    def _resolve_after_current(nxt: Track) -> str | None:
+        current = queue.current()
+        return resolve(nxt, current.id if current is not None else None)
 
     def _on_remote_lookahead(nxt: Track) -> None:
         threading.Thread(
             target=prefetch_remote_lookahead,
-            args=(engine, resolve, nxt),
+            args=(engine, _resolve_after_current, nxt),
             daemon=True,
         ).start()
 

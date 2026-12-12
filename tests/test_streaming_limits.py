@@ -201,3 +201,126 @@ def test_auto_advance_skips_a_capped_track(index: LibraryIndex) -> None:
     advance(False)
     engine.play.assert_not_called()  # nothing playable left: stop
     engine.stop.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# KAMP-820: repeat modes
+# ---------------------------------------------------------------------------
+
+
+def _advance_once(
+    index: LibraryIndex, queue: PlaybackQueue, had_lookahead: bool
+) -> MagicMock:
+    """Run one clean end-of-track, failing (not hanging) if the handler spins.
+
+    Before KAMP-820 the skip loop never ended under repeat single once the
+    track was capped, because queue.next() returns the same track forever.
+    """
+    import threading
+
+    from kamp_daemon.track_end import make_queue_advance
+
+    engine = MagicMock()
+    engine.last_end_reason = "eof"
+    advance = make_queue_advance(
+        engine=engine, queue=queue, index=index, uri_for=lambda t: f"uri:{t.id}"
+    )
+    worker = threading.Thread(target=advance, args=(had_lookahead,), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "the end-of-track handler never returned"
+    return engine
+
+
+@pytest.mark.parametrize("had_lookahead", [False, True])
+def test_repeat_single_stops_on_the_play_that_reaches_the_limit(
+    index: LibraryIndex, had_lookahead: bool
+) -> None:
+    """The last free play ends: stop, and keep the track current for the nudge.
+
+    had_lookahead=True is mpv having already looped into the track gaplessly;
+    that replay must be stopped too, not left to play past the limit.
+    """
+    one, _ = _release(index, 2)
+    _play(index, one, 1)  # this play is the last free one
+    track = index.get_track_by_id(one)
+    assert track is not None
+    queue = PlaybackQueue()
+    queue.load([track])
+    queue.set_repeat_mode("single")
+    engine = _advance_once(index, queue, had_lookahead)
+    engine.play.assert_not_called()
+    engine.stop.assert_called_once()
+    current = queue.current()
+    assert current is not None and current.id == one
+    state = index.wishlist_play_state(one)
+    assert state is not None and state["capped"] is True
+
+
+def test_repeat_single_under_the_limit_still_repeats(index: LibraryIndex) -> None:
+    one, _ = _release(index, 3)
+    track = index.get_track_by_id(one)
+    assert track is not None
+    queue = PlaybackQueue()
+    queue.load([track])
+    queue.set_repeat_mode("single")
+    engine = _advance_once(index, queue, had_lookahead=False)
+    engine.play.assert_called_once_with(f"uri:{one}")
+    engine.stop.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["queue", "album"])
+def test_a_repeating_queue_with_nothing_playable_stops(
+    index: LibraryIndex, mode: str
+) -> None:
+    """Every track capped: one pass over the queue, then stop, never spin."""
+    one, two = _release(index, 1)
+    tracks = [index.get_track_by_id(one), index.get_track_by_id(two)]
+    assert all(t is not None for t in tracks)
+    queue = PlaybackQueue()
+    queue.load([t for t in tracks if t is not None])
+    queue.set_repeat_mode(mode)  # type: ignore[arg-type]
+    _play(index, two, 1)
+    engine = _advance_once(index, queue, had_lookahead=False)
+    engine.play.assert_not_called()
+    engine.stop.assert_called_once()
+
+
+def test_a_gapless_move_onto_an_unplayable_track_is_replaced(
+    index: LibraryIndex,
+) -> None:
+    """mpv moved into slot 1, but that track is capped now: play the next one.
+
+    Without the replace, had_lookahead skips engine.play() and mpv keeps
+    playing the capped track.
+    """
+    one, two = _release(index, 5)
+    first = index.get_track_by_id(one)
+    capped_track = index.get_track_by_id(two)
+    assert first is not None and capped_track is not None
+    queue = PlaybackQueue()
+    queue.load([first, capped_track, first])
+    _play(index, two, 5)  # capped since it was armed
+    engine = _advance_once(index, queue, had_lookahead=True)
+    engine.play.assert_called_once_with(f"uri:{one}")
+    engine.stop.assert_not_called()
+
+
+def test_the_lookahead_never_arms_the_replay_of_a_last_free_play(
+    index: LibraryIndex,
+) -> None:
+    """Repeat single: slot 1 is the playing track. If this play is its last
+    free one, the replay would play past the limit before track end can say no.
+    """
+    one, two = _release(index, 2)
+    _play(index, one, 1)
+    track = index.get_track_by_id(one)
+    assert track is not None
+    assert resolve_lookahead_uri(track, index, None, playing_id=one) is None
+    # The same track queued after a different one: its last free play is
+    # allowed, and gapless into it is fine.
+    assert resolve_lookahead_uri(track, index, None, playing_id=two) is not None
+    # Under the limit, the replay arms as usual.
+    other = index.get_track_by_id(two)
+    assert other is not None
+    assert resolve_lookahead_uri(other, index, None, playing_id=two) is not None

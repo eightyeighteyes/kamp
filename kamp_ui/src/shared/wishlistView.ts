@@ -139,8 +139,9 @@ export type StreamingLimit = {
 }
 
 // Bandcamp's own rule (KAMP-805): nudge when STARTING the play that reaches
-// the limit (plays + 1 >= limit), and let it play. 'capped' only shows for a
-// track already past it, which the daemon refuses to start.
+// the limit (plays + 1 >= limit), and let it play. 'capped' is a track already
+// at it: the daemon refuses to start it, and stops on it under repeat single
+// (KAMP-820), so the player says why the music stopped.
 export function streamingNudge(s: StreamingLimit | null | undefined): 'last' | 'capped' | null {
   if (!s || s.limit <= 0) return null
   if (s.capped) return 'capped'

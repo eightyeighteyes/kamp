@@ -183,6 +183,13 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **Keep the data hooks, and keep a harness class on the element that replaced it.** The breadcrumb's Wishlist link keeps the old back button's `wishlist-album__back` class, which the CDP driver clicks. A check on button order becomes a check on the set when the layout reorders them.
 - **The CDP harness has no local library album,** so the Library page's side of a shared-component refactor is covered by typecheck and the user's visual pass, not by a driver check. Seeding a local album into `kamp_harness_server.py` would close that gap for the next ticket that touches `TrackList`.
 
+## A track can turn unplayable during the play before it — KAMP-820
+Repeat single played a wishlist track past its streaming limit. KAMP-814's two backstops both check availability, but each one checks too early or never finishes:
+- **The lookahead checks when it arms slot 1, not when slot 1 plays.** Under repeat single slot 1 is the playing track itself. It was armed while its last free play was still running (plays = limit − 1, so still available), and mpv replayed it before the end-of-track chain could say no. `make_remote_lookahead` now hands the resolver the playing track's id, and `resolve_lookahead_uri` won't arm the replay of a last free play. It's an argument of `resolve`, not something each resolver looks up, so the daemon and the harness can't drift (KAMP-436).
+- **Every "skip the unplayable ones" loop over the queue needs a bound.** Under repeat single `queue.next()` returns the same track forever, and under repeat queue or album an all-unplayable queue cycles forever. The skip loop in `track_end` spun on a capped track and never stopped the engine. `_first_playable` now stops after one pass (`queue.track_count`). Run a handler like this in a thread with a `join(timeout)` in tests, so the red run fails instead of hanging the suite.
+- **When the end-of-track chain refuses a track mpv already moved onto gaplessly, it must replace or stop it.** `had_lookahead=True` used to mean "don't call play" unconditionally.
+- **Test every repeat mode when a rule depends on play counts.** KAMP-814 tested repeat off only, where a track's own play can never cap the track that follows it.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

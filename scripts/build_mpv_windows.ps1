@@ -74,8 +74,14 @@ Invoke-Msys "pacman -Syu --noconfirm"
 # git is an MSYS package (no environment prefix); everything else is built
 # against the chosen environment's C runtime. The toolchain group also
 # supplies objdump, used by the C-runtime guard below.
+#
+# curl is listed explicitly because, as of the 2026-12 package set (ffmpeg
+# 9.1), something in mpv's chain imports libcurl-4.dll without pacman
+# pulling the package in as a dependency. Without it, ldd resolved the DLL
+# from Strawberry Perl on the runner PATH and the allowlist below failed the
+# v1.29.0 build. Installing it makes the walk bundle the UCRT64 copy.
 $packages = @("git") + (
-    @("toolchain", "meson", "ninja", "pkgconf", "ffmpeg", "libass", "libplacebo", "luajit") |
+    @("toolchain", "meson", "ninja", "pkgconf", "ffmpeg", "libass", "libplacebo", "luajit", "curl") |
         ForEach-Object { "$pkg-$_" }
 )
 Write-Host "==> Installing $msysEnv toolchain + mpv build deps via pacman"

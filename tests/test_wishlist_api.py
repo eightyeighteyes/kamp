@@ -51,6 +51,7 @@ class _Harness:
         art_cache_dir: Path | None = None,
         art_bytes: bytes | None = b"JPEGDATA",
         tracks: Any = None,
+        materialize: Any = None,
     ) -> None:
         self.events: list[dict[str, Any]] = []
         self.fetched: list[str] = []
@@ -68,6 +69,7 @@ class _Harness:
             art_cache_dir=art_cache_dir,
             fetch_bytes=_fetch,
             tracks=tracks,
+            materialize=materialize,
         )
         self.client = TestClient(self.app)
 
@@ -278,6 +280,56 @@ class TestTracks:
         self, index: LibraryIndex
     ) -> None:
         assert self._get(_Harness(index)).status_code == 404
+
+
+class TestMaterialize:
+    """POST /api/v1/wishlist/materialize: rows for the queue (KAMP-809)."""
+
+    def _post(self, h: _Harness, tid: str = "1", ttype: str = "a") -> Any:
+        return h.client.post(
+            "/api/v1/wishlist/materialize",
+            json={"tralbum_id": tid, "tralbum_type": ttype},
+        )
+
+    def test_returns_the_track_ids(self, index: LibraryIndex) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def materialize(tid: str, ttype: str) -> dict[str, Any]:
+            calls.append((tid, ttype))
+            return {
+                "status": "ok",
+                "retry_after": 0.0,
+                "reason": "",
+                "tracks": [
+                    {"id": 11, "position": 1, "track_num": 1, "status": "playable"}
+                ],
+            }
+
+        r = self._post(_Harness(index, materialize=materialize))
+        assert r.status_code == 200
+        assert r.json()["tracks"][0]["id"] == 11
+        assert calls == [("1", "a")]
+
+    def test_not_found_is_a_404(self, index: LibraryIndex) -> None:
+        h = _Harness(index, materialize=lambda *_: {"status": "not_found"})
+        assert self._post(h).status_code == 404
+
+    def test_a_refusal_passes_through(self, index: LibraryIndex) -> None:
+        h = _Harness(
+            index,
+            materialize=lambda *_: {
+                "status": "rate_limited",
+                "retry_after": 5.0,
+                "reason": "",
+                "tracks": [],
+            },
+        )
+        body = self._post(h).json()
+        assert (body["status"], body["retry_after"]) == ("rate_limited", 5.0)
+
+    def test_without_a_provider_it_is_not_connected(self, index: LibraryIndex) -> None:
+        _seed(index, _row("1"))
+        assert self._post(_Harness(index)).json()["status"] == "not_connected"
 
 
 class TestThroughCreateApp:

@@ -229,6 +229,77 @@ class TestOutcomes:
         assert _lists(index, FakeSource()).get("1", "a").item_url == BC_URL
 
 
+class TestMaterialize:
+    def test_ok_writes_rows_and_returns_their_ids(self, index: Any) -> None:
+        _seed(index)
+        result = _lists(index, FakeSource()).materialize("1", "a")
+        assert result["status"] == "ok"
+        assert [t["position"] for t in result["tracks"]] == [1, 2]
+        ids = [t["id"] for t in result["tracks"]]
+        track = index.get_track_by_id(ids[0])
+        assert track is not None and track.is_available
+        assert track.stream_url == "https://t4.bcbits.com/s?ts=10000"
+
+    def test_uses_the_cached_page_not_a_second_fetch(self, index: Any) -> None:
+        _seed(index)
+        source = FakeSource()
+        lists = _lists(index, source)
+        lists.get("1", "a")  # the album page opened
+        lists.materialize("1", "a")  # then Play
+        assert len(source.calls) == 1
+
+    def test_a_refusal_passes_through_and_writes_nothing(self, index: Any) -> None:
+        _seed(index)
+        source = FakeSource(RateLimitedError("429", retry_after=9.0))
+        result = _lists(index, source).materialize("1", "a")
+        assert (result["status"], result["retry_after"]) == ("rate_limited", 9.0)
+        assert index._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 0
+
+    def test_not_found_writes_nothing(self, index: Any) -> None:
+        result = _lists(index, FakeSource()).materialize("404", "a")
+        assert result["status"] == "not_found"
+
+
+class TestRefreshStream:
+    def test_refetches_once_and_returns_that_positions_url(self, index: Any) -> None:
+        _seed(index)
+        source = FakeSource()
+        lists = _lists(index, source)
+        lists.get("1", "a")
+        source.result = [
+            _track(1, stream="https://t4.bcbits.com/new1?ts=20000"),
+            _track(2, stream="https://t4.bcbits.com/new2?ts=20000"),
+        ]
+        refreshed = lists.refresh_stream("1", "a", 2)
+        assert refreshed == ("https://t4.bcbits.com/new2?ts=20000", 20000 + 86400)
+        assert len(source.calls) == 2  # the cached page was dropped, not reused
+
+    def test_a_bought_album_still_refreshes(self, index: Any) -> None:
+        """Queued before the purchase, played after it: same page, same URL."""
+        _seed(index)
+        index.upsert_collection_item("900", mode="remote", tralbum_id="1")
+        assert _lists(index, FakeSource()).refresh_stream("1", "a", 1) is not None
+
+    def test_a_cooldown_fails_safe(self, index: Any) -> None:
+        _seed(index)
+        source = FakeSource(RateLimitedError("429", retry_after=30.0))
+        assert _lists(index, source).refresh_stream("1", "a", 1) is None
+
+    def test_an_unwalked_custom_domain_is_refused_unfetched(self, index: Any) -> None:
+        _seed(index, url=CUSTOM_URL, walked_at=None)
+        source = FakeSource()
+        assert _lists(index, source).refresh_stream("1", "a", 1) is None
+        assert source.calls == []
+
+    def test_a_position_with_no_stream_is_none(self, index: Any) -> None:
+        _seed(index)
+        source = FakeSource([_track(1, stream=None)])
+        assert _lists(index, source).refresh_stream("1", "a", 1) is None
+
+    def test_a_gone_row_is_none(self, index: Any) -> None:
+        assert _lists(index, FakeSource()).refresh_stream("404", "a", 1) is None
+
+
 class TestPayload:
     def test_the_plain_dict_carries_no_stream_url(self, index: Any) -> None:
         """Defence in depth: the endpoint whitelists fields too, but the

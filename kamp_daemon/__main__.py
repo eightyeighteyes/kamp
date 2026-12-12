@@ -1580,6 +1580,7 @@ def _cmd_daemon(
         wishlist_tracks=lambda tid, ttype: _wishlist_tracklists.get(
             tid, ttype
         ).to_dict(),
+        wishlist_materialize=_wishlist_tracklists.materialize,
         preview_player=preview_player,
         on_allowlist_changed=_on_allowlist_changed,
         get_default_allowlist=_genre_sources.default_allowlist_names,

@@ -22,6 +22,7 @@ from typing import Any, Callable, TYPE_CHECKING
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Response
+from pydantic import BaseModel
 
 from kamp_core.discovery_api import (
     ART_SIZES,
@@ -39,6 +40,14 @@ logger = logging.getLogger(__name__)
 #: WebSocket event name. Carries the whole list, like ``discovery.crate``: a
 #: reconnecting client needs no replay, only the REST snapshot.
 WISHLIST_EVENT = "wishlist.items"
+
+
+class MaterializeRequest(BaseModel):
+    """Body of POST /api/v1/wishlist/materialize (KAMP-809)."""
+
+    tralbum_id: str
+    tralbum_type: str = "a"
+
 
 # item_art_id is remote data that ends up in a URL the daemon fetches.
 _ART_ID = re.compile(r"^\d+$")
@@ -66,6 +75,7 @@ def register_wishlist_routes(
     art_cache_dir: Path | None = None,
     fetch_bytes: Callable[[str], bytes | None] | None = None,
     tracks: Callable[[str, str], dict[str, Any]] | None = None,
+    materialize: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> None:
     """Register the wishlist routes on *app*.
 
@@ -134,6 +144,34 @@ def register_wishlist_routes(
             # track later must be chosen to reach the renderer.
             "tracks": [
                 {k: t.get(k) for k in ("track_num", "title", "duration", "status")}
+                for t in result.get("tracks") or []
+            ],
+        }
+
+    @app.post("/api/v1/wishlist/materialize")
+    def materialize_wishlist(req: MaterializeRequest) -> dict[str, Any]:
+        """Give a wishlist album's tracks real rows, for the queue (KAMP-809).
+
+        The renderer then plays or queues the returned ids through the
+        existing id-based queue endpoints, so the queue, restore, lookahead and
+        scrobbling need nothing wishlist-specific. *materialize* is the
+        daemon's ``WishlistTracklists.materialize`` (it reuses the page the
+        album view already fetched). A sync def: the fetch, if any, runs on the
+        threadpool.
+        """
+        if materialize is None:
+            if index.wishlist_item(req.tralbum_id, req.tralbum_type) is None:
+                raise HTTPException(status_code=404, detail="Not on the wishlist")
+            return {"status": "not_connected", "tracks": []}
+        result = materialize(req.tralbum_id, req.tralbum_type)
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Not on the wishlist")
+        return {
+            "status": result.get("status", "unavailable"),
+            "retry_after": float(result.get("retry_after") or 0.0),
+            "reason": str(result.get("reason") or ""),
+            "tracks": [
+                {k: t.get(k) for k in ("id", "position", "track_num", "status")}
                 for t in result.get("tracks") or []
             ],
         }

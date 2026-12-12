@@ -689,6 +689,93 @@ class WishlistTracklists:
         row = self._index.wishlist_item(tralbum_id, tralbum_type)
         if row is None:
             return TracklistResult("not_found")
+        return self._load_row(row)
+
+    def materialize(self, tralbum_id: str, tralbum_type: str) -> dict[str, Any]:
+        """Give the album's tracks real rows for the queue (KAMP-809).
+
+        Reads through :meth:`get`, so opening the page and then pressing Play
+        costs one album-page fetch, not two. A refusal (rate limited, not
+        connected, ...) passes through and writes nothing. Returns the plain
+        dict the materialize endpoint serves: ``status``, ``retry_after``,
+        ``reason`` and ``tracks`` (``id``, ``position``, ``track_num``,
+        ``status``) in page order.
+        """
+        from .bandcamp import stream_url_expiry
+
+        result = self.get(tralbum_id, tralbum_type)
+        base: dict[str, Any] = {
+            "status": result.status,
+            "retry_after": result.retry_after,
+            "reason": result.reason,
+            "tracks": [],
+        }
+        row = self._index.wishlist_item(tralbum_id, tralbum_type)
+        if result.status != "ok" or row is None:
+            return base
+        ids = self._index.materialize_wishlist_tracks(
+            row,
+            [
+                {
+                    "position": t.position,
+                    "track_num": t.track_num,
+                    "title": t.title,
+                    "duration": t.duration,
+                    "status": t.status,
+                    "stream_url": t.stream_url,
+                    "stream_url_expires_at": (
+                        stream_url_expiry(t.stream_url) if t.stream_url else None
+                    ),
+                }
+                for t in result.tracks
+            ],
+        )
+        base["tracks"] = [
+            {
+                "id": track_id,
+                "position": t.position,
+                "track_num": t.track_num,
+                "status": t.status,
+            }
+            for track_id, t in zip(ids, result.tracks)
+        ]
+        return base
+
+    def refresh_stream(
+        self, tralbum_id: str, tralbum_type: str, position: int
+    ) -> tuple[str, float] | None:
+        """A fresh stream URL for one wishlist track, or None (KAMP-809).
+
+        The resolver's refresh, through this class rather than a second fetch
+        path: the same host policy, cooldown refusal and dedupe as the album
+        page. Drops the item's cached page first, since a refresh is asked for
+        exactly when the cached URL stopped working. Reads the row whether or
+        not the user has since bought it: a queued track keeps playing from the
+        same page until KAMP-812 promotes it. None on any refusal, so the
+        resolver falls back to the URL it had (and mpv skips a dead one).
+        """
+        from .bandcamp import stream_url_expiry
+
+        row = self._index.wishlist_item(tralbum_id, tralbum_type, include_owned=True)
+        if row is None:
+            return None
+        with self._lock:
+            for key in [
+                k for k in self._cache if k[0] == tralbum_id and k[1] == tralbum_type
+            ]:
+                del self._cache[key]
+        result = self._load_row(row)
+        if result.status != "ok":
+            return None
+        for track in result.tracks:
+            if track.position == position and track.stream_url:
+                return track.stream_url, stream_url_expiry(track.stream_url)
+        return None
+
+    def _load_row(self, row: dict[str, Any]) -> TracklistResult:
+        """Host policy, then the cache, then one request per key at a time."""
+        tralbum_id = str(row["tralbum_id"])
+        tralbum_type = str(row["tralbum_type"])
         url = str(row.get("item_url") or "")
         if not url:
             return TracklistResult("no_link")

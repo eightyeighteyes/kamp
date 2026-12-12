@@ -124,10 +124,12 @@
   font-style: normal;
 }
 
+/* The identity block's horizontal inset (.track-list-identity, 28px), so the
+   note lines up with the title above it (KAMP-824). */
 .wishlist-album__note,
 .wishlist-album__refusal {
   color: var(--text-dim);
-  padding: 24px 0;
+  padding: 24px 28px;
 }
 
 .wishlist-album__refusal {

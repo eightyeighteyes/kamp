@@ -71,6 +71,38 @@ export function trackArtPath(t: ArtTrack): string {
   return t.album_id == null ? `${base}&track_id=${t.id}` : base
 }
 
+// The drag format for a wishlist release or one of its tracks. The queue panel
+// materializes it on drop (its tracks have no rows, or ids, until used).
+export const WISHLIST_DRAG_TYPE = 'text/kamp-wishlist'
+
+// `position` set: that one track (1-based page order). Unset: the release.
+export type WishlistDrag = { tralbum_id: string; tralbum_type: string; position?: number }
+
+export const encodeWishlistDrag = (d: WishlistDrag): string =>
+  JSON.stringify(
+    d.position === undefined
+      ? { tralbum_id: d.tralbum_id, tralbum_type: d.tralbum_type }
+      : { tralbum_id: d.tralbum_id, tralbum_type: d.tralbum_type, position: d.position }
+  )
+
+// A drop can come from anywhere, so the payload is checked, not trusted: a
+// numeric id, a known type, and a 1-based position if there is one.
+export function decodeWishlistDrag(raw: string): WishlistDrag | null {
+  let v: unknown
+  try {
+    v = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (typeof v !== 'object' || v === null) return null
+  const o = v as Record<string, unknown>
+  if (typeof o.tralbum_id !== 'string' || !/^\d+$/.test(o.tralbum_id)) return null
+  if (o.tralbum_type !== 'a' && o.tralbum_type !== 't') return null
+  if (o.position === undefined) return { tralbum_id: o.tralbum_id, tralbum_type: o.tralbum_type }
+  if (typeof o.position !== 'number' || !Number.isInteger(o.position) || o.position < 1) return null
+  return { tralbum_id: o.tralbum_id, tralbum_type: o.tralbum_type, position: o.position }
+}
+
 // True when a track has a library album to match or navigate to. A wishlist or
 // untagged track has none, whatever its tags say.
 export const hasLibraryAlbum = (t: { album_id: number | null }): boolean => t.album_id != null

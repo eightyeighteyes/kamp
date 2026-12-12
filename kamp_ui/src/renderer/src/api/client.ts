@@ -916,6 +916,8 @@ export const addTracksToQueue = (ids: number[]): Promise<unknown> =>
   post('/api/v1/player/queue/add-album', { ids })
 export const playTracksNext = (ids: number[]): Promise<unknown> =>
   post('/api/v1/player/queue/play-album-next', { ids })
+export const insertTracksAt = (ids: number[], index: number): Promise<unknown> =>
+  post('/api/v1/player/queue/insert-album', { ids, index })
 // KAMP-552: a track is addressed by its canonical id only (the file_path fallback
 // is gone). id wins server-side.
 export type TrackRef = { id: number }

@@ -16,6 +16,7 @@ import {
 } from './TransportIcons'
 import { formatTime } from '../utils/formatTime'
 import { hasLibraryAlbum, wishlistRefOf } from '../../../shared/wishlistTrack'
+import { canGoToArtist } from '../utils/albumFromTrack'
 
 export function TransportBar(): React.JSX.Element {
   const player = useStore((s) => s.player)
@@ -61,7 +62,8 @@ export function TransportBar(): React.JSX.Element {
   }
 
   function goToArtist(): void {
-    if (!current_track) return
+    // No empty artist page for a wishlist artist with nothing in the library.
+    if (!current_track || !canGoToArtist(current_track, albums)) return
     void setActiveView('library')
     selectArtist(current_track.album_artist)
   }

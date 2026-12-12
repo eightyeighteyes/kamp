@@ -13,6 +13,7 @@ import {
 import type { Track } from '../api/client'
 import { getPlaylistTracks, trackUri } from '../api/client'
 import { truncateTitle } from '../utils/truncateTitle'
+import { canGoToArtist } from '../utils/albumFromTrack'
 import { DuplicatePlaylistTrackModal } from './DuplicatePlaylistTrackModal'
 
 interface Props {
@@ -51,6 +52,7 @@ export function TrackContextMenu({
   const createPlaylist = useStore((s) => s.createPlaylist)
   const selectPlaylist = useStore((s) => s.selectPlaylist)
   const goToTrackAlbum = useStore((s) => s.goToTrackAlbum)
+  const albums = useStore((s) => s.library.albums)
   const selectArtist = useStore((s) => s.selectArtist)
   const setActiveView = useStore((s) => s.setActiveView)
   const setSearchQuery = useStore((s) => s.setSearchQuery)
@@ -209,27 +211,29 @@ export function TrackContextMenu({
                 </span>
                 Go to Album
               </button>
-              <button
-                className="track-context-menu-item"
-                onClick={() => {
-                  void setSearchQuery('') // KAMP-555: dismiss search overlay
-                  void setActiveView('library')
-                  selectArtist(track.album_artist)
-                  onClose()
-                }}
-              >
-                <span
-                  style={{
-                    marginRight: 6,
-                    verticalAlign: 'middle',
-                    flexShrink: 0,
-                    display: 'inline-flex'
+              {canGoToArtist(track, albums) && (
+                <button
+                  className="track-context-menu-item"
+                  onClick={() => {
+                    void setSearchQuery('') // KAMP-555: dismiss search overlay
+                    void setActiveView('library')
+                    selectArtist(track.album_artist)
+                    onClose()
                   }}
                 >
-                  <GoToArtistIcon size={12} />
-                </span>
-                Go to Artist
-              </button>
+                  <span
+                    style={{
+                      marginRight: 6,
+                      verticalAlign: 'middle',
+                      flexShrink: 0,
+                      display: 'inline-flex'
+                    }}
+                  >
+                    <GoToArtistIcon size={12} />
+                  </span>
+                  Go to Artist
+                </button>
+              )}
             </>
           )}
           {track.source === 'local' && (

@@ -9,13 +9,16 @@
 
 import React, { useEffect, useState } from 'react'
 import { useStore } from '../store'
-import type { WishlistTracks } from '../api/client'
+import type { Track, WishlistTracks } from '../api/client'
 import {
   retrySecondsLeft,
   sameWishlistItem,
   trackStatusLabel,
   wishlistKey
 } from '../../../shared/wishlistView'
+import type { WishlistIdentity } from '../../../shared/wishlistView'
+import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlistTrack'
+import { TrackContextMenu } from './TrackContextMenu'
 import { formatTime } from '../utils/formatTime'
 import { WishlistCover } from './WishlistView'
 
@@ -49,15 +52,21 @@ function useSecondsLeft(retryAfter: number, receivedAt: number): number {
 
 function TrackRows({
   data,
-  onPlayFrom
+  item,
+  onPlayFrom,
+  onMenu
 }: {
   data: WishlistTracks
+  item: WishlistIdentity
   onPlayFrom: (position: number) => void
+  onMenu: (position: number, x: number, y: number) => void
 }): React.JSX.Element {
   return (
     <ul className="track-rows wishlist-tracks" data-wishlist-tracks={data.tracks.length}>
       {data.tracks.map((t) => {
         const label = trackStatusLabel(t.status)
+        // An unplayable row does nothing: the queue would skip it anyway.
+        const playable = !label
         return (
           <li
             key={t.position}
@@ -65,8 +74,26 @@ function TrackRows({
             data-track-status={t.status}
             data-position={t.position}
             // A click plays the album from this row, like a library track list.
-            // An unplayable row does nothing: the queue would skip it anyway.
-            onClick={label ? undefined : () => onPlayFrom(t.position)}
+            onClick={playable ? () => onPlayFrom(t.position) : undefined}
+            onContextMenu={(e) => {
+              if (!playable) return
+              e.preventDefault()
+              onMenu(t.position, e.clientX, e.clientY)
+            }}
+            // Drag to the queue panel, like a library track. The queue gives
+            // it a row on drop.
+            draggable={playable}
+            onDragStart={(e) => {
+              e.dataTransfer.effectAllowed = 'copy'
+              e.dataTransfer.setData(
+                WISHLIST_DRAG_TYPE,
+                encodeWishlistDrag({
+                  tralbum_id: item.tralbum_id,
+                  tralbum_type: item.tralbum_type,
+                  position: t.position
+                })
+              )
+            }}
           >
             <span />
             <span className="track-row-num">{t.track_num}</span>
@@ -119,6 +146,8 @@ export function WishlistAlbumView(): React.JSX.Element | null {
   const closeWishlistItem = useStore((s) => s.closeWishlistItem)
   const loadWishlistTracks = useStore((s) => s.loadWishlistTracks)
   const queueWishlist = useStore((s) => s.queueWishlist)
+  const wishlistTrack = useStore((s) => s.wishlistTrack)
+  const [menu, setMenu] = useState<{ track: Track; x: number; y: number } | null>(null)
   const item = selected ? items.find((i) => sameWishlistItem(i, selected)) : undefined
   const entry = useStore((s) => (item ? s.wishlistTracks[wishlistKey(item)] : undefined))
   // One queue action at a time: each one may fetch the album page.
@@ -143,7 +172,16 @@ export function WishlistAlbumView(): React.JSX.Element | null {
   const run = (mode: 'play' | 'next' | 'queue', fromPosition?: number): void => {
     if (busy) return
     setBusy(true)
-    void queueWishlist(item, mode, fromPosition).finally(() => setBusy(false))
+    void queueWishlist(item, mode, { fromPosition }).finally(() => setBusy(false))
+  }
+  // The library track menu, given the track once it has a row: play next, add
+  // to queue, favorites and playlists all work on a real id.
+  const openRowMenu = (position: number, x: number, y: number): void => {
+    if (busy) return
+    setBusy(true)
+    void wishlistTrack(item, position)
+      .then((track) => track && setMenu({ track, x, y }))
+      .finally(() => setBusy(false))
   }
 
   const renderBody = (): React.JSX.Element => {
@@ -173,7 +211,11 @@ export function WishlistAlbumView(): React.JSX.Element | null {
     if (data && data.tracks.length === 0) {
       return <div className="wishlist-album__note">Bandcamp lists no tracks for this one.</div>
     }
-    return data ? <TrackRows data={data} onPlayFrom={(p) => run('play', p)} /> : <></>
+    return data ? (
+      <TrackRows data={data} item={item} onPlayFrom={(p) => run('play', p)} onMenu={openRowMenu} />
+    ) : (
+      <></>
+    )
   }
 
   return (
@@ -231,6 +273,9 @@ export function WishlistAlbumView(): React.JSX.Element | null {
         </div>
       </div>
       {renderBody()}
+      {menu && (
+        <TrackContextMenu x={menu.x} y={menu.y} track={menu.track} onClose={() => setMenu(null)} />
+      )}
     </div>
   )
 }

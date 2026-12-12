@@ -1,4 +1,15 @@
 import type { Album, Track } from '../api/client'
+import { wishlistRefOf } from '../../../shared/wishlistTrack'
+
+// KAMP-809: whether "Go to Artist" has a library page to land on. A wishlist
+// track's artist may own nothing in the library, and the artist view would
+// open empty. Every other track belongs to the library, so its artist does.
+// Shared by both track menus and the transport bar.
+export function canGoToArtist(track: Track, albums: Album[]): boolean {
+  if (wishlistRefOf(track) === null) return true
+  const name = track.album_artist
+  return albums.some((a) => a.album_artist === name || a.display_album_artist === name)
+}
 
 // KAMP-633: resolve the Album to navigate to (for "Go to Album") from a track,
 // keyed on CANONICAL album identity (the albums row via album_id), never the

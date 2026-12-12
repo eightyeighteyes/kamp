@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  decodeWishlistDrag,
+  encodeWishlistDrag,
   hasLibraryAlbum,
   parseWishlistUri,
   trackArtPath,
@@ -71,6 +73,29 @@ test('an untagged track is addressed by id, a library track by its album row', (
     canonical_album: 'Renamed'
   })
   assert.equal(lib, '/api/v1/album-art?album_artist=Band&album=Renamed')
+})
+
+test('a release and a single track survive the drag round trip', () => {
+  const release = { tralbum_id: '55', tralbum_type: 'a' }
+  assert.deepEqual(decodeWishlistDrag(encodeWishlistDrag(release)), release)
+  const one = { tralbum_id: '55', tralbum_type: 't', position: 1 }
+  assert.deepEqual(decodeWishlistDrag(encodeWishlistDrag(one)), one)
+})
+
+test('a malformed or hostile drop decodes to nothing', () => {
+  for (const raw of [
+    'not json',
+    'null',
+    '[]',
+    '{"tralbum_id":55,"tralbum_type":"a"}', // id must be a string of digits
+    '{"tralbum_id":"5/../5","tralbum_type":"a"}',
+    '{"tralbum_id":"55","tralbum_type":"x"}',
+    '{"tralbum_id":"55","tralbum_type":"a","position":0}',
+    '{"tralbum_id":"55","tralbum_type":"a","position":1.5}',
+    '{"tralbum_id":"55","tralbum_type":"a","position":"1"}'
+  ]) {
+    assert.equal(decodeWishlistDrag(raw), null, raw)
+  }
 })
 
 test('only a track with an album row has a library album', () => {

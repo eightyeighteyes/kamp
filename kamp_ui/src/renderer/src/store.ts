@@ -309,13 +309,23 @@ type PlayerStore = {
   // Go to Album from any track menu: its library album, or for a wishlist
   // track its wishlist page. One action, so the track and queue menus agree.
   goToTrackAlbum: (track: Track) => void
-  // KAMP-809: put a wishlist album on the main queue. 'play' replaces the
-  // queue, starting at `fromPosition` (page order) when given.
+  // KAMP-809: the streamable tracks of a wishlist release, given rows first,
+  // in page order; only the one at `position` when given. Empty after a
+  // refusal or with nothing streamable, with a toast saying which.
+  wishlistPlayable: (
+    item: WishlistIdentity,
+    position?: number
+  ) => Promise<{ id: number; position: number }[]>
+  // KAMP-809: put a wishlist release (or, with `position`, one of its tracks)
+  // on the main queue. 'play' replaces the queue, starting at `fromPosition`;
+  // 'insert' places it at queue index `index`, as a drop does.
   queueWishlist: (
     item: WishlistIdentity,
-    mode: 'play' | 'next' | 'queue',
-    fromPosition?: number
+    mode: 'play' | 'next' | 'queue' | 'insert',
+    opts?: { fromPosition?: number; position?: number; index?: number }
   ) => Promise<void>
+  // KAMP-809: one wishlist track as a full Track, for the track context menu.
+  wishlistTrack: (item: WishlistIdentity, position: number) => Promise<Track | null>
   // KAMP-651: preview transport. Every action returns the authoritative state,
   // so none of these guess locally.
   loadPreview: () => Promise<void>
@@ -1149,13 +1159,14 @@ export const useStore = create<PlayerStore>((set, get) => ({
     void get().setActiveView('library')
     void get().selectAlbum(found)
   },
-  queueWishlist: async (item, mode, fromPosition) => {
+  wishlistPlayable: async (item, position) => {
     let res: api.MaterializedWishlist
     try {
       res = await api.materializeWishlist(item.tralbum_id, item.tralbum_type)
     } catch {
+      // A 404 too: the release left the wishlist since this was shown.
       get().showFlashToast('Couldn’t reach Bandcamp for this record')
-      return
+      return []
     }
     if (res.status !== 'ok') {
       get().showFlashToast(
@@ -1163,27 +1174,46 @@ export const useStore = create<PlayerStore>((set, get) => ({
           ? 'Bandcamp asked Kamp to slow down — try again in a moment'
           : 'Couldn’t load this record from Bandcamp'
       )
-      return
+      return []
     }
-    // The server drops unavailable tracks too; filtering here keeps the
-    // start index pointing at the row that was clicked.
-    const playable = res.tracks.filter((t) => t.status === 'playable')
+    // The server drops unavailable tracks too; filtering here keeps a start
+    // index pointing at the row that was clicked.
+    const playable = res.tracks.filter(
+      (t) => t.status === 'playable' && (position === undefined || t.position === position)
+    )
     if (playable.length === 0) {
-      get().showFlashToast('None of these tracks can be streamed')
-      return
+      get().showFlashToast(
+        position === undefined
+          ? 'None of these tracks can be streamed'
+          : 'That track can’t be streamed'
+      )
     }
+    return playable.map((t) => ({ id: t.id, position: t.position }))
+  },
+  queueWishlist: async (item, mode, opts = {}) => {
+    const playable = await get().wishlistPlayable(item, opts.position)
+    if (playable.length === 0) return
     const ids = playable.map((t) => t.id)
     if (mode === 'play') {
-      const start =
-        fromPosition === undefined ? 0 : playable.findIndex((t) => t.position === fromPosition)
+      const from = opts.fromPosition
+      const start = from === undefined ? 0 : playable.findIndex((t) => t.position === from)
       await api.playFiles(ids, Math.max(0, start))
     } else if (mode === 'next') {
       await api.playTracksNext(ids)
+    } else if (mode === 'insert' && opts.index !== undefined) {
+      await api.insertTracksAt(ids, opts.index)
     } else {
       await api.addTracksToQueue(ids)
     }
     // The queue endpoints push nothing; reload like the library album actions.
     void get().loadQueue()
+  },
+  wishlistTrack: async (item, position) => {
+    const [one] = await get().wishlistPlayable(item, position)
+    if (!one) return null
+    // The same lookup a missing-album card uses: by id, the full TrackOut.
+    const [track] = await api.getTracksForAlbum('', '', one.id)
+    return track ?? null
   },
   // ---------------------------------------------------------------------------
   // Crate (KAMP-650)

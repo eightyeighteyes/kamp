@@ -370,6 +370,38 @@ export const getWishlist = (): Promise<WishlistSnapshot> => get('/api/v1/wishlis
 export const wishlistArtUrl = (item: WishlistItem): string | null =>
   item.art_url ? `${BASE_URL}${item.art_url}` : null
 
+// KAMP-808: one wishlist album's track list, fetched when its page opens.
+// status per track: 'playable' | 'unreleased' | 'not_streamable'. No stream
+// URL ever comes over this route; the daemon keeps those for playback.
+export type WishlistTrack = {
+  track_num: number
+  title: string
+  duration: number
+  status: string
+}
+
+// status: 'ok' | 'no_link' | 'host_blocked' | 'not_connected' | 'rate_limited'
+// | 'unavailable'. retry_after (seconds) is set with 'rate_limited'. buy_url is
+// the album's Bandcamp page after the daemon vetted it, or null.
+export type WishlistTracks = {
+  status: string
+  retry_after: number
+  reason: string
+  buy_url: string | null
+  tracks: WishlistTrack[]
+}
+
+// Rejects with an Error whose message starts "404" when the item left the
+// wishlist (removed, or bought).
+export const getWishlistTracks = (
+  tralbumId: string,
+  tralbumType: string
+): Promise<WishlistTracks> =>
+  get(
+    `/api/v1/wishlist/tracks?tralbum_id=${encodeURIComponent(tralbumId)}` +
+      `&tralbum_type=${encodeURIComponent(tralbumType)}`
+  )
+
 export type Artist = {
   name: string
   play_time: number // total elapsed playback seconds

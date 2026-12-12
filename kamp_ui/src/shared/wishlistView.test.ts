@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import {
   STALE_AFTER_SECONDS,
   formatWishlistAge,
+  retrySecondsLeft,
+  trackStatusLabel,
   isWishlistStale,
   sameWishlistItem,
   wishlistKey,
@@ -56,4 +58,20 @@ test('the age reads in whole units, rounded down', () => {
   assert.equal(formatWishlistAge(5 * 3_600), '5 hours ago')
   assert.equal(formatWishlistAge(3_600), 'an hour ago')
   assert.equal(formatWishlistAge(59), 'just now')
+})
+
+test('a playable track has no label; the two unplayable kinds read differently', () => {
+  assert.equal(trackStatusLabel('playable'), null)
+  assert.equal(trackStatusLabel('unreleased'), 'Not released yet')
+  assert.equal(trackStatusLabel('not_streamable'), 'Not streamable')
+  // An unknown status from a newer daemon reads as unplayable, not playable.
+  assert.equal(trackStatusLabel('something_new'), 'Not streamable')
+})
+
+test('the retry countdown runs from when the refusal arrived, never below zero', () => {
+  assert.equal(retrySecondsLeft(60, 1000, 1000), 60)
+  assert.equal(retrySecondsLeft(60, 1000, 1030.4), 30)
+  assert.equal(retrySecondsLeft(60, 1000, 2000), 0)
+  // Rounded up, so it never says 0 while the cooldown still has a moment left.
+  assert.equal(retrySecondsLeft(60, 1000, 1059.5), 1)
 })

@@ -39,6 +39,23 @@ export const STALE_AFTER_SECONDS = 24 * 60 * 60
 export const isWishlistStale = (walkedAt: number | null, now: number): boolean =>
   walkedAt !== null && now - walkedAt > STALE_AFTER_SECONDS
 
+// The words for a track the album page can't play (KAMP-808), or null for a
+// playable one. The daemon sends the status; the renderer writes the words. An
+// unknown status reads as unplayable: a newer daemon's new reason must never
+// make a track look playable.
+export function trackStatusLabel(status: string): string | null {
+  if (status === 'playable') return null
+  if (status === 'unreleased') return 'Not released yet'
+  return 'Not streamable'
+}
+
+// Seconds until a rate-limited album page may be asked again. Measured from
+// when the refusal arrived (Unix seconds), rounded up so it never reads 0
+// while the cooldown still has a moment left.
+export function retrySecondsLeft(retryAfter: number, receivedAt: number, now: number): number {
+  return Math.max(0, Math.ceil(retryAfter - (now - receivedAt)))
+}
+
 // "N days ago" for the stale note. Whole units, rounded down, so a wishlist is
 // never described as older than it is.
 export function formatWishlistAge(seconds: number): string {

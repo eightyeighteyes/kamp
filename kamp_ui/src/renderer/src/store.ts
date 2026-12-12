@@ -31,9 +31,10 @@ import type {
   SearchResult,
   Track,
   WishlistItem,
-  WishlistSnapshot
+  WishlistSnapshot,
+  WishlistTracks
 } from './api/client'
-import { sameWishlistItem } from '../../shared/wishlistView'
+import { sameWishlistItem, wishlistKey } from '../../shared/wishlistView'
 import type { WishlistIdentity } from '../../shared/wishlistView'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
@@ -218,6 +219,14 @@ type PlayerStore = {
     // older than a walk that just landed.
     receivedAt: number
   }
+  // KAMP-808: album-page track lists by wishlistKey. `data` is the daemon's
+  // answer (which may itself be a refusal, e.g. rate_limited), `failed` a
+  // request that didn't get one (network error, or the item left the
+  // wishlist), and `receivedAt` when the answer landed, for the retry countdown.
+  wishlistTracks: Record<
+    string,
+    { loading: boolean; data: WishlistTracks | null; failed: boolean; receivedAt: number }
+  >
   flashToast: string | null
   // KAMP-571: tone for the current flashToast; 'error' renders the red variant.
   flashToastTone: 'error' | null
@@ -289,6 +298,9 @@ type PlayerStore = {
   resetWishlist: () => void
   openWishlistItem: (item: WishlistIdentity) => void
   closeWishlistItem: () => void
+  // Fetch an album page's track list. Reuses an answer already held unless
+  // `retry` asks again; a request already out is shared, never duplicated.
+  loadWishlistTracks: (item: WishlistIdentity, retry?: boolean) => Promise<void>
   // KAMP-651: preview transport. Every action returns the authoritative state,
   // so none of these guess locally.
   loadPreview: () => Promise<void>
@@ -678,6 +690,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
   crateWishlistError: null,
   preview: null,
   wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 },
+  wishlistTracks: {},
   flashToast: null,
   flashToastTone: null,
   styleRailVisible: false,
@@ -1063,7 +1076,11 @@ export const useStore = create<PlayerStore>((set, get) => ({
     })
   },
   resetWishlist: () =>
-    set({ wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 } }),
+    set({
+      wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 },
+      // Another account's track lists are not this one's.
+      wishlistTracks: {}
+    }),
   openWishlistItem: (item) =>
     set((s) => ({
       wishlist: {
@@ -1072,6 +1089,27 @@ export const useStore = create<PlayerStore>((set, get) => ({
       }
     })),
   closeWishlistItem: () => set((s) => ({ wishlist: { ...s.wishlist, selected: null } })),
+  loadWishlistTracks: async (item, retry = false) => {
+    const key = wishlistKey(item)
+    const held = get().wishlistTracks[key]
+    // One request per item at a time: StrictMode mounts twice, and a reopen
+    // can race the first fetch, against the endpoint that limits hardest.
+    if (held?.loading) return
+    // An answer already held is reused (the daemon caches too). A refusal is
+    // only asked again on an explicit retry, so a reopen doesn't hammer.
+    if (held && !retry && (held.data || held.failed)) return
+    const patch = (entry: PlayerStore['wishlistTracks'][string]): void =>
+      set((s) => ({ wishlistTracks: { ...s.wishlistTracks, [key]: entry } }))
+    patch({ loading: true, data: held?.data ?? null, failed: false, receivedAt: 0 })
+    try {
+      const data = await api.getWishlistTracks(item.tralbum_id, item.tralbum_type)
+      patch({ loading: false, data, failed: false, receivedAt: Date.now() / 1000 })
+    } catch {
+      // A 404 (removed or bought) closes the page through the next wishlist
+      // snapshot; anything else shows the failed state with a retry.
+      patch({ loading: false, data: null, failed: true, receivedAt: Date.now() / 1000 })
+    }
+  },
   // ---------------------------------------------------------------------------
   // Crate (KAMP-650)
   // ---------------------------------------------------------------------------

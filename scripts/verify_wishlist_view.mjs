@@ -872,6 +872,27 @@ async function phaseQueue() {
       )) === 0,
       "a page with no track list shows no play buttons",
     );
+    // KAMP-824: the refusal (and the loading note, which shares its rule)
+    // lines up with the album title, not the pane edge.
+    const edges = await cdp.evaluate(
+      `(() => {
+        const left = (s) => {
+          const el = document.querySelector('${PANE} ' + s);
+          if (!el) return null;
+          const r = document.createRange();
+          r.selectNodeContents(el.querySelector('span') ?? el);
+          return Math.round(r.getBoundingClientRect().left);
+        };
+        return { title: left('.track-list-album-title'), refusal: left('[data-wishlist-refusal]') };
+      })()`,
+    );
+    check(
+      edges?.title !== null &&
+        edges?.refusal !== null &&
+        Math.abs(edges.title - edges.refusal) <= 1,
+      "the refusal text lines up with the album title",
+      JSON.stringify(edges),
+    );
     await harness("bandcamp/rate-limit", { on: false });
     await harness("governor/advance", { seconds: 61 });
 

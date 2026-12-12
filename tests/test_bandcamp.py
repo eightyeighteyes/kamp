@@ -4058,6 +4058,33 @@ class TestFetchAlbumTracks:
         assert result[1].track_number == 2
         assert result[1].duration == 180.0
 
+    @pytest.mark.parametrize(
+        "track, unreleased",
+        [
+            # The artist turned streaming off: no stream, but not a pre-order.
+            ({"file": None, "streaming": None, "unreleased_track": False}, False),
+            ({"file": None, "unreleased_track": True}, True),
+            ({"file": {"mp3-128": "https://t4/x"}}, False),
+        ],
+    )
+    def test_page_out_says_whether_a_track_is_unreleased(
+        self, track: dict[str, Any], unreleased: bool
+    ) -> None:
+        """KAMP-814 (KAMP-805): the sync decides pre-order mode from this."""
+        html = _stream_album_page_html(
+            tracks=[{"title": "T", "track_num": 1, "artist": None, **track}]
+        )
+        page: dict[str, Any] = {}
+        fetch_album_tracks(
+            "https://b.bandcamp.com/album/x",
+            1,
+            "B",
+            "A",
+            self._make_session(html),
+            page_out=page,
+        )
+        assert page["has_unreleased"] is unreleased
+
     def test_source_is_bandcamp(self) -> None:
         html = _stream_album_page_html()
         result = fetch_album_tracks(
@@ -4355,6 +4382,42 @@ class TestSyncCollectionStreamPreorder:
         index = self._run(tmp_path, items, tracks, has_remote_tracks=False)
 
         index.set_collection_item_mode.assert_called_once_with("1", "preorder")
+
+    def test_tracks_the_artist_wont_stream_dont_make_it_a_preorder(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-814 (KAMP-805): an owned album with streaming turned off on
+        some tracks is not a pre-order, whatever its missing streams suggest."""
+        items = [_item(1)]
+        tracks = [
+            self._make_track("1", 1, available=True),
+            self._make_track("1", 2, available=False),
+        ]
+
+        def fetch(*_a: Any, page_out: dict[str, Any] | None = None, **_k: Any) -> Any:
+            if page_out is not None:
+                page_out["has_unreleased"] = False
+            return tracks
+
+        watch_folder = tmp_path / "watch"
+        index = _mock_index()
+        index.get_collection_state.return_value = {}
+        index.has_remote_album_tracks.return_value = False
+        with (
+            patch(
+                "kamp_daemon.bandcamp._ensure_session",
+                return_value=_make_session_data(),
+            ),
+            patch(
+                "kamp_daemon.bandcamp._make_requests_session",
+                return_value=_make_requests_mock(items),
+            ),
+            patch("kamp_daemon.bandcamp.fetch_album_tracks", side_effect=fetch),
+        ):
+            sync_collection_stream(
+                _bc_config(tmp_path), watch_folder, index, sleep=lambda _s: None
+            )
+        index.set_collection_item_mode.assert_not_called()
 
     def test_does_not_call_set_mode_when_all_tracks_available_and_not_preorder(
         self, tmp_path: Path

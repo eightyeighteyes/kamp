@@ -967,9 +967,15 @@ def sync_collection_stream(
                     )
                     if batch_indexed_callback:
                         batch_indexed_callback()
-                    # Update pre-order mode based on current track availability.
-                    has_unavailable = any(not t.is_available for t in tracks)
-                    if has_unavailable:
+                    # Update pre-order mode from the tracks that aren't out yet.
+                    # Not every unavailable track: one the artist won't stream
+                    # is never coming, so it mustn't make the album a pre-order
+                    # (KAMP-805). The page says which is which; a caller whose
+                    # page_out wasn't filled falls back to the old reading.
+                    has_unreleased = page_data.get(
+                        "has_unreleased", any(not t.is_available for t in tracks)
+                    )
+                    if has_unreleased:
                         index.set_collection_item_mode(str(sid), "preorder")
                     elif is_preorder_already:
                         # All tracks are now released — graduate to normal remote.
@@ -1949,10 +1955,16 @@ def fetch_album_tracks(
     if tralbum is None:
         raise BandcampAPIError(f"fetch_album_tracks: no data-tralbum in {album_url}")
 
+    trackinfo: list[dict[str, Any]] = tralbum.get("trackinfo") or []
+
     if page_out is not None:
         page_out["art_id"] = tralbum.get("art_id")
-
-    trackinfo: list[dict[str, Any]] = tralbum.get("trackinfo") or []
+        # KAMP-814 (KAMP-805): a track without a stream is either a pre-order
+        # or one the artist won't stream. Only the first makes the album a
+        # pre-order; the sync used to read every missing stream as one.
+        page_out["has_unreleased"] = bool(tralbum.get("album_is_preorder")) or any(
+            t.get("unreleased_track") and not t.get("file") for t in trackinfo
+        )
 
     # Standalone single-track purchases (item_type='track') expose their lone
     # track with track_num=None and carry the release date under current rather
@@ -1988,7 +2000,8 @@ def fetch_album_tracks(
             continue
         # Per-track artist field is set on compilations/splits; fall back to band_name.
         artist = t.get("artist") or band_name
-        # file=null (or absent) means the track hasn't been released yet (pre-order).
+        # file=null (or absent): no stream. A pre-order, or a track the artist
+        # won't stream (KAMP-805); page_out["has_unreleased"] tells them apart.
         is_available = bool(t.get("file"))
         result.append(
             Track(

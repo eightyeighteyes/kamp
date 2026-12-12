@@ -297,6 +297,12 @@ class PlaybackQueue:
             return None
         return self._tracks[self._order[prev_pos]]
 
+    def track_at(self, position: int) -> Track | None:
+        """The track at *position*, without moving there; None if invalid."""
+        if position < 0 or position >= len(self._order):
+            return None
+        return self._tracks[self._order[position]]
+
     def skip_to(self, position: int) -> Track | None:
         """Jump directly to *position* in the queue. Returns the track, or None if invalid."""
         if not self._order or position < 0 or position >= len(self._order):

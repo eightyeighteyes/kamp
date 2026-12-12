@@ -26,6 +26,10 @@ Checks:
   10 a streaming limit of 1: the player state carries it on the first play,
      one clean end caps the track, the album page says capped, and play-files
      refuses it (KAMP-814)
+  11 repeat single on a limit of 2: the first replay is gapless, the second
+     play's replay is never armed, and playback stops on the capped track,
+     which stays current with a capped streaming limit (KAMP-820). The
+     positive control: before the fix, mpv played it a third time.
 
 Mutation controls: break the code under test, run the named check, and it
 must FAIL. Then `git checkout` the file.
@@ -56,6 +60,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 P_ONE, P_FAIL, P_REFRESH, P_RESTART = "1950001", "1950002", "1950003", "1950004"
 P_PREORDER = "1950005"
 P_CAPPED = "1950006"
+P_REPEAT_CAPPED = "1950007"
 
 
 def album_url(tid: str) -> str:
@@ -363,6 +368,44 @@ def check_10_streaming_limit(h: Harness) -> str:
     return "nudge on the first play, capped after one clean end, then refused"
 
 
+def check_11_repeat_single_stops_at_the_limit(h: Harness) -> str:
+    """KAMP-820: repeat single must not replay a track past its limit."""
+    ids = h.materialize(P_REPEAT_CAPPED)  # one track, limit 2
+    tid = ids[0]
+    h.post("/api/v1/player/repeat", {"mode": "single"})
+    try:
+        h.post("/api/v1/player/play-files", {"ids": [tid], "start_index": 0})
+        wait_until(lambda: _path_is(h, P_REPEAT_CAPPED, 1), 10, "mpv to load it")
+        # Play 1 of 2 is not the last: its replay is armed, so it loops gaplessly.
+        wait_until(
+            lambda: len(h.engine()["playlist"]) == 2, 10, "slot 1 to hold the replay"
+        )
+        wait_until(
+            lambda: h.stats([tid])["play_counts"][tid] == 1, 30, "the first play to end"
+        )
+        assert h.engine()["playing"], "repeat single stopped under the limit"
+        # Play 2 of 2 is the last free one: nothing armed behind it.
+        time.sleep(2)  # file-loaded re-primes the lookahead after the loop
+        eng = h.engine()
+        assert len(eng["playlist"]) == 1, f"the replay was armed: {eng['playlist']}"
+        wait_until(
+            lambda: h.stats([tid])["play_counts"][tid] == 2,
+            30,
+            "the second play to end",
+        )
+        wait_until(lambda: not h.engine()["playing"], 5, "playback to stop")
+        time.sleep(3)  # it stays stopped: no third play starting late
+        assert not h.engine()["playing"], "playback resumed past the limit"
+        assert h.stats([tid])["play_counts"][tid] == 2
+        q = h.queue()
+        assert q["tracks"][q["position"]]["id"] == tid, q
+        limit = h.get("/api/v1/player/state").get("streaming_limit") or {}
+        assert limit.get("capped") is True, limit
+    finally:
+        h.post("/api/v1/player/repeat", {"mode": "off"})
+    return "looped once under the limit, then stopped on the capped track"
+
+
 def check_1_materialize(h: Harness) -> str:
     first = h.materialize(P_ONE)
     before = h.stats(first)
@@ -383,6 +426,7 @@ CHECKS: list[tuple[int, Callable[[Harness], str]]] = [
     (8, check_8_library_surfaces),
     (9, check_9_unavailable_never_queues),
     (10, check_10_streaming_limit),
+    (11, check_11_repeat_single_stops_at_the_limit),
     (1, check_1_materialize),  # after 3, so there are play counts to keep
     (6, check_6_restart),  # last: it restarts the server
 ]

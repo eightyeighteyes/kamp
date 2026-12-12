@@ -246,8 +246,14 @@ def resolve_lookahead_uri(
     refresh_wishlist_stream: (
         Callable[[str, str, int], tuple[str, float] | None] | None
     ) = None,
+    playing_id: int | None = None,
 ) -> str | None:
     """Return what mpv's gapless slot 1 should hold for *track*, or None.
+
+    *playing_id* is the track playing now. When slot 1 would replay it (repeat
+    single) and the current play is its last free one, slot 1 stays empty:
+    once that play ends the track is capped, and mpv would already be
+    replaying it before the end-of-track chain could refuse it (KAMP-820).
 
     Resolves from the DB's preferred source, not the Track snapshot: the queue
     keeps snapshots for a whole session, so a downloaded purchase queued while
@@ -266,6 +272,14 @@ def resolve_lookahead_uri(
     if fresh is not None and not fresh.is_available:
         logger.info("lookahead: track %s is unavailable; not arming slot 1", track.id)
         return None
+    if track.id and track.id == playing_id:
+        limit = index.wishlist_play_state(track.id)
+        if limit is not None and limit["plays"] + 1 >= limit["limit"]:
+            logger.info(
+                "lookahead: track %s is on its last free play; not arming its replay",
+                track.id,
+            )
+            return None
     uri = resolve_playback_uri(
         track,
         index,

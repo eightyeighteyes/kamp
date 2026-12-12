@@ -170,7 +170,7 @@ def wire_engine(
     queue: Any,
     index: Any,
     resolve: Callable[[Any], str],
-    resolve_next: Callable[[Any], str | None],
+    resolve_next: Callable[[Any, int | None], str | None],
 ) -> None:
     """The daemon's playback wiring, from the modules the daemon itself uses.
 
@@ -184,7 +184,7 @@ def wire_engine(
         engine=engine, queue=queue, index=index, uri_for=resolve
     )
     engine.on_remote_lookahead = make_remote_lookahead(
-        engine=engine, resolve=resolve_next
+        engine=engine, queue=queue, resolve=resolve_next
     )
     engine.on_file_loaded = make_preload_on_file_loaded(engine=engine, queue=queue)
     engine.on_track_end = make_scrobble_on_end(

@@ -298,10 +298,12 @@ PLAY_ALBUMS: dict[str, tuple[str, list[str]]] = {
     "1950005": ("Harness Play Preorder", ["ok", "unreleased"]),
     # KAMP-814: its page sets a streaming limit (PLAY_CAPS).
     "1950006": ("Harness Play Capped", ["ok", "ok"]),
+    # KAMP-820: repeat single on a limited track.
+    "1950007": ("Harness Play Repeat Capped", ["ok"]),
 }
 
 #: tralbum_id -> the page's streaming limit (play_cap_data), KAMP-814.
-PLAY_CAPS: dict[str, int] = {"1950006": 1}
+PLAY_CAPS: dict[str, int] = {"1950006": 1, "1950007": 2}
 
 
 def play_album_url(tid: str) -> str:
@@ -516,9 +518,14 @@ def main() -> int:
                 t, index, None, None, refresh_wishlist_stream=tracklists.refresh_stream
             )
 
-        def _resolve_next(t: Any) -> str | None:
+        def _resolve_next(t: Any, playing_id: int | None) -> str | None:
             return resolve_lookahead_uri(
-                t, index, None, None, refresh_wishlist_stream=tracklists.refresh_stream
+                t,
+                index,
+                None,
+                None,
+                refresh_wishlist_stream=tracklists.refresh_stream,
+                playing_id=playing_id,
             )
 
         wire_engine(

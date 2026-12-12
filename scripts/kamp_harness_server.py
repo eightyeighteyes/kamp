@@ -36,6 +36,9 @@ Harness routes (POST, JSON, same token as the API):
   /__harness/wishlist/clear           -> clears rows and the stamp, publishes
   /__harness/wishlist/add             {"tralbum_id", "tralbum_type", ...}
   /__harness/config-delay             {"seconds": float}
+  /__harness/buy                      {"tralbum_id", "sync"?: bool} -> own it;
+                                      with sync, promote + upsert the album
+                                      and fire library.changed (KAMP-826)
 
 With --real-engine:
   /__harness/engine                   -> mpv's path and playlist, slot-1 url
@@ -665,16 +668,27 @@ def main() -> int:
 
     @app.post("/__harness/buy")
     def _buy(body: dict[str, Any]) -> dict[str, Any]:
-        """Record a purchase the way the sync does, then push the snapshot."""
+        """Record a purchase the way the sync does, then push the snapshot.
+
+        With ``sync: true``, also do what the stream sync does next for the
+        new sale item (KAMP-826): promote the wishlist tracks (KAMP-812),
+        upsert the owned album's tracks over them, and fire library.changed
+        the way the daemon's on_tracks_indexed does.
+        """
         tid = str(body["tralbum_id"])
+        sid = f"9{tid}"
         index.upsert_collection_item(
-            f"9{tid}",
+            sid,
             mode="remote",
             tralbum_id=tid,
             album_url="https://x.bandcamp.com/a",
         )
+        promoted = 0
+        if body.get("sync"):
+            promoted = _sync_purchase(index, sid, tid)
+            app.state.notify_library_changed()
         _publish()
-        return {"ok": True}
+        return {"ok": True, "promoted": promoted}
 
     @app.post("/__harness/wishlist/add")
     def _add(body: dict[str, Any]) -> dict[str, Any]:
@@ -700,6 +714,50 @@ def main() -> int:
         app.router.on_shutdown.append(engine.shutdown)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0
+
+
+def _sync_purchase(index: Any, sid: str, tid: str) -> int:
+    """The stream sync's handling of a bought wishlist album, for an album.
+
+    Promotes the materialized wishlist tracks onto ``bandcamp://<sid>/<n>``,
+    then upserts the owned album's tracks there, as ``sync_collection_stream``
+    does. The owned names are the wishlist row's, as Bandcamp's collection
+    reports them. Returns the number of tracks promoted.
+    """
+    from kamp_core.library import Track
+    from kamp_core.wishlist_identity import WISHLIST_PROVIDER, provider_item_id
+
+    item = index.wishlist_item(tid, "a", include_owned=True)
+    rows = index._conn.execute(
+        "SELECT t.track_number, t.title, s.duration FROM track_sources s"
+        " JOIN tracks t ON t.id = s.track_id"
+        " WHERE s.provider = ? AND s.provider_item_id = ?",
+        (WISHLIST_PROVIDER, provider_item_id("a", tid)),
+    ).fetchall()
+    promoted = int(index.promote_wishlist_tracks(sid, tid, "a", time.time()))
+    owned = [
+        Track(
+            file_path=Path(f"bandcamp://{sid}/{int(r['track_number'])}"),
+            title=str(r["title"]),
+            artist=str(item["band_name"]),
+            album_artist=str(item["band_name"]),
+            album=str(item["item_title"]),
+            release_date="",
+            track_number=int(r["track_number"]),
+            disc_number=1,
+            ext="mp3",
+            embedded_art=False,
+            mb_release_id="",
+            mb_recording_id="",
+            source="bandcamp",
+            date_added=time.time(),
+            is_available=True,
+            duration=float(r["duration"] or 0.0),
+        )
+        for r in rows
+    ]
+    index.upsert_many(owned)
+    return promoted
 
 
 def _real_engine_routes(

@@ -207,6 +207,12 @@ Seeking a wishlist track froze the time label while audio played on. Four engine
 - **Drive a renderer check with input that matches the user's whole action, not just the click.** Nine CDP clicks of three kinds (still, drifting, on the thumb) passed on the broken code. Adding the key the user presses next reproduced it every time. The `seek` phase in `scripts/verify_wishlist_view.mjs` runs on the real-engine harness server, so the position moves on its own, and it compares the label with `/player/state`.
 - **Write a probe client with a separate reader and pinger.** A loop that pinged only after a receive timed out never pinged again, because `audio.level` frames arrive at about 20 Hz. It produced a 26-second "server stall" that was the probe's own bug.
 
+## A queue snapshot's album goes stale too — KAMP-826
+A queued wishlist album that got bought still navigated as a wishlist release. The serializer re-read each track's *sources* from the DB (KAMP-537) but took `album_id` and the album tags from the queue's `Track` snapshot. After KAMP-812's promotion the sources no longer read `bandcamp://wishlist/…` and `album_id` was still NULL, so "Go to Album" fell to the missing-album card.
+- **`_tracks_out` now reads the album link and tags fresh (`album_links_for_track_ids`), and `_track_out` delegates to it**, so the player state's `current_track` can't drift from the queue's copy. Any field the renderer *navigates* on must come from the DB, the same rule KAMP-790 set for playback.
+- **The renderer already reloads the queue on `library.changed`, and every WS ping re-serializes the player state.** Fixing the serializer was enough. A snapshot refresh driven by the sync subprocess would have needed a new `Syncer` callback, the KAMP-436 shape.
+- **`/__harness/buy` with `sync: true` runs the sync's promotion and upsert** (`kamp_harness_server.py: _sync_purchase`), for any check that needs a purchase to land under a live queue.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

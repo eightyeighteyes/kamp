@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  bandcampLinkFor,
   decodeWishlistDrag,
   encodeWishlistDrag,
   hasLibraryAlbum,
@@ -101,4 +102,54 @@ test('a malformed or hostile drop decodes to nothing', () => {
 test('only a track with an album row has a library album', () => {
   assert.equal(hasLibraryAlbum({ album_id: 4 }), true)
   assert.equal(hasLibraryAlbum({ album_id: null }), false)
+})
+
+// KAMP-828: the "Copy Bandcamp link" target.
+const wished = [
+  {
+    tralbum_id: '55',
+    tralbum_type: 'a',
+    item_title: 'The Record',
+    item_url: 'https://music.example.com/album/the-record'
+  },
+  {
+    tralbum_id: '55',
+    tralbum_type: 't',
+    item_title: 'A Single',
+    item_url: 'https://b.bandcamp.com/track/s'
+  }
+]
+const libraryAlbum = { album: 'Owned', album_url: 'https://b.bandcamp.com/album/owned' }
+
+test("a library track links to its album's Bandcamp page", () => {
+  const t = { sources: [{ uri: 'bandcamp://9088/1' }] }
+  assert.deepEqual(bandcampLinkFor(t, libraryAlbum, wished), {
+    url: 'https://b.bandcamp.com/album/owned',
+    name: 'Owned'
+  })
+  assert.equal(bandcampLinkFor(t, { album: 'Ripped', album_url: null }, wished), null)
+  assert.equal(bandcampLinkFor(t, undefined, wished), null)
+})
+
+test("a wishlist track links to its release's page, named by the release", () => {
+  const t = { sources: [{ uri: 'bandcamp://wishlist/a55/2' }] }
+  assert.deepEqual(bandcampLinkFor(t, undefined, wished), {
+    url: 'https://music.example.com/album/the-record',
+    name: 'The Record'
+  })
+  // The pair, not the id: an album and a single share an id space.
+  const single = { sources: [{ uri: 'bandcamp://wishlist/t55/1' }] }
+  assert.equal(bandcampLinkFor(single, undefined, wished)?.name, 'A Single')
+})
+
+test('a wishlist track never borrows a library album (KAMP-809)', () => {
+  const t = { sources: [{ uri: 'bandcamp://wishlist/a55/2' }] }
+  assert.equal(bandcampLinkFor(t, libraryAlbum, wished)?.name, 'The Record')
+})
+
+test('a retired wishlist track, no longer on the wishlist, has no link', () => {
+  const t = { sources: [{ uri: 'bandcamp://wishlist/a77/1' }] }
+  assert.equal(bandcampLinkFor(t, libraryAlbum, wished), null)
+  const blank = [{ tralbum_id: '77', tralbum_type: 'a', item_title: 'X', item_url: '' }]
+  assert.equal(bandcampLinkFor(t, undefined, blank), null)
 })

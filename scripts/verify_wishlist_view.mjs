@@ -997,6 +997,40 @@ async function phaseQueue() {
       "the release cover",
     );
     check(art, "Now Playing shows the wishlist release's cover");
+
+    // KAMP-828: the art's menu copies the release's own Bandcamp page. The
+    // clipboard is stubbed so the check reads what was written, not the OS.
+    await cdp.evaluate(
+      "navigator.clipboard.writeText = async (t) => { window.__kampCopied = t }; true",
+    );
+    await rightClick(cdp, `${PANE} .now-playing-art`);
+    const menuShown = await waitFor(
+      cdp,
+      "!!document.querySelector('.track-context-menu')",
+      "the Now Playing menu",
+    );
+    check(
+      menuShown && (await menuItems(cdp)).includes("Copy Bandcamp link"),
+      "right-clicking a wishlist track's art offers Copy Bandcamp link",
+    );
+    await clickMenuItem(cdp, "Copy Bandcamp link");
+    const want = (await api("/api/v1/wishlist")).body.items.find(
+      (i) => i.tralbum_id === "1000001" && i.tralbum_type === "a",
+    );
+    const copied = await cdp.evaluate("window.__kampCopied ?? null");
+    const toast = await cdp.evaluate(
+      "document.querySelector('.flash-toast')?.textContent ?? null",
+    );
+    check(
+      !!want?.item_url && copied === want.item_url,
+      "it copies the release's Bandcamp page",
+      `copied=${copied} want=${want?.item_url}`,
+    );
+    check(
+      toast === `Copied link to ${want?.item_title}`,
+      "the toast names the release",
+      String(toast),
+    );
   } finally {
     await stopElectron(cdp);
     await stopServer();

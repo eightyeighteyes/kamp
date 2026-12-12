@@ -6245,8 +6245,11 @@ class LibraryIndex:
         if not stale:
             return 0
         marks = ",".join("?" * len(stale))
+        # The cached link goes too (KAMP-804 lifecycle): a kept track must not
+        # play off a link for a record the user no longer has on the wishlist.
         self._conn.execute(
-            f"UPDATE track_sources SET is_available = 0"
+            f"UPDATE track_sources SET is_available = 0, stream_url = NULL,"
+            f" stream_url_expires_at = NULL"
             f" WHERE provider = ? AND track_id IN ({marks})",
             (WISHLIST_PROVIDER, *stale),
         )

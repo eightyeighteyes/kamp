@@ -4757,11 +4757,25 @@ def create_app(
         else:
             engine.preload_next(queue.peek_next())
 
-    @app.post("/api/v1/player/queue/add")
-    def queue_add(req: AddToQueueRequest) -> dict[str, Any]:
-        track = index.get_track_by_id(req.id)
+    def _queueable_track(track_id: int) -> Track:
+        """The track a single-track queue request names, or a 404/409.
+
+        Unavailable tracks are refused (KAMP-811), the rule the album
+        endpoints already apply by filtering: a pre-order track, or a wishlist
+        track retired when its release left the wishlist (kept, dimmed, in a
+        playlist whose menu still offers Add to Queue). One helper for the
+        three endpoints so they can't drift (KAMP-554).
+        """
+        track = index.get_track_by_id(track_id)
         if track is None:
             raise HTTPException(status_code=404, detail="Track not found")
+        if not track.is_available:
+            raise HTTPException(status_code=409, detail="unavailable")
+        return track
+
+    @app.post("/api/v1/player/queue/add")
+    def queue_add(req: AddToQueueRequest) -> dict[str, Any]:
+        track = _queueable_track(req.id)
         was_stopped = queue.current() is None
         queue.add_to_queue(track)
         _play_if_was_stopped(was_stopped)
@@ -4769,9 +4783,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/play-next")
     def queue_play_next(req: AddToQueueRequest) -> dict[str, Any]:
-        track = index.get_track_by_id(req.id)
-        if track is None:
-            raise HTTPException(status_code=404, detail="Track not found")
+        track = _queueable_track(req.id)
         was_stopped = queue.current() is None
         queue.play_next(track)
         _play_if_was_stopped(was_stopped)
@@ -4779,9 +4791,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/insert")
     def queue_insert(req: InsertQueueRequest) -> dict[str, Any]:
-        track = index.get_track_by_id(req.id)
-        if track is None:
-            raise HTTPException(status_code=404, detail="Track not found")
+        track = _queueable_track(req.id)
         was_stopped = queue.current() is None
         queue.insert_at(track, req.index)
         _play_if_was_stopped(was_stopped)

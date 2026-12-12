@@ -209,6 +209,9 @@ class TestRetireOnPrune:
         assert self._available(index, loose) is None  # deleted
         assert self._available(index, played) is False  # kept, dimmed
         assert self._available(index, listed) is False
+        # KAMP-811: a kept track loses its cached link too.
+        kept = index.get_track_by_id(played)
+        assert kept is not None and kept.stream_url is None
 
     def test_a_queued_track_stays(self, index: LibraryIndex) -> None:
         queued, _, _ = self._release(index, "71")

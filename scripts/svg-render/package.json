@@ -1,0 +1,9 @@
+{
+  "name": "kamp-svg-render",
+  "private": true,
+  "description": "Renders the app icon and DMG artwork from their SVG sources without Homebrew's librsvg (KAMP-831).",
+  "type": "module",
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2"
+  }
+}

@@ -1330,6 +1330,10 @@ def create_app(
     # it needs Candidate and a provider session, and kamp_core cannot import
     # kamp_daemon.
     wishlist_write: Callable[[dict[str, Any], bool], str] | None = None,
+    # (tralbum_id, tralbum_type) -> the album page's track list as a plain dict
+    # (KAMP-808). Injected for the same reason as wishlist_write: the fetch
+    # needs a provider session, and kamp_core cannot import kamp_daemon.
+    wishlist_tracks: Callable[[str, str], dict[str, Any]] | None = None,
     on_allowlist_changed: Callable[[], None] | None = None,
     get_default_allowlist: Callable[[], list[str]] | None = None,
     dl_queue: _queue.Queue[str] | None = None,
@@ -5256,6 +5260,7 @@ def create_app(
         index=index,
         broadcast=_broadcast,
         art_cache_dir=art_cache_dir,
+        tracks=wishlist_tracks,
     )
 
     return app

@@ -293,6 +293,15 @@ _SCHEMA_VERSION = 65
 #: drop the rows and the freshness marker together — see its docstring.
 _WISHLIST_WALKED_AT = "bandcamp.wishlist_walked_at"
 
+# A wishlist row the user has since bought is not shown (KAMP-806), and is not
+# fetched either (KAMP-808). One clause, on alias `w`, so the grid and the
+# album page can't disagree about which rows are still wishlist. The `<> ''`
+# guard is there because real collection rows can carry an empty tralbum_id.
+_WISHLIST_NOT_OWNED = """NOT EXISTS (
+    SELECT 1 FROM bandcamp_collection c
+    WHERE c.tralbum_id = w.tralbum_id AND c.tralbum_id <> ''
+)"""
+
 #: Settings key recording that the one-off credential residue scrub has run
 #: (KAMP-748). Versioned so a future change of mechanism can re-run it on
 #: installs that already completed this one.
@@ -5907,6 +5916,27 @@ class LibraryIndex:
         )
         self._conn.commit()
 
+    def wishlist_item(
+        self, tralbum_id: str, tralbum_type: str
+    ) -> dict[str, Any] | None:
+        """One wishlist row by its (id, type) pair, or None (KAMP-808).
+
+        None also for a release the user has since bought, by the same filter
+        the grid applies, so an album page can never outlive its purchase.
+        Includes ``walked_at``: a row no walk has stamped carries a scraped URL
+        at most (KAMP-806/813).
+        """
+        row = self._conn.execute(
+            f"""
+            SELECT tralbum_id, tralbum_type, band_name, item_title, item_url,
+                   item_art_id, added, walked_at
+            FROM bandcamp_wishlist w
+            WHERE tralbum_id = ? AND tralbum_type = ? AND {_WISHLIST_NOT_OWNED}
+            """,  # noqa: S608 - a constant, not input
+            (tralbum_id, tralbum_type),
+        ).fetchone()
+        return None if row is None else dict(row)
+
     def wishlist_art_id(self, tralbum_id: str, tralbum_type: str) -> str | None:
         """The stored CDN art id for one wishlist row, or None if there is no row."""
         row = self._conn.execute(
@@ -5936,15 +5966,12 @@ class LibraryIndex:
         """
         import email.utils
 
-        rows = self._conn.execute("""
+        rows = self._conn.execute(f"""
             SELECT tralbum_id, tralbum_type, band_name, item_title, item_url,
                    item_art_id, added
             FROM bandcamp_wishlist w
-            WHERE NOT EXISTS (
-                SELECT 1 FROM bandcamp_collection c
-                WHERE c.tralbum_id = w.tralbum_id AND c.tralbum_id <> ''
-            )
-            """).fetchall()
+            WHERE {_WISHLIST_NOT_OWNED}
+            """).fetchall()  # noqa: S608 - a constant, not input
         items: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)

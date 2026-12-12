@@ -80,3 +80,72 @@
   color: var(--text-dim);
   font-size: 15px;
 }
+
+/* KAMP-808: the [Buy] pill, the track list and its states. */
+.wishlist-album__buy {
+  align-self: flex-start;
+  margin-top: 10px;
+  padding: 5px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.wishlist-album__buy:hover {
+  filter: brightness(1.1);
+}
+
+/* The list is read-only until KAMP-809: no pointer, no hover fill. */
+.wishlist-tracks {
+  padding: 0;
+}
+
+.wishlist-tracks .track-row {
+  cursor: default;
+}
+
+.wishlist-tracks .track-row:hover {
+  background: none;
+}
+
+/* A label, not colour alone, says why a row can't play. */
+.wishlist-track__status {
+  flex: none;
+  margin-left: 8px;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.wishlist-album__note,
+.wishlist-album__refusal {
+  color: var(--text-dim);
+  padding: 24px 0;
+}
+
+.wishlist-album__refusal {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.wishlist-album__retry {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 4px 10px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.wishlist-album__retry:disabled {
+  cursor: default;
+  opacity: 0.5;
+}

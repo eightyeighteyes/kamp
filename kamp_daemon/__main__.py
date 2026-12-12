@@ -844,6 +844,7 @@ def _cmd_daemon(
     from .track_end import make_queue_advance, make_scrobble_on_end
     from .wishlist import (
         PostSyncWishlistRefresh,
+        WishlistTracklists,
         WishlistWalker,
         mark_wishlisted_crate_items,
         write_wishlist,
@@ -1477,6 +1478,11 @@ def _cmd_daemon(
     # never sit on the crate path, and why the walk reports completeness.
     _wishlist_walker = WishlistWalker(index)
 
+    # KAMP-808: a wishlist album's track list, fetched when its page opens.
+    # _discovery_source is the factory, not a source: it rebuilds the session
+    # per fetch, so a login or logout is picked up without a restart.
+    _wishlist_tracklists = WishlistTracklists(index, _discovery_source)
+
     # Bandcamp username comes only from the session (set after Electron login flow).
     # KAMP-746: sessions saved before the cookie allowlist carry trackers and
     # other non-auth cookies; drop them on the read startup makes anyway rather
@@ -1571,6 +1577,9 @@ def _cmd_daemon(
         on_genre_backfill_cancel=_on_genre_backfill_cancel,
         on_crate_build_start=_on_crate_build_start,
         wishlist_write=_on_wishlist_write,
+        wishlist_tracks=lambda tid, ttype: _wishlist_tracklists.get(
+            tid, ttype
+        ).to_dict(),
         preview_player=preview_player,
         on_allowlist_changed=_on_allowlist_changed,
         get_default_allowlist=_genre_sources.default_allowlist_names,

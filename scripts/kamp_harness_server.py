@@ -41,10 +41,11 @@ import os
 import secrets
 import socket
 import sys
+import threading
 import time
 from email.utils import formatdate
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 # Run as a plain script, so put the repo root on the path.
@@ -111,6 +112,151 @@ def _seed_wishlist(index: Any, n: int) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# A fake Bandcamp for the album page (KAMP-808)
+# ---------------------------------------------------------------------------
+
+#: Seeded rows with pages of their own, so the harness can find them.
+CUSTOM_WALKED = ("1900001", "https://music.harness-custom.com/album/walked")
+CUSTOM_UNWALKED = ("1900002", "https://music.harness-unwalked.com/album/x")
+
+
+def _tralbum_html(tracks: list[dict[str, Any]], item_type: str = "album") -> str:
+    import html as html_lib
+    import json as json_lib
+
+    blob = {"item_type": item_type, "trackinfo": tracks}
+    return f'<div data-tralbum="{html_lib.escape(json_lib.dumps(blob), quote=True)}">'
+
+
+def _stream(n: int) -> dict[str, str]:
+    # A far-future ts keeps the cache's stream-expiry cap out of the way.
+    return {"mp3-128": f"https://t4.bcbits.com/stream/h/mp3-128/{n}?ts=4102444800"}
+
+
+class FakeClock:
+    """The governor's clock, advanced by a harness route, so a 429 earned in
+    one check never leaves a real cooldown behind for the next."""
+
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def now(self) -> float:
+        return self.t
+
+    def wait(self, timeout: float) -> bool:
+        self.t += timeout
+        return False
+
+
+class FakeResponse:
+    def __init__(self, text: str, status_code: int) -> None:
+        self.text = text
+        self.status_code = status_code
+
+
+class FakeBandcamp:
+    """Answers album-page GETs from canned pages and counts them.
+
+    A plain object with ``.get``, never a ``requests.Session``: the server
+    patches ``requests.Session.request`` to refuse every outbound call, and
+    this must stay the only thing that "reaches" Bandcamp.
+    """
+
+    def __init__(self) -> None:
+        self.pages: dict[str, str] = {}
+        self.requests: list[str] = []
+        self.rate_limited = False
+        self._lock = threading.Lock()
+
+    def get(self, url: str, timeout: int = 30) -> FakeResponse:
+        with self._lock:
+            self.requests.append(url)
+        if self.rate_limited:
+            return FakeResponse("", 429)
+        # Any seeded row without a page of its own gets a plain two-track page.
+        body = self.pages.get(url) or _tralbum_html(
+            [
+                {
+                    "track_num": 1,
+                    "title": "Side A",
+                    "duration": 201.0,
+                    "file": _stream(1),
+                },
+                {
+                    "track_num": 2,
+                    "title": "Side B",
+                    "duration": 187.0,
+                    "file": _stream(2),
+                },
+            ]
+        )
+        return FakeResponse(body, 200)
+
+
+def _register_pages(bc: FakeBandcamp) -> None:
+    """Pages that exercise every track status and numbering rule. In memory,
+    so registered on every start, restarts included."""
+    bc.pages["https://harness-artist-0.bandcamp.com/album/r0"] = _tralbum_html(
+        [
+            {"track_num": 1, "title": "Plays", "duration": 200.0, "file": _stream(1)},
+            {
+                "track_num": 2,
+                "title": "Artist Turned Off",
+                "duration": 180.0,
+                "file": None,
+                "streaming": None,
+                "unreleased_track": False,
+            },
+            {
+                "track_num": 3,
+                "title": "Coming Soon",
+                "file": None,
+                "unreleased_track": True,
+            },
+        ]
+    )
+    bc.pages["https://harness-artist-1.bandcamp.com/album/r1"] = _tralbum_html(
+        [
+            {"track_num": None, "title": f"Unnumbered {i}", "file": _stream(i)}
+            for i in range(1, 4)
+        ]
+    )
+    bc.pages["https://harness-artist-24.bandcamp.com/album/r24"] = _tralbum_html(
+        [{"track_num": None, "title": "The Single", "file": _stream(1)}],
+        item_type="track",
+    )
+    bc.pages[CUSTOM_WALKED[1]] = _tralbum_html(
+        [{"track_num": 1, "title": "From A Custom Domain", "file": _stream(1)}]
+    )
+
+
+def _seed_custom_rows(index: Any) -> None:
+    """Two custom-domain rows: one a walk stamped (trusted), one it didn't."""
+    newest = formatdate(time.time() + 3600, usegmt=True)
+    index.upsert_wishlist_items(
+        [
+            {
+                "tralbum_id": CUSTOM_WALKED[0],
+                "tralbum_type": "a",
+                "band_name": "Custom Domain Artist",
+                "item_title": "Walked Custom Record",
+                "item_url": CUSTOM_WALKED[1],
+                "added": newest,
+            }
+        ],
+        walked_at=time.time(),
+    )
+    # No walk has seen this one: it carries a URL nobody authenticated.
+    index.add_wishlist_item(
+        CUSTOM_UNWALKED[0],
+        "a",
+        band_name="Unwalked Artist",
+        item_title="Unwalked Custom Record",
+        item_url=CUSTOM_UNWALKED[1],
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--home", type=Path, required=True)
@@ -159,11 +305,32 @@ def main() -> int:
     from kamp_core.playback import PlaybackQueue, PlaybackState
     from kamp_core.server import create_app
 
+    from kamp_daemon.bandcamp_ratelimit import BandcampGovernor
+    from kamp_daemon.discovery_sources import BandcampDiscoverySource
+    from kamp_daemon.wishlist import WishlistTracklists
+
     db_path = state / "library.db"
     fresh = not db_path.exists()
     index = LibraryIndex(db_path)
+    bandcamp = FakeBandcamp()
+    _register_pages(bandcamp)
     if fresh and args.seed_wishlist:
         _seed_wishlist(index, args.seed_wishlist)
+        _seed_custom_rows(index)
+
+    # KAMP-808: the real WishlistTracklists over the real discovery source and
+    # parser. Only the session is fake, and the governor's clock.
+    gov_clock = FakeClock()
+    governor = BandcampGovernor(clock=gov_clock)
+
+    def _source() -> Any:
+        if args.disconnected:
+            return None
+        # cast: FakeBandcamp is deliberately not a requests.Session (that class
+        # is patched to refuse everything); it only has the .get the source uses.
+        return BandcampDiscoverySource(cast(Any, bandcamp), governor=governor)
+
+    tracklists = WishlistTracklists(index, _source)
 
     token_file = state / ".token"
     if not token_file.exists():
@@ -196,15 +363,24 @@ def main() -> int:
         },
         art_cache_dir=state / "art_cache",
         auth_token=token,
+        wishlist_tracks=lambda tid, ttype: tracklists.get(tid, ttype).to_dict(),
     )
 
-    control: dict[str, float] = {"config_delay": 0.0}
+    control: dict[str, float] = {"config_delay": 0.0, "tracks_hits": 0}
 
     @app.middleware("http")
     async def _delay_config(request: Request, call_next: Any) -> Any:
         if request.url.path == "/api/v1/config" and control["config_delay"] > 0:
             await asyncio.sleep(control["config_delay"])
+        # Renderer-side reuse is invisible in Bandcamp request counts (the
+        # daemon caches too), so count the renderer's own calls here.
+        if request.url.path == "/api/v1/wishlist/tracks":
+            control["tracks_hits"] += 1
         return await call_next(request)
+
+    @app.post("/__harness/tracks-hits")
+    def _tracks_hits() -> dict[str, Any]:
+        return {"count": int(control["tracks_hits"])}
 
     def _publish() -> None:
         app.state.wishlist_publish()
@@ -229,6 +405,36 @@ def main() -> int:
     @app.post("/__harness/wishlist/clear")
     def _clear() -> dict[str, Any]:
         index.clear_wishlist()
+        _publish()
+        return {"ok": True}
+
+    @app.post("/__harness/bandcamp/requests")
+    def _bc_requests(body: dict[str, Any]) -> dict[str, Any]:
+        """Album-page GETs so far, optionally only those for one URL."""
+        url = body.get("url")
+        hits = [u for u in bandcamp.requests if url is None or u == url]
+        return {"count": len(hits)}
+
+    @app.post("/__harness/bandcamp/rate-limit")
+    def _bc_rate_limit(body: dict[str, Any]) -> dict[str, Any]:
+        bandcamp.rate_limited = bool(body.get("on"))
+        return {"rate_limited": bandcamp.rate_limited}
+
+    @app.post("/__harness/governor/advance")
+    def _gov_advance(body: dict[str, Any]) -> dict[str, Any]:
+        gov_clock.t += float(body.get("seconds") or 0)
+        return {"blocked_for": governor.blocked_for("album_page")}
+
+    @app.post("/__harness/buy")
+    def _buy(body: dict[str, Any]) -> dict[str, Any]:
+        """Record a purchase the way the sync does, then push the snapshot."""
+        tid = str(body["tralbum_id"])
+        index.upsert_collection_item(
+            f"9{tid}",
+            mode="remote",
+            tralbum_id=tid,
+            album_url="https://x.bandcamp.com/a",
+        )
         _publish()
         return {"ok": True}
 

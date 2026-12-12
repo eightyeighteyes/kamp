@@ -36,7 +36,15 @@ import time as _time
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Protocol
 from urllib.parse import urlparse
 
-from kamp_core.proxy_hosts import ART_HOSTS, host_allowed
+from dataclasses import dataclass
+
+from kamp_core.proxy_hosts import (
+    ALLOWED_PROXY_HOSTS,
+    ART_HOSTS,
+    host_allowed,
+    proxy_host_allowed,
+    strict_https_host,
+)
 
 from .bandcamp_ratelimit import BandcampGovernor, get_governor
 from .discovery import FANCOLLECTION
@@ -44,7 +52,7 @@ from .discovery import FANCOLLECTION
 if TYPE_CHECKING:  # pragma: no cover - types only
     from kamp_core.library import LibraryIndex
 
-    from .bandcamp import _AnySession
+    from .bandcamp import AlbumTrack, _AnySession
 
 logger = logging.getLogger(__name__)
 
@@ -591,3 +599,168 @@ class PostSyncWishlistRefresh:
             self._run()
         except Exception:  # noqa: BLE001 - a background nicety must not die loud
             logger.warning("wishlist: post-sync walk failed", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# The album page's track list (KAMP-808)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TracklistResult:
+    """What opening a wishlist album page produced, as a machine status.
+
+    ``status`` is one of ``ok``, ``not_found`` (no such row, or the user has
+    since bought it), ``no_link`` (a Crate add before its first walk),
+    ``host_blocked``, ``not_connected``, ``rate_limited`` (``retry_after`` says
+    when to try again) or ``unavailable`` (``reason`` says why). The daemon
+    returns words like these; the renderer writes the sentences.
+    """
+
+    status: str
+    tracks: "tuple[AlbumTrack, ...]" = ()
+    item_url: str = ""
+    retry_after: float = 0.0
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """The plain-dict form ``kamp_core.wishlist_api`` takes.
+
+        No ``stream_url``: those are signed CDN URLs for the playback resolver
+        alone (KAMP-809), and the endpoint is the renderer's.
+        """
+        return {
+            "status": self.status,
+            "item_url": self.item_url,
+            "retry_after": self.retry_after,
+            "reason": self.reason,
+            "tracks": [
+                {
+                    "track_num": t.track_num,
+                    "title": t.title,
+                    "duration": t.duration,
+                    "status": t.status,
+                }
+                for t in self.tracks
+            ],
+        }
+
+
+class WishlistTracklists:
+    """Fetch and cache wishlist album track lists, one page per open.
+
+    Never for the whole wishlist: one album page per open, through the
+    discovery source's cooldown-aware ``album_tracklist``. The order of work is
+    load-bearing:
+
+    1. **The row first, then the cache.** A release the user has bought, or a
+       row a walk pruned, is ``not_found`` even with a warm cache, so a page
+       can't outlive its purchase.
+    2. **The host policy** is the relay validator's (KAMP-638/813): Bandcamp's
+       own hosts, or the exact custom domain of a *walked* row. On macOS dev
+       requests go direct, not through the relay, so this is the only gate.
+    3. **The cache** is keyed on the URL too, since a walk can change it. It
+       holds successes only, for an hour or until the earliest stream URL on
+       the page expires, whichever is sooner: KAMP-809 plays from these.
+    4. **One request per key at a time.** A double mount or a quick reopen
+       waits on the request already out and shares its result.
+
+    The source factory is called per fetch, so a login or logout is picked up
+    without a restart; a source built once would hold a dead session.
+    """
+
+    TTL_SECONDS = 3600.0
+    MAX_ENTRIES = 64
+
+    def __init__(
+        self,
+        index: "LibraryIndex",
+        source_factory: Callable[[], Any],
+        *,
+        now: Callable[[], float] = _time.time,
+    ) -> None:
+        self._index = index
+        self._source_factory = source_factory
+        self._now = now
+        self._lock = threading.Lock()
+        # Insertion-ordered: the first key is the oldest, evicted first.
+        self._cache: dict[tuple[str, str, str], tuple[float, TracklistResult]] = {}
+        self._inflight: dict[tuple[str, str, str], _InFlight] = {}
+
+    def _url_allowed(self, url: str) -> bool:
+        host = strict_https_host(url)
+        return host is not None and proxy_host_allowed(
+            host, ALLOWED_PROXY_HOSTS, self._index.wishlist_album_hosts()
+        )
+
+    def get(self, tralbum_id: str, tralbum_type: str) -> TracklistResult:
+        row = self._index.wishlist_item(tralbum_id, tralbum_type)
+        if row is None:
+            return TracklistResult("not_found")
+        url = str(row.get("item_url") or "")
+        if not url:
+            return TracklistResult("no_link")
+        if not self._url_allowed(url):
+            logger.warning("wishlist: album page host refused for %.200r", url)
+            return TracklistResult("host_blocked", item_url=url)
+
+        key = (tralbum_id, tralbum_type, url)
+        with self._lock:
+            hit = self._cache.get(key)
+            if hit is not None and hit[0] > self._now():
+                return hit[1]
+            waiter = self._inflight.get(key)
+            if waiter is None:
+                leader = _InFlight()
+                self._inflight[key] = leader
+        if waiter is not None:
+            waiter.done.wait(60)
+            return waiter.result or TracklistResult("unavailable", item_url=url)
+
+        result = self._fetch(url)
+        with self._lock:
+            if result.status == "ok":
+                self._store(key, result)
+            leader.result = result
+            del self._inflight[key]
+        leader.done.set()
+        return result
+
+    def _fetch(self, url: str) -> TracklistResult:
+        from .discovery_sources import RateLimitedError, TracklistUnavailable
+
+        source = self._source_factory()
+        if source is None:
+            return TracklistResult("not_connected", item_url=url)
+        try:
+            tracks = source.album_tracklist(url, url_allowed=self._url_allowed)
+        except RateLimitedError as exc:
+            return TracklistResult(
+                "rate_limited", item_url=url, retry_after=exc.retry_after
+            )
+        except TracklistUnavailable as exc:
+            return TracklistResult("unavailable", item_url=url, reason=exc.reason)
+        except Exception:  # noqa: BLE001 - one page, never the daemon
+            logger.warning("wishlist: album page fetch failed", exc_info=True)
+            return TracklistResult("unavailable", item_url=url, reason="error")
+        return TracklistResult("ok", tracks=tuple(tracks), item_url=url)
+
+    def _store(self, key: tuple[str, str, str], result: TracklistResult) -> None:
+        from .bandcamp import stream_url_expiry
+
+        expires = self._now() + self.TTL_SECONDS
+        for track in result.tracks:
+            if track.stream_url:
+                expires = min(expires, stream_url_expiry(track.stream_url))
+        self._cache.pop(key, None)
+        self._cache[key] = (expires, result)
+        while len(self._cache) > self.MAX_ENTRIES:
+            del self._cache[next(iter(self._cache))]
+
+
+class _InFlight:
+    """One fetch in progress: followers wait on ``done`` and read ``result``."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: TracklistResult | None = None

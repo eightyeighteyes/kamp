@@ -61,7 +61,7 @@ from .discovery_criteria import (
 if TYPE_CHECKING:  # pragma: no cover - types only
     from collections.abc import Callable, MutableMapping
 
-    from .bandcamp import _AnySession
+    from .bandcamp import AlbumTrack, _AnySession
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +196,28 @@ def _preview_unavailable(reason: str, url: str) -> None:
 
 
 class RateLimitedError(RuntimeError):
-    """Raised internally when the origin rate-limits us mid-gather."""
+    """Raised internally when the origin rate-limits us mid-gather.
+
+    ``retry_after`` is the seconds left on the governor's cooldown for the
+    class that refused us, or 0 when unknown. The wishlist album page shows it
+    as a countdown rather than letting the user hammer the endpoint.
+    """
+
+    def __init__(self, message: str = "", *, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class TracklistUnavailable(RuntimeError):
+    """An album page could not give a track list, for a machine ``reason``.
+
+    Reasons: ``host_blocked``, ``fetch_failed``, ``http_<status>``,
+    ``no_tralbum`` -- the same words ``_preview_unavailable`` logs.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class BandcampDiscoverySource(DiscoverySource):
@@ -890,53 +911,31 @@ class BandcampDiscoverySource(DiscoverySource):
         makes the *crate builder* back off -- the cost lands on the background
         work rather than on the click.
         """
-        from .bandcamp import parse_tralbum, stream_url_expiry
+        from .bandcamp import parse_tracklist, stream_url_expiry
 
         # item_url is remote data read back out of discovery_items, so it gets
         # the same host check the art proxy applies (KAMP-649). A Bandcamp Pro
         # custom domain also lands here, and is unfetchable in packaged builds.
-        if not _is_fetchable(candidate.item_url):
-            _preview_unavailable("host_blocked", candidate.item_url)
-            return []
-
         try:
-            resp = self._session.get(candidate.item_url, timeout=30)
-        except Exception:  # noqa: BLE001 - a failed preview is not an error state
-            _preview_unavailable("fetch_failed", candidate.item_url)
+            tralbum = self._fetch_tralbum(candidate.item_url, _is_fetchable)
+        except TracklistUnavailable as exc:
+            _preview_unavailable(exc.reason, candidate.item_url)
             return []
 
-        status = resp.status_code
-        if status == 429:
-            self._governor.report_429("album_page")
-            raise RateLimitedError(f"429 from {candidate.item_url}")
-        if status != 200:
-            _preview_unavailable(f"http_{status}", candidate.item_url)
-            return []
-        self._governor.report_ok("album_page")
-
-        tralbum = parse_tralbum(resp.text)
-        if not tralbum:
-            _preview_unavailable("no_tralbum", candidate.item_url)
-            return []
-
-        # A standalone single-track page exposes its lone track with
-        # track_num=None; it is #1 everywhere else in kamp, so match that here.
-        is_single = tralbum.get("item_type") == "track"
-        out: list[PreviewStream] = []
-        for track in tralbum.get("trackinfo") or []:
-            files = track.get("file") or {}
-            url = files.get("mp3-128") or files.get("mp3-v0")
-            if not url:
-                continue  # unreleased / pre-order tracks carry no stream
-            out.append(
-                PreviewStream(
-                    url=url,
-                    track_num=int(track.get("track_num") or (1 if is_single else 1)),
-                    title=track.get("title") or "",
-                    duration=float(track.get("duration") or 0.0),
-                    expires_at=stream_url_expiry(url),
-                )
+        # parse_tracklist is the one definition of a playable track (KAMP-808),
+        # shared with the wishlist album page. A preview only wants the ones
+        # with a stream; unreleased and not-streamable tracks are skipped.
+        out = [
+            PreviewStream(
+                url=track.stream_url,
+                track_num=track.track_num,
+                title=track.title,
+                duration=track.duration,
+                expires_at=stream_url_expiry(track.stream_url),
             )
+            for track in parse_tracklist(tralbum)
+            if track.stream_url
+        ]
         if not out:
             # The cause KAMP-670's gather-time filter is meant to pre-empt. If
             # this still appears after that shipped, the surface did not tell us
@@ -944,6 +943,61 @@ class BandcampDiscoverySource(DiscoverySource):
             # not read -- and THAT is the interesting case.
             _preview_unavailable("no_streams", candidate.item_url)
         return out
+
+    def _fetch_tralbum(
+        self, url: str, url_allowed: Callable[[str], bool]
+    ) -> dict[str, Any]:
+        """Fetch *url* and return its ``data-tralbum`` blob.
+
+        Shared by the Crate preview and the wishlist album page, so both read a
+        page the same way. The host policy is the caller's: the preview admits
+        only Bandcamp's hosts, the wishlist also admits the custom domains of
+        walked wishlist rows (KAMP-813).
+
+        Never waits on the governor (see :meth:`preview_tracks`); outcomes are
+        reported so background work backs off. Raises ``RateLimitedError`` on a
+        429, and ``TracklistUnavailable`` with a reason for anything else.
+        """
+        from .bandcamp import parse_tralbum
+
+        if not url_allowed(url):
+            raise TracklistUnavailable("host_blocked")
+        try:
+            resp = self._session.get(url, timeout=30)
+        except Exception as exc:  # noqa: BLE001 - one page, not an error state
+            raise TracklistUnavailable("fetch_failed") from exc
+
+        status = resp.status_code
+        if status == 429:
+            retry_after = self._governor.report_429(ALBUM_PAGE)
+            raise RateLimitedError(f"429 from {url}", retry_after=retry_after)
+        if status != 200:
+            raise TracklistUnavailable(f"http_{status}")
+        self._governor.report_ok(ALBUM_PAGE)
+
+        tralbum = parse_tralbum(resp.text)
+        if not tralbum:
+            raise TracklistUnavailable("no_tralbum")
+        return tralbum
+
+    def album_tracklist(
+        self, url: str, *, url_allowed: Callable[[str], bool]
+    ) -> "list[AlbumTrack]":
+        """Every track on the album page at *url*, playable or not (KAMP-808).
+
+        Unlike the preview, this **refuses during a cooldown** instead of
+        fetching through it, the way the wishlist write does. A wishlist page
+        open is a browse, not a play: nobody is waiting on audio, and fetching
+        through a cooldown would either escalate the shared album_page ladder
+        (another 429) or clear it under the background work that earned it (a
+        200 resets the strikes). The caller shows ``retry_after`` instead.
+        """
+        from .bandcamp import parse_tracklist
+
+        blocked = self._governor.blocked_for(ALBUM_PAGE)
+        if blocked > 0:
+            raise RateLimitedError("album_page is cooling down", retry_after=blocked)
+        return parse_tracklist(self._fetch_tralbum(url, url_allowed))
 
     # ------------------------------------------------------------------
     # Wishlist write (KAMP-653)

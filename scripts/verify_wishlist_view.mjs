@@ -26,6 +26,10 @@ const PY = join(REPO, ".venv", "bin", "python");
 const API = "http://127.0.0.1:47483";
 const CDP_PORT = 9222;
 const SEED = 800;
+// The server seeds SEED rows plus two custom-domain rows (KAMP-808), minus
+// one the user already owns. The album phase buys one more before the grid.
+let bought = 0;
+const expectedVisible = () => SEED + 2 - 1 - bought;
 
 const args = process.argv.slice(2);
 const flag = (n) => {
@@ -37,7 +41,9 @@ if (!scratchArg) throw new Error("--scratch is required");
 const SCRATCH = resolve(scratchArg);
 const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
-const ONLY = (flag("--only") ?? "grid,restart,race,disconnected").split(",");
+const ONLY = (flag("--only") ?? "album,grid,restart,race,disconnected").split(
+  ",",
+);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;
@@ -398,9 +404,9 @@ async function phaseGrid() {
     const domKeys = await cardKeys(cdp);
     check(
       domKeys.length === expectedOrder.length &&
-        expectedOrder.length === SEED - 1,
+        expectedOrder.length === expectedVisible(),
       "one card per wishlist row, owned item excluded",
-      `dom=${domKeys.length} api=${expectedOrder.length} seeded=${SEED}`,
+      `dom=${domKeys.length} api=${expectedOrder.length} expected=${expectedVisible()}`,
     );
     check(
       JSON.stringify(domKeys) === JSON.stringify(expectedOrder),
@@ -546,6 +552,274 @@ async function phaseGrid() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// KAMP-808: the album page
+// ---------------------------------------------------------------------------
+
+const R = (i) => `https://harness-artist-${i}.bandcamp.com/album/r${i}`;
+const CUSTOM_WALKED_URL = "https://music.harness-custom.com/album/walked";
+const CUSTOM_UNWALKED_URL = "https://music.harness-unwalked.com/album/x";
+
+const bcRequests = async (url) =>
+  (await harness("bandcamp/requests", url ? { url } : {})).body.count;
+const tracksHits = async () => (await harness("tracks-hits")).body.count;
+
+// Open one card by its (type, id) key, through the grid like a user. Proves
+// the page really changed before anything reads it.
+async function openCard(cdp, key) {
+  await clickTab(cdp, "Wishlist");
+  if (
+    await cdp.evaluate(
+      `!!document.querySelector('${PANE} .wishlist-album__back')`,
+    )
+  ) {
+    await cdp.evaluate(
+      `document.querySelector('${PANE} .wishlist-album__back').click(); true`,
+    );
+  }
+  await waitFor(
+    cdp,
+    `!!document.querySelector('${PANE} [data-wishlist-state]')`,
+    "the grid",
+  );
+  const clicked = await cdp.call(
+    (pane, k) => {
+      const card = [
+        ...document.querySelectorAll(`${pane} [data-wishlist-key]`),
+      ].find((c) => c.dataset.wishlistKey === k);
+      if (!card) return false;
+      card.click();
+      return true;
+    },
+    PANE,
+    key,
+  );
+  if (!clicked) return false;
+  // Polled through call(): the key goes in as an argument, never as source.
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const open = await cdp.call(
+      (pane) =>
+        document.querySelector(`${pane} [data-wishlist-open]`)?.dataset
+          .wishlistOpen ?? null,
+      PANE,
+    );
+    if (open === key) return true;
+    await sleep(200);
+  }
+  console.log(`      timed out waiting for the album page for ${key}`);
+  return false;
+}
+
+const trackRows = (cdp) =>
+  cdp.evaluate(
+    `[...document.querySelectorAll('${PANE} .wishlist-track')].map((r) => ({
+      num: r.querySelector('.track-row-num')?.textContent ?? '',
+      title: r.querySelector('.track-row-title')?.textContent ?? '',
+      status: r.dataset.trackStatus,
+      label: r.querySelector('.wishlist-track__status')?.textContent ?? null,
+    }))`,
+  );
+const tracksShown = (cdp) =>
+  waitFor(
+    cdp,
+    `!!document.querySelector('${PANE} [data-wishlist-tracks]')`,
+    "the track list",
+  );
+const refusalShown = (cdp) =>
+  cdp.evaluate(
+    `document.querySelector('${PANE} [data-wishlist-refusal]')?.dataset.wishlistRefusal ?? null`,
+  );
+
+async function phaseAlbum() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+
+    // 1-2. Statuses, labels, numbering.
+    check(await openCard(cdp, "a:1000000"), "a card opens its album page");
+    check(await tracksShown(cdp), "the album page shows a track list");
+    const r0 = await trackRows(cdp);
+    check(
+      JSON.stringify(r0.map((t) => [t.num, t.status, t.label])) ===
+        JSON.stringify([
+          ["1", "playable", null],
+          ["2", "not_streamable", "Not streamable"],
+          ["3", "unreleased", "Not released yet"],
+        ]),
+      "playable, not streamable and not released render distinctly, labelled",
+      JSON.stringify(r0),
+    );
+    check(
+      (await cdp.evaluate(
+        `document.querySelector('${PANE} .wishlist-album__buy')?.dataset.buyUrl ?? null`,
+      )) === R(0),
+      "[Buy] carries the vetted Bandcamp URL (the click itself is a manual check)",
+    );
+
+    // 3. One request, then reuse: the renderer holds the answer (endpoint
+    // hits) and the daemon caches it (Bandcamp requests).
+    const hitsBefore = await tracksHits();
+    check(await openCard(cdp, "a:1000000"), "the same album reopens");
+    await tracksShown(cdp);
+    await sleep(500);
+    check(
+      (await bcRequests(R(0))) === 1 && (await tracksHits()) === hitsBefore,
+      "a reopen costs no request: one Bandcamp fetch, no second renderer call",
+      `bandcamp=${await bcRequests(R(0))} hits=${await tracksHits()} before=${hitsBefore}`,
+    );
+    const apiA = (
+      await api("/api/v1/wishlist/tracks?tralbum_id=1000000&tralbum_type=a")
+    ).body;
+    const apiB = (
+      await api("/api/v1/wishlist/tracks?tralbum_id=1000000&tralbum_type=a")
+    ).body;
+    check(
+      (await bcRequests(R(0))) === 1 &&
+        apiA?.status === "ok" &&
+        apiB?.status === "ok",
+      "the daemon serves repeat calls from its cache",
+      `bandcamp=${await bcRequests(R(0))}`,
+    );
+    const raw = await (
+      await fetch(
+        `${API}/api/v1/wishlist/tracks?tralbum_id=1000000&tralbum_type=a`,
+        {
+          headers: { "X-Kamp-Token": token() },
+        },
+      )
+    ).text();
+    check(
+      !raw.includes("bcbits") && !raw.includes("mp3-128"),
+      "no stream URL reaches the renderer",
+    );
+
+    check(await openCard(cdp, "a:1000001"), "the unnumbered album opens");
+    await tracksShown(cdp);
+    check(
+      JSON.stringify((await trackRows(cdp)).map((t) => t.num)) ===
+        JSON.stringify(["1", "2", "3"]),
+      "missing track numbers fall back to position, distinct",
+    );
+    check(await openCard(cdp, "t:1000024"), "the single opens");
+    await tracksShown(cdp);
+    const single = await trackRows(cdp);
+    check(
+      single.length === 1 &&
+        single[0].num === "1" &&
+        single[0].title === "The Single",
+      "a single-track page is track 1",
+      JSON.stringify(single),
+    );
+
+    // 5. Custom domains: walked is trusted, unwalked is refused unfetched.
+    check(
+      await openCard(cdp, "a:1900001"),
+      "the walked custom-domain item opens",
+    );
+    check(
+      (await tracksShown(cdp)) && (await bcRequests(CUSTOM_WALKED_URL)) === 1,
+      "a walked custom domain is fetched",
+    );
+    check(
+      await openCard(cdp, "a:1900002"),
+      "the unwalked custom-domain item opens",
+    );
+    await waitFor(
+      cdp,
+      `!!document.querySelector('${PANE} [data-wishlist-refusal]')`,
+      "a refusal",
+    );
+    check(
+      (await refusalShown(cdp)) === "host_blocked" &&
+        (await bcRequests(CUSTOM_UNWALKED_URL)) === 0,
+      "an unwalked custom domain is refused with no request",
+      `refusal=${await refusalShown(cdp)}`,
+    );
+
+    // 4. Rate limit: one request, a countdown, no request during the cooldown.
+    await harness("bandcamp/rate-limit", { on: true });
+    check(await openCard(cdp, "a:1000002"), "a rate-limited album opens");
+    await waitFor(
+      cdp,
+      `!!document.querySelector('${PANE} [data-wishlist-refusal]')`,
+      "a refusal",
+    );
+    const retryIn = await cdp.evaluate(
+      `Number(document.querySelector('${PANE} .wishlist-album__retry')?.dataset.retryIn ?? -1)`,
+    );
+    check(
+      (await refusalShown(cdp)) === "rate_limited" &&
+        retryIn > 0 &&
+        (await cdp.evaluate(
+          `document.querySelector('${PANE} .wishlist-album__retry').disabled`,
+        )),
+      "a 429 shows the rate-limited state with a disabled countdown",
+      `retryIn=${retryIn}`,
+    );
+    check((await bcRequests(R(2))) === 1, "the 429 cost exactly one request");
+    const during = (
+      await api("/api/v1/wishlist/tracks?tralbum_id=1000003&tralbum_type=a")
+    ).body;
+    check(
+      during?.status === "rate_limited" && (await bcRequests(R(3))) === 0,
+      "during the cooldown, a request is refused without reaching Bandcamp",
+      `status=${during?.status} requests=${await bcRequests(R(3))}`,
+    );
+    // Cooldown over: the governor's clock moves; the page's clock is shifted
+    // forward by the same minute so the countdown ends now, not in 60 s.
+    await harness("bandcamp/rate-limit", { on: false });
+    await harness("governor/advance", { seconds: 61 });
+    await cdp.evaluate(
+      "(() => { const real = Date.now.bind(Date); Date.now = () => real() + 61000; return true })()",
+    );
+    const enabled = await waitFor(
+      cdp,
+      `document.querySelector('${PANE} .wishlist-album__retry')?.disabled === false`,
+      "the retry to enable",
+    );
+    await cdp.evaluate(
+      `document.querySelector('${PANE} .wishlist-album__retry').click(); true`,
+    );
+    check(
+      enabled && (await tracksShown(cdp)) && (await bcRequests(R(2))) === 2,
+      "after the cooldown, Try again loads the tracks",
+      `requests=${await bcRequests(R(2))}`,
+    );
+
+    // 6. A purchase: the item leaves the grid and the endpoint 404s, with no
+    // request, even though its track list is cached.
+    check(await openCard(cdp, "a:1000005"), "an album to buy opens");
+    await tracksShown(cdp);
+    const before = await bcRequests(R(5));
+    await harness("buy", { tralbum_id: "1000005" });
+    bought += 1;
+    const closed = await waitFor(
+      cdp,
+      `!document.querySelector('${PANE} [data-wishlist-open]')`,
+      "the page to close",
+    );
+    const after = await api(
+      "/api/v1/wishlist/tracks?tralbum_id=1000005&tralbum_type=a",
+    );
+    check(
+      closed && after.status === 404 && (await bcRequests(R(5))) === before,
+      "a bought album's page closes and its track list is 404 with no request",
+      `closed=${closed} status=${after.status}`,
+    );
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 async function phaseRestart() {
   // The DB persists in HOME; a fresh process reads ui.active_view from it.
   await startServer();
@@ -650,6 +924,8 @@ async function main() {
       throw new Error(`could not persist the wishlist view: HTTP ${r.status}`);
     await stopServer();
   };
+  // The album phase runs first: the grid phase ends by clearing every row.
+  if (ONLY.includes("album")) await phaseAlbum();
   if (ONLY.includes("grid") || ONLY.includes("placement-only"))
     await phaseGrid();
   if (ONLY.includes("restart")) {

@@ -106,3 +106,36 @@ export function decodeWishlistDrag(raw: string): WishlistDrag | null {
 // True when a track has a library album to match or navigate to. A wishlist or
 // untagged track has none, whatever its tags say.
 export const hasLibraryAlbum = (t: { album_id: number | null }): boolean => t.album_id != null
+
+export type BandcampLink = { url: string; name: string }
+type LinkAlbum = { album: string; album_url?: string | null }
+type LinkWishlistItem = {
+  tralbum_id: string
+  tralbum_type: string
+  item_title: string
+  item_url: string
+}
+
+// KAMP-828: where "Copy Bandcamp link" points for a track, and what the toast
+// calls it, or null for no menu.
+//   - A wishlist track: its release's own page, from the wishlist row. Never
+//     *album* even when one is passed: a library album sharing the names is not
+//     this release (KAMP-809). A track whose release has left the wishlist has
+//     no row, so no link.
+//   - Any other track: its library album's page, if it has one.
+// *album* is the caller's library album for the track (already resolved, so
+// the renderer's matching rule stays in one place).
+export function bandcampLinkFor(
+  track: SourcesTrack,
+  album: LinkAlbum | undefined,
+  wishlist: ReadonlyArray<LinkWishlistItem>
+): BandcampLink | null {
+  const ref = wishlistRefOf(track)
+  if (ref) {
+    const item = wishlist.find(
+      (i) => i.tralbum_id === ref.tralbum_id && i.tralbum_type === ref.tralbum_type
+    )
+    return item?.item_url ? { url: item.item_url, name: item.item_title } : null
+  }
+  return album?.album_url ? { url: album.album_url, name: album.album } : null
+}

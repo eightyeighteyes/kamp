@@ -220,6 +220,12 @@ The Library and Wishlist both swap their grid for an album page, so the grid unm
 - **The harness has no local library album** (the KAMP-818 note), so the Library's side of the shared hook is covered by typecheck only.
 - **Run a new `verify_wishlist_view.mjs` phase in the full driver, not just `--only`.** The phases share one scratch DB. KAMP-826's purchase phase bought `a:1000010`, which the remove phase right-clicks later. Run alone, every phase passed. Run in full, the remove phase failed and the grid count was off by one. Before picking a seeded row for a phase that buys or removes, grep the driver for its id.
 
+## A per-track "where does this go" rule is a shared helper — KAMP-828
+Now Playing's "Copy Bandcamp link" read only the library album's `album_url`, so a wishlist track (no album row, by design) had no menu at all. `bandcampLinkFor` (`shared/wishlistTrack.ts`) now answers the question for any track: the wishlist ref first (the release's `item_url` from the wishlist row), then the library album. It never falls back from a wishlist ref to a library album (KAMP-809).
+- **Check the wishlist ref before the library album, not after.** Taking the library album first would copy a same-named library album's link for a wishlist track.
+- **A context menu that renders nothing must not swallow the right-click.** Return before `preventDefault` when there is no target, as the handler already did.
+- **Stub `navigator.clipboard.writeText` over CDP and read back what it was given.** That checks the copied value, not just that a menu item exists, and it never touches the real clipboard.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

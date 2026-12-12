@@ -3,7 +3,7 @@ import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
 import { artUrl, trackArtUrl } from '../api/client'
-import { hasLibraryAlbum } from '../../../shared/wishlistTrack'
+import { bandcampLinkFor, hasLibraryAlbum } from '../../../shared/wishlistTrack'
 import { ContextMenu } from './ContextMenu'
 import { ShareIcon } from './TransportIcons'
 import { NowPlayingBackground } from './nowplaying/NowPlayingBackground'
@@ -30,6 +30,7 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
   const [menu, setMenu] = useState<{ x: number; y: number; trackId: number } | null>(null)
   const deferredOps = useStore((s) => s.deferredOps)
   const albums = useStore((s) => s.library.albums)
+  const wishlistItems = useStore((s) => s.wishlist.items)
   const showFlashToast = useStore((s) => s.showFlashToast)
   const artVisible = useStore((s) => s.nowPlayingArtVisible)
   const tooltip = useTooltip()
@@ -59,6 +60,10 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
     ? artUrl(currentAlbum.album_artist, currentAlbum.album)
     : trackArtUrl(current_track)
 
+  // KAMP-828: a wishlist track has no library album, so its link is its
+  // release's own page.
+  const link = bandcampLinkFor(current_track, currentAlbum, wishlistItems)
+
   return (
     <div
       className="now-playing"
@@ -67,7 +72,7 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
         // ContextMenu portals, but React events still bubble through the
         // component tree; ignore right-clicks inside the open menu itself.
         if (!e.currentTarget.contains(e.target as Node)) return
-        if (!currentAlbum?.album_url) return
+        if (!link) return
         e.preventDefault()
         setMenu({ x: e.clientX, y: e.clientY, trackId: current_track.id })
       }}
@@ -94,13 +99,13 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
           </div>
         </>
       )}
-      {menu && menu.trackId === current_track.id && currentAlbum?.album_url && (
+      {menu && menu.trackId === current_track.id && link && (
         <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
           <button
             className="track-context-menu-item"
             onClick={() => {
-              void navigator.clipboard.writeText(currentAlbum.album_url!)
-              showFlashToast(`Copied link to ${currentAlbum.album}`)
+              void navigator.clipboard.writeText(link.url)
+              showFlashToast(`Copied link to ${link.name}`)
               setMenu(null)
             }}
           >

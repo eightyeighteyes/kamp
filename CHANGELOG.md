@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.29.0](https://github.com/eightyeighteyes/kamp/compare/v1.28.0...v1.29.0) (2026-12-12)
+
+
+### Features
+
+* **KAMP-791:** open or copy a crate record's Bandcamp link from a right-click menu ([#895](https://github.com/eightyeighteyes/kamp/issues/895)) ([73da58f](https://github.com/eightyeighteyes/kamp/commit/73da58f9d63fa33694d4c4f89b51eb908d845e15))
+* **KAMP-792:** show remaining queue time under the queue header ([#896](https://github.com/eightyeighteyes/kamp/issues/896)) ([cf9e9de](https://github.com/eightyeighteyes/kamp/commit/cf9e9debddf8ad033e006f7052d5dbd3f3440ca4))
+* **KAMP-795:** make Playlists a top-level view ([#899](https://github.com/eightyeighteyes/kamp/issues/899)) ([aa64151](https://github.com/eightyeighteyes/kamp/commit/aa64151b91f16fb999dc62ee8f6fe89aca92cd12))
+* **KAMP-806:** wishlist read API, refreshed after each Bandcamp sync ([#903](https://github.com/eightyeighteyes/kamp/issues/903)) ([f30a5a1](https://github.com/eightyeighteyes/kamp/commit/f30a5a13e3e5e1c76eed26715884791e2291df39))
+* **KAMP-807:** Wishlist as a top-level view ([#904](https://github.com/eightyeighteyes/kamp/issues/904)) ([bc5f713](https://github.com/eightyeighteyes/kamp/commit/bc5f713a3a38a6c8531a2881f1c1c0216d7b9bba))
+* **KAMP-808:** wishlist album page with track list and [Buy] ([#905](https://github.com/eightyeighteyes/kamp/issues/905)) ([0e1a4a4](https://github.com/eightyeighteyes/kamp/commit/0e1a4a40f74a80bc47e69958c5fcb26412bf9c83))
+* **KAMP-809:** play wishlist albums through the main queue ([#906](https://github.com/eightyeighteyes/kamp/issues/906)) ([66a818b](https://github.com/eightyeighteyes/kamp/commit/66a818bd490318784475c2eb0e1a951bd8631baf))
+* **KAMP-811:** remove an item from the wishlist in Kamp and on Bandcamp ([#908](https://github.com/eightyeighteyes/kamp/issues/908)) ([11ee57f](https://github.com/eightyeighteyes/kamp/commit/11ee57f29708493ee37fa6a3291567b3e30b4849))
+* **KAMP-812:** hand a bought wishlist album to its purchase without forking ([#909](https://github.com/eightyeighteyes/kamp/issues/909)) ([777b543](https://github.com/eightyeighteyes/kamp/commit/777b543f5e074a1c6a943c78a2d2d77fabc7f00a))
+* **KAMP-813:** relay wishlisted albums on custom artist domains ([#902](https://github.com/eightyeighteyes/kamp/issues/902)) ([ef4cc33](https://github.com/eightyeighteyes/kamp/commit/ef4cc33a00e2456c9e0d6bc6046ecf53dc4c3dc9))
+* **KAMP-814:** respect Bandcamp streaming limits for wishlist plays ([#910](https://github.com/eightyeighteyes/kamp/issues/910)) ([9bfa1fd](https://github.com/eightyeighteyes/kamp/commit/9bfa1fdee79e751a97310f4e2fd49f06654ad699))
+* **KAMP-818:** wishlist album page matches the Library album page ([#912](https://github.com/eightyeighteyes/kamp/issues/912)) ([3fb1edc](https://github.com/eightyeighteyes/kamp/commit/3fb1edcbf31c6ade9b6e2b925ecd1c1ca3b7a92d))
+* **KAMP-819:** sort the Wishlist like the Library ([#911](https://github.com/eightyeighteyes/kamp/issues/911)) ([bfd2111](https://github.com/eightyeighteyes/kamp/commit/bfd2111e30a441f8c9782532f7b63319842be442))
+
+
+### Bug Fixes
+
+* **KAMP-518:** re-sort search results when sort direction is toggled ([#892](https://github.com/eightyeighteyes/kamp/issues/892)) ([4906fe4](https://github.com/eightyeighteyes/kamp/commit/4906fe4ea2d14965920319beab42bdd5a5bfc3ca))
+* **KAMP-637:** give queued downloads a size estimate on Windows ([#893](https://github.com/eightyeighteyes/kamp/issues/893)) ([628e9fb](https://github.com/eightyeighteyes/kamp/commit/628e9fbd49316462ee9d69ffde5079cfff3bf776))
+* **KAMP-638:** relay Bandcamp custom artist domains from the user's collection ([#894](https://github.com/eightyeighteyes/kamp/issues/894)) ([ca2c86e](https://github.com/eightyeighteyes/kamp/commit/ca2c86e7f0941aca8dc5428f879bda2b77bac29b))
+* **KAMP-732:** don't scrobble or count a track that failed to load ([#890](https://github.com/eightyeighteyes/kamp/issues/890)) ([3b5ee1d](https://github.com/eightyeighteyes/kamp/commit/3b5ee1d3b3a26afdbe5cab12124032ae4fcc1b8b))
+* **KAMP-786:** stop the now-playing helper's death from raising a write EOF dialog ([#887](https://github.com/eightyeighteyes/kamp/issues/887)) ([2933bfa](https://github.com/eightyeighteyes/kamp/commit/2933bfa0be6a79108e41afbe6a69d680bc4f7202))
+* **KAMP-787:** sign now-playing-helper.exe so Smart App Control lets it run ([#883](https://github.com/eightyeighteyes/kamp/issues/883)) ([a486ac8](https://github.com/eightyeighteyes/kamp/commit/a486ac83af1ab9cdbe83b57bd92da8e36bf08df6))
+* **KAMP-788:** survive a slow mpv start and fail with a readable error ([#886](https://github.com/eightyeighteyes/kamp/issues/886)) ([6207ab2](https://github.com/eightyeighteyes/kamp/commit/6207ab2163fe3d4b63b63285b48db53eba1b5484))
+* **KAMP-790:** arm gapless lookahead for downloaded Bandcamp tracks ([#889](https://github.com/eightyeighteyes/kamp/issues/889)) ([e1326d0](https://github.com/eightyeighteyes/kamp/commit/e1326d0321f4560772f8ea65ef6f94a268fc4762))
+* **KAMP-793:** Previous restarts the current track ([#897](https://github.com/eightyeighteyes/kamp/issues/897)) ([1a26797](https://github.com/eightyeighteyes/kamp/commit/1a26797c12d43ea7dab6e392967e31133c80827a))
+* **KAMP-794:** keep the queue as history when it finishes ([#898](https://github.com/eightyeighteyes/kamp/issues/898)) ([97f283c](https://github.com/eightyeighteyes/kamp/commit/97f283cf9bb9d3d0726e13a65b4426cad3c16663))
+* **KAMP-799:** prefetch the next playlist entry so streamed albums play gapless ([#891](https://github.com/eightyeighteyes/kamp/issues/891)) ([98b3677](https://github.com/eightyeighteyes/kamp/commit/98b3677a29c57e8ac99b0031bd183356e79535d8))
+* **KAMP-810:** keep wishlist tracks out of owned-library surfaces ([#907](https://github.com/eightyeighteyes/kamp/issues/907)) ([aea8070](https://github.com/eightyeighteyes/kamp/commit/aea807098348add91cb3fb818fe23541bc60a16b))
+* **KAMP-820:** repeat single stops at a wishlist track's streaming limit ([#913](https://github.com/eightyeighteyes/kamp/issues/913)) ([457e88e](https://github.com/eightyeighteyes/kamp/commit/457e88e1cb7ebda5ce26b2be06dc44faea95e194))
+* **KAMP-821:** manual transport never starts a capped wishlist track ([#914](https://github.com/eightyeighteyes/kamp/issues/914)) ([4d91b73](https://github.com/eightyeighteyes/kamp/commit/4d91b7382c9ffa18cfb4f8978858792de8f9d2be))
+* **KAMP-822:** the seek bar no longer freezes after a click and a key ([#915](https://github.com/eightyeighteyes/kamp/issues/915)) ([9284cb2](https://github.com/eightyeighteyes/kamp/commit/9284cb23de5f204395def211aa31b72be5d3e4b6))
+
+
+### Documentation
+
+* **KAMP-804:** wishlist storage architecture spike ([#900](https://github.com/eightyeighteyes/kamp/issues/900)) ([9bed10a](https://github.com/eightyeighteyes/kamp/commit/9bed10acc0aac7dd015602616e223617969e8a98))
+* **KAMP-805:** Bandcamp streaming limits spike ([#901](https://github.com/eightyeighteyes/kamp/issues/901)) ([1b4f385](https://github.com/eightyeighteyes/kamp/commit/1b4f3856de3f5d657527ea5cc596e55b19443617))
+
 ## [1.28.0](https://github.com/eightyeighteyes/kamp/compare/v1.27.0...v1.28.0) (2026-11-15)
 
 

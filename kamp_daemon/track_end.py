@@ -39,6 +39,21 @@ def ended_cleanly(engine: MpvPlaybackEngine) -> bool:
     return engine.last_end_reason == _CLEAN_END
 
 
+def _playable(index: LibraryIndex, track: Track) -> bool:
+    """True when the queue may start *track*: reachable, and available in the DB."""
+    if not track.reachable:
+        return False
+    if not track.id:
+        return True  # nothing to re-read; the snapshot is all there is
+    fresh = index.get_track_by_id(track.id)
+    if fresh is None:
+        return True  # let the resolver decide, as before
+    if not fresh.is_available:
+        logger.info("track end: skipping unavailable track %s", track.id)
+        return False
+    return True
+
+
 def make_queue_advance(
     *,
     engine: MpvPlaybackEngine,
@@ -71,9 +86,11 @@ def make_queue_advance(
                     engine.last_end_reason,
                     finished.file_path,
                 )
-        # Skip over unreachable stub tracks (remote tracks missing from the DB).
-        # Keep advancing until we find a playable track or exhaust the queue.
-        while track is not None and not track.reachable:
+        # Skip over unreachable stub tracks (remote tracks missing from the DB)
+        # and tracks that are unavailable NOW: a pre-order, a retired wishlist
+        # track, or one at its streaming limit (KAMP-814). Read from the DB,
+        # not the queue's snapshot (KAMP-790), which can be hours old.
+        while track is not None and not _playable(index, track):
             track = queue.next()
         if track:
             # Write last_played for the incoming track before the notification

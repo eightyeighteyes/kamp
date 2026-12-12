@@ -1724,6 +1724,33 @@ class AlbumTrack:
     #: 1-based page order. Distinct by construction, unlike ``track_num``,
     #: which a page can repeat; wishlist track URIs key on this (KAMP-809).
     position: int
+    #: The release's streaming limit (KAMP-814), from ``play_cap_data``: the
+    #: number of complete plays before Bandcamp asks you to buy, ``0`` when the
+    #: artist turned limits off, ``None`` when the page didn't say. The same on
+    #: every track of a page; carried per track so ``album_tracklist`` keeps
+    #: its return type.
+    play_cap: int | None = None
+    #: A free-download track is never capped (Bandcamp's own rule, KAMP-805).
+    free_download: bool = False
+
+
+def _play_cap(tralbum: dict[str, Any]) -> int | None:
+    """The page's streaming limit, per Bandcamp's player (KAMP-805).
+
+    Read, never assumed: artists raise the limit or turn it off, so 3 is only
+    Bandcamp's default. Anything unreadable is unknown, never a cap.
+    """
+    data = tralbum.get("play_cap_data")
+    if not isinstance(data, dict):
+        return None
+    if not data.get("streaming_limits_enabled"):
+        return 0
+    raw: Any = data.get("streaming_limit")
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return limit if limit > 0 else None
 
 
 def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
@@ -1735,6 +1762,7 @@ def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
     rather than collapsing every track onto #1.
     """
     preorder_album = bool(tralbum.get("album_is_preorder"))
+    play_cap = _play_cap(tralbum)
     out: list[AlbumTrack] = []
     for position, track in enumerate(tralbum.get("trackinfo") or [], start=1):
         files = track.get("file") or {}
@@ -1757,6 +1785,8 @@ def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
                 stream_url=stream,
                 status=status,
                 position=position,
+                play_cap=play_cap,
+                free_download=bool(track.get("has_free_download")),
             )
         )
     return out

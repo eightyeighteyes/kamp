@@ -259,6 +259,13 @@ def resolve_lookahead_uri(
     could not be refreshed), which mpv cannot open. That drop is logged, since
     a silent one is what hid KAMP-790.
     """
+    # KAMP-814: never arm slot 1 with a track that's unavailable now (a
+    # wishlist track at its streaming limit, a pre-order). mpv would play it
+    # gaplessly, past every queue-side check. Read the DB, not the snapshot.
+    fresh = index.get_track_by_id(track.id) if track.id else None
+    if fresh is not None and not fresh.is_available:
+        logger.info("lookahead: track %s is unavailable; not arming slot 1", track.id)
+        return None
     uri = resolve_playback_uri(
         track,
         index,
@@ -504,6 +511,10 @@ class PlayerStateOut(BaseModel):
     current_track: TrackOut | None
     next_track: TrackOut | None = None
     buffering: bool = False
+    # KAMP-814: the current wishlist track's streaming limit, when one applies:
+    # {limit, plays, capped, tralbum_id, tralbum_type}. The renderer nudges on
+    # the play that reaches the limit (plays + 1 >= limit), as Bandcamp does.
+    streaming_limit: dict[str, Any] | None = None
 
 
 class PlayRequest(BaseModel):
@@ -1915,7 +1926,15 @@ def create_app(
             current_track=_track_out(index, current) if current else None,
             next_track=_track_out(index, nxt) if nxt else None,
             buffering=_state["buffering"],
+            streaming_limit=_streaming_limit(current),
         )
+
+    def _streaming_limit(current: "Track | None") -> dict[str, Any] | None:
+        if current is None or not current.id:
+            return None
+        state = index.wishlist_play_state(current.id)
+        # A MagicMock index in tests answers with a mock; only a real dict counts.
+        return state if isinstance(state, dict) else None
 
     # -----------------------------------------------------------------------
     # Library

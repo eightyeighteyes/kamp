@@ -822,6 +822,7 @@ class WishlistTracklists:
                     "stream_url_expires_at": (
                         stream_url_expiry(t.stream_url) if t.stream_url else None
                     ),
+                    "free_download": t.free_download,
                 }
                 for t in result.tracks
             ],
@@ -899,6 +900,12 @@ class WishlistTracklists:
             leader.result = result
             del self._inflight[key]
         leader.done.set()
+        # KAMP-814: the page's streaming limit, kept for enforcement after the
+        # cache has gone. Every track of a page carries the same value.
+        if result.status == "ok" and result.tracks:
+            cap = result.tracks[0].play_cap
+            if cap is not None:
+                self._index.set_wishlist_play_cap(tralbum_id, tralbum_type, cap)
         return result
 
     def _fetch(self, url: str) -> TracklistResult:

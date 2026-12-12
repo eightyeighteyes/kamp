@@ -128,3 +128,55 @@ def test_junk_is_tolerated() -> None:
         {"trackinfo": [_t(track_num="3", title=None, duration=None)]}
     )
     assert (track.track_num, track.title, track.duration) == (3, "", 0.0)
+
+
+# KAMP-814: the per-release play cap and per-track free downloads, read from the
+# page exactly as Bandcamp's own player reads them (KAMP-805).
+
+
+def test_the_play_cap_is_the_page_limit_when_limits_are_on() -> None:
+    tracks = parse_tracklist(
+        {
+            "play_cap_data": {"streaming_limits_enabled": True, "streaming_limit": 5},
+            "trackinfo": [_t(track_num=1, file={"mp3-128": "u"})],
+        }
+    )
+    assert tracks[0].play_cap == 5
+
+
+def test_limits_turned_off_is_a_cap_of_zero() -> None:
+    """Artists can turn limits off: 0 means no cap, never 'capped at zero'."""
+    tracks = parse_tracklist(
+        {
+            "play_cap_data": {"streaming_limits_enabled": False, "streaming_limit": 3},
+            "trackinfo": [_t(track_num=1, file={"mp3-128": "u"})],
+        }
+    )
+    assert tracks[0].play_cap == 0
+
+
+def test_a_page_without_cap_data_is_unknown() -> None:
+    tracks = parse_tracklist({"trackinfo": [_t(track_num=1, file={"mp3-128": "u"})]})
+    assert tracks[0].play_cap is None
+
+
+def test_a_free_download_track_is_flagged() -> None:
+    tracks = parse_tracklist(
+        {
+            "trackinfo": [
+                _t(track_num=1, file={"mp3-128": "u"}, has_free_download=True),
+                _t(track_num=2, file={"mp3-128": "u"}),
+            ]
+        }
+    )
+    assert [t.free_download for t in tracks] == [True, False]
+
+
+def test_a_junk_limit_is_unknown_rather_than_a_cap() -> None:
+    tracks = parse_tracklist(
+        {
+            "play_cap_data": {"streaming_limits_enabled": True, "streaming_limit": "x"},
+            "trackinfo": [_t(track_num=1, file={"mp3-128": "u"})],
+        }
+    )
+    assert tracks[0].play_cap is None

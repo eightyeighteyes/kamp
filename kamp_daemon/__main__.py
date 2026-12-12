@@ -11,7 +11,7 @@ Syncer, Config, etc.).
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 import asyncio
 import importlib.metadata
 import logging
@@ -863,6 +863,7 @@ def _cmd_daemon(
     _logger = logging.getLogger(__name__)
     # First, so everything below (including an mpv start failure) is persisted.
     _add_daemon_log_file(_state_dir())
+    _register_thread_dump(_state_dir())
 
     # KAMP-680: start allocation tracking before ANY startup work — the index
     # opens below and the library scan follows, and the burst being attributed
@@ -2264,6 +2265,39 @@ def _add_daemon_log_file(
     )
     logging.getLogger().addHandler(handler)
     return handler
+
+
+def _register_thread_dump(state_dir: Path) -> "IO[str] | None":
+    """On SIGQUIT, write every thread's stack to *state_dir*/logs/threads.txt.
+
+    A stuck thread logs nothing, so a hang can only be guessed at (KAMP-822:
+    a transport that froze while audio played left no trace in daemon.log).
+    ``kill -QUIT <daemon pid>`` reads a live hang instead, and the daemon
+    keeps running. faulthandler writes from the signal handler with no locks,
+    so it works while the threads it reports are deadlocked. The file stays
+    open for the process's life, because faulthandler writes to the
+    descriptor it was given.
+
+    SIGQUIT, the JVM's thread-dump signal, because SIGUSR1/SIGUSR2 already
+    pause and resume the pipeline (daemon_core), and that handler, installed
+    later, silently replaced this one when it used SIGUSR1.
+
+    POSIX only (Windows has no SIGQUIT), and best-effort like the log file.
+    """
+    import faulthandler
+    import signal
+
+    if not hasattr(signal, "SIGQUIT"):
+        return None
+    try:
+        log_dir = state_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        dump = open(log_dir / "threads.txt", "a", encoding="utf-8")  # noqa: SIM115
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not open the thread dump: %s", exc)
+        return None
+    faulthandler.register(signal.SIGQUIT, file=dump, all_threads=True)
+    return dump
 
 
 def _resolve_mpv_binary() -> str:

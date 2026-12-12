@@ -5917,7 +5917,7 @@ class LibraryIndex:
         self._conn.commit()
 
     def wishlist_item(
-        self, tralbum_id: str, tralbum_type: str
+        self, tralbum_id: str, tralbum_type: str, *, include_owned: bool = False
     ) -> dict[str, Any] | None:
         """One wishlist row by its (id, type) pair, or None (KAMP-808).
 
@@ -5925,17 +5925,119 @@ class LibraryIndex:
         the grid applies, so an album page can never outlive its purchase.
         Includes ``walked_at``: a row no walk has stamped carries a scraped URL
         at most (KAMP-806/813).
+
+        *include_owned* is for the stream resolver only (KAMP-809): a wishlist
+        track already on the queue keeps refreshing from the same album page
+        after the purchase lands, until KAMP-812 promotes it.
         """
+        owned_clause = "" if include_owned else f"AND {_WISHLIST_NOT_OWNED}"
         row = self._conn.execute(
             f"""
             SELECT tralbum_id, tralbum_type, band_name, item_title, item_url,
                    item_art_id, added, walked_at
             FROM bandcamp_wishlist w
-            WHERE tralbum_id = ? AND tralbum_type = ? AND {_WISHLIST_NOT_OWNED}
-            """,  # noqa: S608 - a constant, not input
+            WHERE tralbum_id = ? AND tralbum_type = ? {owned_clause}
+            """,  # noqa: S608 - constants, not input
             (tralbum_id, tralbum_type),
         ).fetchone()
         return None if row is None else dict(row)
+
+    def materialize_wishlist_tracks(
+        self, item: dict[str, Any], tracks: "Sequence[dict[str, Any]]"
+    ) -> list[int]:
+        """Give a wishlist album's tracks real rows, for the queue (KAMP-809).
+
+        KAMP-804's model C: ``tracks`` + ``track_sources`` (+ ``track_stats`` on
+        first play) and **no ``albums`` row**, so ``album_id`` stays NULL and no
+        album surface -- the grid, Home, artists, aggregates -- can show the
+        album, in this build or an older one. No genres and no FTS row either.
+
+        *item* is the wishlist row (``tralbum_id``, ``tralbum_type``,
+        ``band_name``, ``item_title``). Each of *tracks* carries ``position``,
+        ``track_num``, ``title``, ``duration``, ``status``, ``stream_url`` and
+        ``stream_url_expires_at``.
+
+        Upserts by URI (``bandcamp://wishlist/<type><id>/<position>``), so a
+        re-materialize returns the same ids and keeps their stats; the title,
+        availability and cached stream URL are refreshed from the page. If a
+        page reorders, a play count stays with its slot, not its song -- the
+        accepted cost of a stable, page-order key.
+
+        Returns the track ids in page order.
+        """
+        from kamp_core.wishlist_identity import (
+            WISHLIST_PROVIDER,
+            provider_item_id,
+            wishlist_track_uri,
+        )
+
+        ttype = str(item["tralbum_type"])
+        tid = str(item["tralbum_id"])
+        artist = str(item.get("band_name") or "")
+        album = str(item.get("item_title") or "")
+        pid = provider_item_id(ttype, tid)
+        now = _time.time()
+        ids: list[int] = []
+        for t in tracks:
+            uri = wishlist_track_uri(ttype, tid, int(t["position"]))
+            available = 1 if t.get("status") == "playable" else 0
+            existing = self._conn.execute(
+                "SELECT track_id FROM track_sources WHERE uri = ?", (uri,)
+            ).fetchone()
+            if existing is None:
+                cur = self._conn.execute(
+                    "INSERT INTO tracks (title, artist, album_artist, album,"
+                    " track_number, disc_number, date_added)"
+                    " VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    (str(t["title"]), artist, artist, album, int(t["track_num"]), now),
+                )
+                track_id = int(cur.lastrowid or 0)
+                self._conn.execute(
+                    "INSERT INTO track_sources (track_id, kind, provider,"
+                    " provider_item_id, uri, ext, duration, is_available,"
+                    " stream_url, stream_url_expires_at)"
+                    " VALUES (?, 'stream', ?, ?, ?, 'mp3', ?, ?, ?, ?)",
+                    (
+                        track_id,
+                        WISHLIST_PROVIDER,
+                        pid,
+                        uri,
+                        float(t.get("duration") or 0.0),
+                        available,
+                        t.get("stream_url"),
+                        t.get("stream_url_expires_at"),
+                    ),
+                )
+            else:
+                track_id = int(existing[0])
+                self._conn.execute(
+                    "UPDATE tracks SET title = ?, artist = ?, album_artist = ?,"
+                    " album = ?, track_number = ? WHERE id = ?",
+                    (
+                        str(t["title"]),
+                        artist,
+                        artist,
+                        album,
+                        int(t["track_num"]),
+                        track_id,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE track_sources SET duration = ?, is_available = ?,"
+                    " stream_url = COALESCE(?, stream_url),"
+                    " stream_url_expires_at = COALESCE(?, stream_url_expires_at)"
+                    " WHERE uri = ?",
+                    (
+                        float(t.get("duration") or 0.0),
+                        available,
+                        t.get("stream_url"),
+                        t.get("stream_url_expires_at"),
+                        uri,
+                    ),
+                )
+            ids.append(track_id)
+        self._conn.commit()
+        return ids
 
     def wishlist_art_id(self, tralbum_id: str, tralbum_type: str) -> str | None:
         """The stored CDN art id for one wishlist row, or None if there is no row."""

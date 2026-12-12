@@ -59,7 +59,8 @@ from kamp_core.discovery_api import (
     register_discovery_routes,
 )
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
-from kamp_core.wishlist_api import register_wishlist_routes
+from kamp_core.wishlist_api import register_wishlist_routes, wishlist_art_response
+from kamp_core.wishlist_identity import parse_wishlist_uri
 from kamp_core.proxy_hosts import (
     ALLOWED_PROXY_HOSTS,
     proxy_host_allowed,
@@ -78,8 +79,17 @@ def resolve_playback_uri(
     index: LibraryIndex,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None,
     check_stream_url: Callable[[str], int] | None = None,
+    *,
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
 ) -> str:
     """Return the URL or path string to pass to mpv for *track*.
+
+    A wishlist track (KAMP-809) refreshes through *refresh_wishlist_stream*,
+    the daemon's ``WishlistTracklists.refresh_stream``, never through the
+    collection path: its id is a tralbum id, not a sale id, and its refresh
+    must keep the album page's host policy and cooldown refusal.
 
     For local tracks returns str(track.file_path).  For remote tracks:
     1. Proactively refreshes the cached CDN URL if it is near/past expiry.
@@ -127,11 +137,14 @@ def resolve_playback_uri(
     _canonical_fp: str | None = None
     _album_url: str = ""
     _track_num: int = 0
+    _wishlist = parse_wishlist_uri(_src_uri)
     if len(_after_scheme) == 2:
         _rest = _after_scheme[1].lstrip("/\\").replace("\\", "/")
         _canonical_fp = "bandcamp://" + _rest
         _parts = _rest.split("/", 1)
-        if len(_parts) == 2:
+        # A wishlist URI's first segment is "wishlist", not a sale id: it must
+        # never reach the collection lookup (KAMP-809).
+        if len(_parts) == 2 and _wishlist is None:
             _sale_item_id, _track_num_str = _parts
             try:
                 _track_num = int(_track_num_str)
@@ -140,8 +153,15 @@ def resolve_playback_uri(
             _item = index.get_collection_item(_sale_item_id)
             _album_url = (_item or {}).get("album_url", "")
 
-    def _do_refresh(reason: str) -> str | None:
-        """Fetch a fresh CDN URL and persist it; return the URL or None."""
+    def _fetch_fresh() -> tuple[str, float] | None:
+        """A fresh CDN URL from whichever path owns this track, or None."""
+        if _wishlist is not None:
+            # KAMP-814: the streaming-limit check belongs here, before a wishlist
+            # stream URL is handed out (and, for a refused track, instead of it).
+            if refresh_wishlist_stream is None:
+                return None
+            ttype, tid, position = _wishlist
+            return refresh_wishlist_stream(tid, ttype, position)
         if not _album_url or refresh_stream_url is None or _canonical_fp is None:
             if not _album_url and _canonical_fp:
                 logger.warning(
@@ -150,12 +170,18 @@ def resolve_playback_uri(
                     _canonical_fp,
                 )
             return None
+        return refresh_stream_url(_album_url, _track_num)
+
+    def _do_refresh(reason: str) -> str | None:
+        """Fetch a fresh CDN URL and persist it; return the URL or None."""
+        if _canonical_fp is None:
+            return None
         logger.info(
             "resolve_playback_uri: refreshing stream URL for %s (%s)",
             _canonical_fp,
             reason,
         )
-        result = refresh_stream_url(_album_url, _track_num)
+        result = _fetch_fresh()
         if result is not None:
             new_url, expires_at = result
             # Persist onto the source row when we resolved one, else the legacy
@@ -216,6 +242,10 @@ def resolve_lookahead_uri(
     index: LibraryIndex,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None,
     check_stream_url: Callable[[str], int] | None = None,
+    *,
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
 ) -> str | None:
     """Return what mpv's gapless slot 1 should hold for *track*, or None.
 
@@ -229,7 +259,13 @@ def resolve_lookahead_uri(
     could not be refreshed), which mpv cannot open. That drop is logged, since
     a silent one is what hid KAMP-790.
     """
-    uri = resolve_playback_uri(track, index, refresh_stream_url, check_stream_url)
+    uri = resolve_playback_uri(
+        track,
+        index,
+        refresh_stream_url,
+        check_stream_url,
+        refresh_wishlist_stream=refresh_wishlist_stream,
+    )
     if uri.startswith("bandcamp:"):
         logger.info(
             "lookahead: no playable uri for track %s (%s); "
@@ -641,18 +677,18 @@ class InsertQueueRequest(BaseModel):
 
 
 class AlbumQueueRequest(BaseModel):
-    album_artist: str
-    album: str
-    # KAMP-554: missing-album track id; real albums leave id=None.
+    # One of three identities, resolved by _album_request_tracks: an album key
+    # (album_artist + album), a missing-album track (id, KAMP-554), or explicit
+    # ids in order (KAMP-809: a wishlist album's materialized tracks, which have
+    # no albums row to key on).
+    album_artist: str = ""
+    album: str = ""
     id: int | None = None
+    ids: list[int] | None = None
 
 
-class InsertAlbumQueueRequest(BaseModel):
-    album_artist: str
-    album: str
+class InsertAlbumQueueRequest(AlbumQueueRequest):
     index: int
-    # KAMP-554: missing-album track id; real albums leave id=None.
-    id: int | None = None
 
 
 class RemoveFromQueueRequest(BaseModel):
@@ -1334,11 +1370,18 @@ def create_app(
     # (KAMP-808). Injected for the same reason as wishlist_write: the fetch
     # needs a provider session, and kamp_core cannot import kamp_daemon.
     wishlist_tracks: Callable[[str, str], dict[str, Any]] | None = None,
+    # (tralbum_id, tralbum_type) -> materialized track ids (KAMP-809).
+    wishlist_materialize: Callable[[str, str], dict[str, Any]] | None = None,
     on_allowlist_changed: Callable[[], None] | None = None,
     get_default_allowlist: Callable[[], list[str]] | None = None,
     dl_queue: _queue.Queue[str] | None = None,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None = None,
     check_stream_url: Callable[[str], int] | None = None,
+    # (tralbum_id, tralbum_type, position) -> a fresh wishlist stream URL
+    # (KAMP-809): the daemon's WishlistTracklists.refresh_stream.
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
     art_cache_dir: Path | None = None,
     dev_mode: bool = False,
     auth_token: str | None = None,
@@ -1706,7 +1749,11 @@ def create_app(
             _broadcast({"type": "player.state", **_state_snapshot().model_dump()})
         try:
             return resolve_playback_uri(
-                track, index, refresh_stream_url, check_stream_url
+                track,
+                index,
+                refresh_stream_url,
+                check_stream_url,
+                refresh_wishlist_stream=refresh_wishlist_stream,
             )
         except Exception:
             _state["buffering"] = False
@@ -3473,6 +3520,13 @@ def create_app(
         cache_control = "public, max-age=31536000, immutable" if v else "no-store"
 
         def _remote_art_response(fp: str, _cache_ctrl: str) -> Response:
+            # A wishlist track's art is its wishlist row's, before the sale-id
+            # parse below: "wishlist" is not a sale id (KAMP-809). Needs no
+            # session, since the art CDN is public.
+            wishlist = parse_wishlist_uri(fp)
+            if wishlist is not None:
+                ttype, tid, _position = wishlist
+                return wishlist_art_response(index, art_cache_dir, tid, ttype)
             if art_cache_dir is None or get_bandcamp_session is None:
                 raise HTTPException(status_code=404, detail="No art found")
             # Strip scheme; handle both 'bandcamp://...' and 'bandcamp:/...'
@@ -4460,7 +4514,13 @@ def create_app(
         Used when the client holds an ordered list (e.g. a sorted playlist
         view) that differs from the stored playlist order. KAMP-552: id-native.
         """
-        tracks = [t for i in req.ids if (t := index.get_track_by_id(i)) is not None]
+        # Unavailable tracks (pre-orders, KAMP-809's not-streamable wishlist
+        # tracks) never load, the rule the album endpoints already apply.
+        tracks = [
+            t
+            for i in req.ids
+            if (t := index.get_track_by_id(i)) is not None and t.is_available
+        ]
         if not tracks:
             return {"ok": True}
         old_current = queue.current()
@@ -4727,9 +4787,20 @@ def create_app(
         _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
-    @app.post("/api/v1/player/queue/add-album")
-    def queue_add_album(req: AlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
+    def _album_request_tracks(req: AlbumQueueRequest) -> list[Track]:
+        """The tracks an album-queue request names, or a 404/422.
+
+        One resolver for add-album, play-album-next and insert-album, so the
+        three can't drift apart again (KAMP-554 found one missing a branch).
+        Unavailable tracks are filtered here on every path -- the server's rule,
+        not something a client is trusted to have done.
+        """
+        if req.ids is not None:
+            if req.id is not None:
+                raise HTTPException(status_code=422, detail="Give id or ids, not both")
+            found = [index.get_track_by_id(i) for i in req.ids]
+            tracks = [t for t in found if t is not None and t.is_available]
+        elif req.id is not None:  # KAMP-554: missing-album track addressed by id
             track = index.get_track_by_id(req.id)
             tracks = [track] if track else []
         else:
@@ -4740,6 +4811,11 @@ def create_app(
             ]
         if not tracks:
             raise HTTPException(status_code=404, detail="Album not found")
+        return tracks
+
+    @app.post("/api/v1/player/queue/add-album")
+    def queue_add_album(req: AlbumQueueRequest) -> dict[str, Any]:
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.add_album_to_queue(tracks)
         _play_if_was_stopped(was_stopped)
@@ -4747,17 +4823,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/play-album-next")
     def queue_play_album_next(req: AlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
-            track = index.get_track_by_id(req.id)
-            tracks = [track] if track else []
-        else:
-            tracks = [
-                t
-                for t in index.tracks_for_album(req.album_artist, req.album)
-                if t.is_available
-            ]
-        if not tracks:
-            raise HTTPException(status_code=404, detail="Album not found")
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.play_album_next(tracks)
         _play_if_was_stopped(was_stopped)
@@ -4765,17 +4831,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/insert-album")
     def queue_insert_album(req: InsertAlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
-            track = index.get_track_by_id(req.id)
-            tracks = [track] if track else []
-        else:
-            tracks = [
-                t
-                for t in index.tracks_for_album(req.album_artist, req.album)
-                if t.is_available
-            ]
-        if not tracks:
-            raise HTTPException(status_code=404, detail="Album not found")
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.insert_album_at(tracks, req.index)
         _play_if_was_stopped(was_stopped)
@@ -5261,6 +5317,7 @@ def create_app(
         broadcast=_broadcast,
         art_cache_dir=art_cache_dir,
         tracks=wishlist_tracks,
+        materialize=wishlist_materialize,
     )
 
     return app

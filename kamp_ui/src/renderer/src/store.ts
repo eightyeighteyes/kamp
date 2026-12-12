@@ -36,6 +36,8 @@ import type {
 } from './api/client'
 import { sameWishlistItem, wishlistKey } from '../../shared/wishlistView'
 import type { WishlistIdentity } from '../../shared/wishlistView'
+import { wishlistRefOf } from '../../shared/wishlistTrack'
+import { albumForTrackNav } from './utils/albumFromTrack'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
 import type { ThemeName } from '../../shared/theme'
@@ -301,6 +303,29 @@ type PlayerStore = {
   // Fetch an album page's track list. Reuses an answer already held unless
   // `retry` asks again; a request already out is shared, never duplicated.
   loadWishlistTracks: (item: WishlistIdentity, retry?: boolean) => Promise<void>
+  // KAMP-809: Go to Album for a wishlist track. Clears search and switches to
+  // the Wishlist view with the release open; a toast if it has left the wishlist.
+  openWishlistRelease: (item: WishlistIdentity) => void
+  // Go to Album from any track menu: its library album, or for a wishlist
+  // track its wishlist page. One action, so the track and queue menus agree.
+  goToTrackAlbum: (track: Track) => void
+  // KAMP-809: the streamable tracks of a wishlist release, given rows first,
+  // in page order; only the one at `position` when given. Empty after a
+  // refusal or with nothing streamable, with a toast saying which.
+  wishlistPlayable: (
+    item: WishlistIdentity,
+    position?: number
+  ) => Promise<{ id: number; position: number }[]>
+  // KAMP-809: put a wishlist release (or, with `position`, one of its tracks)
+  // on the main queue. 'play' replaces the queue, starting at `fromPosition`;
+  // 'insert' places it at queue index `index`, as a drop does.
+  queueWishlist: (
+    item: WishlistIdentity,
+    mode: 'play' | 'next' | 'queue' | 'insert',
+    opts?: { fromPosition?: number; position?: number; index?: number }
+  ) => Promise<void>
+  // KAMP-809: one wishlist track as a full Track, for the track context menu.
+  wishlistTrack: (item: WishlistIdentity, position: number) => Promise<Track | null>
   // KAMP-651: preview transport. Every action returns the authoritative state,
   // so none of these guess locally.
   loadPreview: () => Promise<void>
@@ -1109,6 +1134,86 @@ export const useStore = create<PlayerStore>((set, get) => ({
       // snapshot; anything else shows the failed state with a retry.
       patch({ loading: false, data: null, failed: true, receivedAt: Date.now() / 1000 })
     }
+  },
+  openWishlistRelease: (item) => {
+    if (!get().wishlist.items.some((i) => sameWishlistItem(i, item))) {
+      // Bought, or removed: the page would open on nothing.
+      get().showFlashToast('That record is no longer on your wishlist')
+      return
+    }
+    void get().setSearchQuery('') // search overlays every pane (KAMP-795)
+    void get().setActiveView('wishlist')
+    get().openWishlistItem(item)
+  },
+  goToTrackAlbum: (track) => {
+    const ref = wishlistRefOf(track)
+    if (ref) {
+      get().openWishlistRelease(ref)
+      return
+    }
+    // KAMP-633: resolve by CANONICAL album identity (album_id), not the mutable
+    // tag, or a renamed album lands on a blank page. KAMP-555: clear search so
+    // the library view is visible.
+    const found = albumForTrackNav(track, get().library.albums)
+    void get().setSearchQuery('')
+    void get().setActiveView('library')
+    void get().selectAlbum(found)
+  },
+  wishlistPlayable: async (item, position) => {
+    let res: api.MaterializedWishlist
+    try {
+      res = await api.materializeWishlist(item.tralbum_id, item.tralbum_type)
+    } catch {
+      // A 404 too: the release left the wishlist since this was shown.
+      get().showFlashToast('Couldn’t reach Bandcamp for this record')
+      return []
+    }
+    if (res.status !== 'ok') {
+      get().showFlashToast(
+        res.status === 'rate_limited'
+          ? 'Bandcamp asked Kamp to slow down — try again in a moment'
+          : 'Couldn’t load this record from Bandcamp'
+      )
+      return []
+    }
+    // The server drops unavailable tracks too; filtering here keeps a start
+    // index pointing at the row that was clicked.
+    const playable = res.tracks.filter(
+      (t) => t.status === 'playable' && (position === undefined || t.position === position)
+    )
+    if (playable.length === 0) {
+      get().showFlashToast(
+        position === undefined
+          ? 'None of these tracks can be streamed'
+          : 'That track can’t be streamed'
+      )
+    }
+    return playable.map((t) => ({ id: t.id, position: t.position }))
+  },
+  queueWishlist: async (item, mode, opts = {}) => {
+    const playable = await get().wishlistPlayable(item, opts.position)
+    if (playable.length === 0) return
+    const ids = playable.map((t) => t.id)
+    if (mode === 'play') {
+      const from = opts.fromPosition
+      const start = from === undefined ? 0 : playable.findIndex((t) => t.position === from)
+      await api.playFiles(ids, Math.max(0, start))
+    } else if (mode === 'next') {
+      await api.playTracksNext(ids)
+    } else if (mode === 'insert' && opts.index !== undefined) {
+      await api.insertTracksAt(ids, opts.index)
+    } else {
+      await api.addTracksToQueue(ids)
+    }
+    // The queue endpoints push nothing; reload like the library album actions.
+    void get().loadQueue()
+  },
+  wishlistTrack: async (item, position) => {
+    const [one] = await get().wishlistPlayable(item, position)
+    if (!one) return null
+    // The same lookup a missing-album card uses: by id, the full TrackOut.
+    const [track] = await api.getTracksForAlbum('', '', one.id)
+    return track ?? null
   },
   // ---------------------------------------------------------------------------
   // Crate (KAMP-650)

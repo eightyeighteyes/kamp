@@ -19,6 +19,8 @@ import * as http from 'http'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { theme, themes } from '../shared/theme'
+import { trackArtPath, wishlistRefOf } from '../shared/wishlistTrack'
+import type { ArtTrack } from '../shared/wishlistTrack'
 import type { ThemeName } from '../shared/theme'
 import { discoverExtensions, installExtension, uninstallExtension } from './extensions'
 import { readManifest } from './communityManifest'
@@ -153,13 +155,7 @@ const _previewHoldsWidget = (): boolean =>
   _previewState.state === 'playing' || _previewState.state === 'paused'
 
 type MainPlayerState = {
-  current_track: {
-    title: string
-    artist: string
-    album_artist: string
-    album: string
-    embedded_art: boolean
-  } | null
+  current_track: (ArtTrack & { title: string; artist: string; embedded_art: boolean }) | null
   playing: boolean
   position: number
   duration: number
@@ -237,7 +233,10 @@ function advertiseMain(): void {
 
   // Build the update synchronously from whatever artwork is already cached, so
   // position and playback state stay in sync without waiting on a round trip.
-  const artKey = `${track.album_artist}|${track.album}`
+  // Keyed on the art path, the renderer's rule (shared/wishlistTrack): one key
+  // per album, and per release for a wishlist track, which has no album row.
+  const artPath = trackArtPath(track)
+  const artKey = artPath
   _currentAlbumKey = artKey
   const cachedArtwork = _artworkCache.get(artKey)
 
@@ -256,11 +255,11 @@ function advertiseMain(): void {
   // same album include it. net.fetch routes through Chromium's stack
   // (session.defaultSession), which already allows the kamp server and avoids
   // the Cloudflare TLS fingerprint issue for local requests.
-  if (track.embedded_art && cachedArtwork === undefined) {
-    const url =
-      `http://127.0.0.1:47483/api/v1/album-art` +
-      `?album_artist=${encodeURIComponent(track.album_artist)}` +
-      `&album=${encodeURIComponent(track.album)}`
+  // A wishlist track has no embedded art, but its release cover is always
+  // worth asking for (KAMP-809).
+  const hasArt = track.embedded_art || wishlistRefOf(track) !== null
+  if (hasArt && cachedArtwork === undefined) {
+    const url = `http://127.0.0.1:47483${artPath}`
     net
       .fetch(url, { headers: authHeaders() })
       .then((res) => {
@@ -1525,38 +1524,21 @@ app.whenReady().then(async () => {
   // Forward player state from the preload to the Now Playing helper.
   // The preload sends this on every track.changed / play_state.changed WS event
   // and once on WS open (initial fetch), so the helper stays in sync.
-  ipcMain.on(
-    'player:state-changed',
-    (
-      _event,
-      state: {
-        current_track: {
-          title: string
-          artist: string
-          album_artist: string
-          album: string
-          embedded_art: boolean
-        } | null
-        playing: boolean
-        position: number
-        duration: number
-      }
-    ) => {
-      // Remembered unconditionally, advertised only when the preview is not
-      // holding the widget. Main's state still CHANGES while a preview runs —
-      // the preview takes the floor by pausing it — and that is exactly the
-      // state we need to re-assert when the preview lets go.
-      _lastMainState = state
+  ipcMain.on('player:state-changed', (_event, state: MainPlayerState) => {
+    // Remembered unconditionally, advertised only when the preview is not
+    // holding the widget. Main's state still CHANGES while a preview runs —
+    // the preview takes the floor by pausing it — and that is exactly the
+    // state we need to re-assert when the preview lets go.
+    _lastMainState = state
 
-      // The preview outranks the queue for what the OS is told (KAMP-736). It
-      // is what the user can hear, and on Windows the advertised status also
-      // decides whether the physical key arrives as Play or Pause — so
-      // advertising a Stopped queue while a crate record plays is precisely
-      // what made that key unfixable from the daemon side.
-      if (_previewHoldsWidget()) return
-      advertiseMain()
-    }
-  )
+    // The preview outranks the queue for what the OS is told (KAMP-736). It
+    // is what the user can hear, and on Windows the advertised status also
+    // decides whether the physical key arrives as Play or Pause — so
+    // advertising a Stopped queue while a crate record plays is precisely
+    // what made that key unfixable from the daemon side.
+    if (_previewHoldsWidget()) return
+    advertiseMain()
+  })
 
   ipcMain.handle('kamp:get-extensions', () => discoverExtensions())
 

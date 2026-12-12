@@ -82,9 +82,43 @@
 }
 
 /* KAMP-808: the [Buy] pill, the track list and its states. */
-.wishlist-album__buy {
-  align-self: flex-start;
+/* KAMP-809: the queue actions sit in one row with [Buy], which stays last. */
+.wishlist-album__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 10px;
+}
+
+.wishlist-album__action {
+  padding: 5px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.wishlist-album__action:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wishlist-album__action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* A playable row plays the album from that track. */
+.wishlist-track:not(.track-row--preorder-unavailable) {
+  cursor: pointer;
+}
+
+.wishlist-album__buy {
   padding: 5px 16px;
   border-radius: 999px;
   border: 1px solid var(--accent);

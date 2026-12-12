@@ -1531,6 +1531,65 @@ class TestAlbumQueueEndpoints:
         mock_engine.preload_next.assert_not_called()
 
 
+class TestAlbumQueueByIds:
+    """KAMP-809: a wishlist album is queued by its materialized ids, through
+    the same three album endpoints (one shared resolver, KAMP-554)."""
+
+    def _ids_index(self, mock_index: MagicMock) -> dict[int, Any]:
+        tracks = {i: _track(i, album="Wish") for i in (21, 22, 23)}
+        tracks[22].is_available = False  # not streamable: never queued
+        mock_index.get_track_by_id.side_effect = lambda i: tracks.get(i)
+        return tracks
+
+    @pytest.mark.parametrize(
+        "endpoint, method, extra",
+        [
+            ("/api/v1/player/queue/add-album", "add_album_to_queue", {}),
+            ("/api/v1/player/queue/play-album-next", "play_album_next", {}),
+            ("/api/v1/player/queue/insert-album", "insert_album_at", {"index": 1}),
+        ],
+    )
+    def test_ids_are_queued_in_order_without_unavailable_tracks(
+        self,
+        client: TestClient,
+        mock_index: MagicMock,
+        mock_queue: MagicMock,
+        endpoint: str,
+        method: str,
+        extra: dict[str, int],
+    ) -> None:
+        tracks = self._ids_index(mock_index)
+        resp = client.post(endpoint, json={"ids": [23, 22, 21], **extra})
+        assert resp.status_code == 200
+        args = getattr(mock_queue, method).call_args.args
+        assert args[0] == [tracks[23], tracks[21]]
+        mock_index.tracks_for_album.assert_not_called()
+
+    def test_unknown_ids_only_is_a_404(
+        self, client: TestClient, mock_index: MagicMock
+    ) -> None:
+        mock_index.get_track_by_id.side_effect = lambda i: None
+        resp = client.post("/api/v1/player/queue/add-album", json={"ids": [404]})
+        assert resp.status_code == 404
+
+    def test_id_and_ids_together_are_rejected(
+        self, client: TestClient, mock_index: MagicMock
+    ) -> None:
+        resp = client.post(
+            "/api/v1/player/queue/add-album", json={"ids": [21], "id": 21}
+        )
+        assert resp.status_code == 422
+
+    def test_play_files_never_loads_an_unavailable_track(
+        self, client: TestClient, mock_index: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        tracks = self._ids_index(mock_index)
+        mock_queue.current.return_value = None
+        resp = client.post("/api/v1/player/play-files", json={"ids": [21, 22, 23]})
+        assert resp.status_code == 200
+        mock_queue.load.assert_called_once_with([tracks[21], tracks[23]], start_index=0)
+
+
 class TestPlayerWebSocket:
     def test_websocket_sends_initial_state(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
@@ -6307,6 +6366,92 @@ def _stale_remote_snapshot(track_id: int) -> Track:
         source="bandcamp",
         id=track_id,
     )
+
+
+class TestResolveWishlistTrack:
+    """KAMP-809: a materialized wishlist track resolves through its own branch,
+    before the collection parse (which would read "wishlist" as a sale id)."""
+
+    def _setup(self, tmp_path: Path, expires: float) -> tuple[Any, Track]:
+        from kamp_core.library import LibraryIndex
+
+        idx = LibraryIndex(tmp_path / "l.db")
+        (tid,) = idx.materialize_wishlist_tracks(
+            {
+                "tralbum_id": "55",
+                "tralbum_type": "a",
+                "band_name": "B",
+                "item_title": "R",
+            },
+            [
+                {
+                    "position": 1,
+                    "track_num": 1,
+                    "title": "S",
+                    "duration": 10.0,
+                    "status": "playable",
+                    "stream_url": "https://t4.bcbits.com/old?ts=1",
+                    "stream_url_expires_at": expires,
+                }
+            ],
+        )
+        track = idx.get_track_by_id(tid)
+        assert track is not None
+        return idx, track
+
+    def test_a_fresh_cached_url_plays_without_a_refresh(self, tmp_path: Path) -> None:
+        import time
+
+        idx, track = self._setup(tmp_path, time.time() + 7200)
+        refresh_wl = MagicMock()
+        uri = resolve_playback_uri(track, idx, None, refresh_wishlist_stream=refresh_wl)
+        idx.close()
+        assert uri == "https://t4.bcbits.com/old?ts=1"
+        refresh_wl.assert_not_called()
+
+    def test_an_expired_url_refreshes_through_the_wishlist_fetcher(
+        self, tmp_path: Path
+    ) -> None:
+        idx, track = self._setup(tmp_path, 0.0)
+        collection_refresh = MagicMock()
+        refresh_wl = MagicMock(return_value=("https://t4.bcbits.com/new?ts=9", 99.0))
+        uri = resolve_playback_uri(
+            track, idx, collection_refresh, refresh_wishlist_stream=refresh_wl
+        )
+        persisted = idx.preferred_source(track.id)
+        idx.close()
+        assert uri == "https://t4.bcbits.com/new?ts=9"
+        refresh_wl.assert_called_once_with("55", "a", 1)
+        collection_refresh.assert_not_called()  # never the collection path
+        assert persisted is not None
+        assert persisted["stream_url"] == "https://t4.bcbits.com/new?ts=9"
+
+    def test_a_head_4xx_forces_a_wishlist_refresh(self, tmp_path: Path) -> None:
+        import time
+
+        idx, track = self._setup(tmp_path, time.time() + 7200)
+        refresh_wl = MagicMock(return_value=("https://t4.bcbits.com/new?ts=9", 99.0))
+        uri = resolve_playback_uri(
+            track,
+            idx,
+            None,
+            MagicMock(return_value=410),
+            refresh_wishlist_stream=refresh_wl,
+        )
+        idx.close()
+        assert uri == "https://t4.bcbits.com/new?ts=9"
+
+    def test_a_failed_refresh_falls_back_and_never_reads_the_collection(
+        self, tmp_path: Path
+    ) -> None:
+        idx, track = self._setup(tmp_path, 0.0)
+        idx.get_collection_item = MagicMock()  # type: ignore[method-assign]
+        uri = resolve_playback_uri(
+            track, idx, None, refresh_wishlist_stream=MagicMock(return_value=None)
+        )
+        idx.close()
+        assert uri == "https://t4.bcbits.com/old?ts=1"
+        idx.get_collection_item.assert_not_called()
 
 
 class TestResolveLookaheadUri:

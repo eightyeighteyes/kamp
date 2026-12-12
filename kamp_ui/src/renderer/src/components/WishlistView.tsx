@@ -17,7 +17,9 @@ import {
   wishlistKey,
   wishlistPaneState
 } from '../../../shared/wishlistView'
+import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlistTrack'
 import { WishlistAlbumView } from './WishlistAlbumView'
+import { WishlistItemMenu } from './WishlistItemMenu'
 
 // The stale note has to appear on its own while the view stays open, so the
 // clock it compares against ticks each minute.
@@ -62,21 +64,40 @@ export function WishlistCover({
 function WishlistCard({ item }: { item: WishlistItem }): React.JSX.Element {
   const openWishlistItem = useStore((s) => s.openWishlistItem)
   const open = (): void => openWishlistItem(item)
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const identity = { tralbum_id: item.tralbum_id, tralbum_type: item.tralbum_type }
   return (
-    <div
-      className="album-card"
-      tabIndex={0}
-      data-wishlist-key={wishlistKey(item)}
-      onClick={open}
-      onKeyDown={(e) => e.key === 'Enter' && open()}
-    >
-      <WishlistCover item={item} />
-      {item.tralbum_type === 't' && <div className="wishlist-track-badge">Track</div>}
-      <div className="album-info">
-        <div className="album-title">{item.item_title}</div>
-        <div className="album-artist">{item.band_name}</div>
+    <>
+      <div
+        className="album-card"
+        tabIndex={0}
+        data-wishlist-key={wishlistKey(item)}
+        onClick={open}
+        onKeyDown={(e) => e.key === 'Enter' && open()}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          setMenu({ x: e.clientX, y: e.clientY })
+        }}
+        // Drag the release to the queue panel, like a library album card.
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.effectAllowed = 'copy'
+          e.dataTransfer.setData(WISHLIST_DRAG_TYPE, encodeWishlistDrag(identity))
+        }}
+      >
+        <WishlistCover item={item} />
+        {item.tralbum_type === 't' && <div className="wishlist-track-badge">Track</div>}
+        <div className="album-info">
+          <div className="album-title">{item.item_title}</div>
+          <div className="album-artist">{item.band_name}</div>
+        </div>
       </div>
-    </div>
+      {/* Outside the card: the menu portals, but React events still bubble
+          through the component tree, and a click there must not open the card. */}
+      {menu && (
+        <WishlistItemMenu x={menu.x} y={menu.y} item={identity} onClose={() => setMenu(null)} />
+      )}
+    </>
   )
 }
 

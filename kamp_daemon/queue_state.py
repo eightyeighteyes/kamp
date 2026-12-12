@@ -7,11 +7,15 @@ one-pass test cannot see a restart regression.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
 from kamp_core.library import LibraryIndex, Track
 from kamp_core.playback import PlaybackQueue
+
+logger = logging.getLogger(__name__)
 
 
 class _PausedLoader(Protocol):
@@ -82,8 +86,32 @@ def _resolve_saved_entry(index: LibraryIndex, entry: int | str) -> Track | None:
     return t
 
 
+def _cue_uri(track: Track, resolve: Callable[[Track], str]) -> str:
+    """What mpv should open for the restored *track*.
+
+    Through the playback resolver (KAMP-809), not the stored ``playback_uri``:
+    a stream's cached link usually expires while the app is closed, and a
+    wishlist track has no other way to get a fresh one. A resolver failure
+    (relay not up yet, network down) must not stop the daemon starting, so it
+    falls back to the stored uri, which is what restore loaded before.
+    """
+    try:
+        return resolve(track)
+    except Exception:
+        logger.warning(
+            "restore: could not resolve track %s; cueing its stored uri",
+            track.id,
+            exc_info=True,
+        )
+        return track.playback_uri
+
+
 def restore_saved_queue(
-    index: LibraryIndex, queue: PlaybackQueue, engine: _PausedLoader
+    index: LibraryIndex,
+    queue: PlaybackQueue,
+    engine: _PausedLoader,
+    *,
+    resolve: Callable[[Track], str],
 ) -> None:
     """Rebuild the queue from saved state, cueing the current track paused.
 
@@ -92,6 +120,9 @@ def restore_saved_queue(
     nothing cued, whatever player state is saved: the state saver runs on its
     own thread and can re-save the last track's position after the end of the
     queue cleared it.
+
+    *resolve* is the daemon's playback resolver. It is required, not
+    defaulted, so no caller can go back to loading a raw cached link.
     """
     saved_queue = index.load_queue_state()
     saved_player = index.load_player_state()
@@ -111,6 +142,7 @@ def restore_saved_queue(
                 q_repeat,
                 finished=finished,
                 position=0.0 if saved_player is None else saved_player[1],
+                resolve=resolve,
             )
             return
 
@@ -124,7 +156,7 @@ def restore_saved_queue(
         )
         if track:
             queue.load([track], 0)
-            engine.load_paused(track.playback_uri, saved_position)
+            engine.load_paused(_cue_uri(track, resolve), saved_position)
 
 
 def _restore_queue(
@@ -139,6 +171,7 @@ def _restore_queue(
     *,
     finished: bool,
     position: float,
+    resolve: Callable[[Track], str],
 ) -> None:
     # Build old_index → new_index so the playback permutation can be remapped
     # onto the compacted list of tracks that still resolve.
@@ -167,6 +200,4 @@ def _restore_queue(
     )
     current = queue.current()
     if current:
-        # playback_uri (stream_url if available) so remote tracks get a CDN
-        # URL rather than the raw bandcamp: scheme URI.
-        engine.load_paused(current.playback_uri, position)
+        engine.load_paused(_cue_uri(current, resolve), position)

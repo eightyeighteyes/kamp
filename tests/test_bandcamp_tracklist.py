@@ -35,8 +35,19 @@ def test_a_track_with_an_mp3_is_playable_and_keeps_its_stream() -> None:
             duration=60.5,
             stream_url="https://cdn/1.mp3?ts=1000",
             status="playable",
+            position=1,
         )
     ]
+
+
+def test_position_is_page_order_and_distinct_even_when_numbers_repeat() -> None:
+    """KAMP-809 keys wishlist URIs on position: track_num can repeat
+    ([None, 1] numbers both as 1), position never does."""
+    tracks = parse_tracklist(
+        {"trackinfo": [_t(track_num=None), _t(track_num=1), _t(track_num=1)]}
+    )
+    assert [t.position for t in tracks] == [1, 2, 3]
+    assert [t.track_num for t in tracks] == [1, 1, 1]
 
 
 def test_mp3_v0_counts_as_a_stream_when_mp3_128_is_absent() -> None:

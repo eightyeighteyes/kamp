@@ -7,13 +7,15 @@ LibraryIndex and restores into a fresh PlaybackQueue, as a restart does.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from kamp_core.library import LibraryIndex, Track
 from kamp_core.playback import PlaybackQueue
+from kamp_core.server import resolve_playback_uri
 from kamp_daemon.queue_state import QueueStateWriter, restore_saved_queue
 
 
@@ -62,9 +64,16 @@ def tracks(tmp_path: Path, index: LibraryIndex) -> list[Track]:
     return out
 
 
-def _restart(index: LibraryIndex) -> tuple[PlaybackQueue, _Engine]:
+def _restart(
+    index: LibraryIndex, resolve: Callable[[Track], str] | None = None
+) -> tuple[PlaybackQueue, _Engine]:
     queue, engine = PlaybackQueue(), _Engine()
-    restore_saved_queue(index, queue, engine)
+    restore_saved_queue(
+        index,
+        queue,
+        engine,
+        resolve=resolve or (lambda t: resolve_playback_uri(t, index, None)),
+    )
     return queue, engine
 
 
@@ -180,6 +189,74 @@ class TestRestorePlaying:
         ordered, _pos = queue.queue_tracks()
         assert len(ordered) == 2
         assert ordered[0].reachable is False
+
+
+class TestRestoreResolves:
+    """KAMP-809: the cued track goes through the playback resolver, so a
+    stream whose cached link expired while the app was closed gets a fresh one
+    instead of a dead URL mpv cannot open."""
+
+    def _wishlist_track(self, index: LibraryIndex, expires_at: float) -> int:
+        item = {
+            "tralbum_id": "55",
+            "tralbum_type": "a",
+            "band_name": "Artist",
+            "item_title": "Wish",
+        }
+        ids = index.materialize_wishlist_tracks(
+            item,
+            [
+                {
+                    "position": 1,
+                    "track_num": 1,
+                    "title": "One",
+                    "duration": 100.0,
+                    "stream_url": "https://cdn.test/old.mp3",
+                    "stream_url_expires_at": expires_at,
+                    "status": "playable",
+                }
+            ],
+        )
+        return ids[0]
+
+    def test_expired_stream_is_refreshed_on_restore(self, index: LibraryIndex) -> None:
+        tid = self._wishlist_track(index, expires_at=time.time() - 10)
+        index.save_queue_state([tid], [0], 0, False, "off")
+        index.save_player_state(tid, 12.0)
+        calls: list[tuple[str, str, int]] = []
+
+        def refresh(t: str, ty: str, pos: int) -> tuple[str, float]:
+            calls.append((t, ty, pos))
+            return "https://cdn.test/new.mp3", time.time() + 3600
+
+        _, engine = _restart(
+            index,
+            lambda t: resolve_playback_uri(
+                t, index, None, refresh_wishlist_stream=refresh
+            ),
+        )
+        assert calls == [("55", "a", 1)]
+        assert engine.cued == [("https://cdn.test/new.mp3", 12.0)]
+
+    def test_single_track_fallback_also_resolves(self, index: LibraryIndex) -> None:
+        tid = self._wishlist_track(index, expires_at=time.time() - 10)
+        index.save_player_state(tid, 3.0)
+        _, engine = _restart(index, lambda t: "resolved:" + str(t.id))
+        assert engine.cued == [(f"resolved:{tid}", 3.0)]
+
+    def test_a_failing_resolver_still_restores_the_queue(
+        self, index: LibraryIndex, tracks: list[Track]
+    ) -> None:
+        # Startup must not die on a network error: cue the stored uri instead.
+        index.save_queue_state([tracks[0].id], [0], 0, False, "off")
+        index.save_player_state(tracks[0].id, 1.0)
+
+        def boom(_t: Track) -> str:
+            raise RuntimeError("relay down")
+
+        queue, engine = _restart(index, boom)
+        assert queue.current() == tracks[0]
+        assert engine.cued == [(tracks[0].playback_uri, 1.0)]
 
 
 class TestQueueStateWriter:

@@ -51,6 +51,7 @@ class _Harness:
         art_cache_dir: Path | None = None,
         art_bytes: bytes | None = b"JPEGDATA",
         tracks: Any = None,
+        materialize: Any = None,
     ) -> None:
         self.events: list[dict[str, Any]] = []
         self.fetched: list[str] = []
@@ -68,6 +69,7 @@ class _Harness:
             art_cache_dir=art_cache_dir,
             fetch_bytes=_fetch,
             tracks=tracks,
+            materialize=materialize,
         )
         self.client = TestClient(self.app)
 
@@ -189,6 +191,7 @@ def _payload(**kw: Any) -> dict[str, Any]:
         "reason": "",
         "tracks": [
             {
+                "position": 1,
                 "track_num": 1,
                 "title": "One",
                 "duration": 60.0,
@@ -223,7 +226,13 @@ class TestTracks:
         assert body["status"] == "ok"
         assert body["buy_url"] == "https://b.bandcamp.com/album/1"
         assert body["tracks"] == [
-            {"track_num": 1, "title": "One", "duration": 60.0, "status": "playable"}
+            {
+                "position": 1,
+                "track_num": 1,
+                "title": "One",
+                "duration": 60.0,
+                "status": "playable",
+            }
         ]
         assert calls == [("1", "a")]
 
@@ -278,6 +287,100 @@ class TestTracks:
         self, index: LibraryIndex
     ) -> None:
         assert self._get(_Harness(index)).status_code == 404
+
+
+class TestMaterialize:
+    """POST /api/v1/wishlist/materialize: rows for the queue (KAMP-809)."""
+
+    def _post(self, h: _Harness, tid: str = "1", ttype: str = "a") -> Any:
+        return h.client.post(
+            "/api/v1/wishlist/materialize",
+            json={"tralbum_id": tid, "tralbum_type": ttype},
+        )
+
+    def test_returns_the_track_ids(self, index: LibraryIndex) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def materialize(tid: str, ttype: str) -> dict[str, Any]:
+            calls.append((tid, ttype))
+            return {
+                "status": "ok",
+                "retry_after": 0.0,
+                "reason": "",
+                "tracks": [
+                    {"id": 11, "position": 1, "track_num": 1, "status": "playable"}
+                ],
+            }
+
+        r = self._post(_Harness(index, materialize=materialize))
+        assert r.status_code == 200
+        assert r.json()["tracks"][0]["id"] == 11
+        assert calls == [("1", "a")]
+
+    def test_not_found_is_a_404(self, index: LibraryIndex) -> None:
+        h = _Harness(index, materialize=lambda *_: {"status": "not_found"})
+        assert self._post(h).status_code == 404
+
+    def test_a_refusal_passes_through(self, index: LibraryIndex) -> None:
+        h = _Harness(
+            index,
+            materialize=lambda *_: {
+                "status": "rate_limited",
+                "retry_after": 5.0,
+                "reason": "",
+                "tracks": [],
+            },
+        )
+        body = self._post(h).json()
+        assert (body["status"], body["retry_after"]) == ("rate_limited", 5.0)
+
+    def test_without_a_provider_it_is_not_connected(self, index: LibraryIndex) -> None:
+        _seed(index, _row("1"))
+        assert self._post(_Harness(index)).json()["status"] == "not_connected"
+
+
+class TestTrackArt:
+    """KAMP-809: Now Playing and the queue ask the library art route for a
+    materialized wishlist track by id. It must answer with the wishlist row's
+    cover, not read "wishlist" out of the URI as a collection sale id."""
+
+    def test_album_art_by_track_id_serves_the_wishlist_cover(
+        self, index: LibraryIndex, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        import kamp_core.wishlist_api as wishlist_api
+        from kamp_core.playback import PlaybackQueue
+        from kamp_core.server import create_app
+
+        _seed(index, _row("55", item_art_id="987"))
+        (tid,) = index.materialize_wishlist_tracks(
+            {"tralbum_id": "55", "tralbum_type": "a", "band_name": "A Band"},
+            [{"position": 1, "track_num": 1, "title": "S", "status": "playable"}],
+        )
+        fetched: list[str] = []
+
+        def _fetch(url: str) -> bytes:
+            fetched.append(url)
+            return b"WISHART"
+
+        monkeypatch.setattr(wishlist_api, "_fetch_art_bytes", _fetch)
+        app = create_app(
+            library_path=None,
+            index=index,
+            engine=MagicMock(),
+            queue=PlaybackQueue(),
+            art_cache_dir=tmp_path / "art",
+            # A session is present, so the collection path would be tried.
+            get_bandcamp_session=lambda: {"cookies": {}},
+        )
+        r = TestClient(app).get(
+            "/api/v1/album-art",
+            params={"album_artist": "", "album": "", "track_id": tid},
+        )
+        assert r.status_code == 200
+        assert r.content == b"WISHART"
+        assert fetched == ["https://f4.bcbits.com/img/a987_10.jpg"]
 
 
 class TestThroughCreateApp:

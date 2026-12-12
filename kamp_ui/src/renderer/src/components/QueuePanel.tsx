@@ -9,17 +9,28 @@ import type { Track } from '../api/client'
 import { computeNewOrder } from '../utils/computeNewOrder'
 import { formatLongDuration } from '../utils/formatTime'
 import { formatQueueRemaining, queueRemaining } from '../../../shared/queueRemaining'
+import {
+  WISHLIST_DRAG_TYPE,
+  decodeWishlistDrag,
+  wishlistGroupKey
+} from '../../../shared/wishlistTrack'
 
 // KAMP-633: group album runs by CANONICAL album identity (the albums row via
 // album_id), never the mutable track tag — otherwise art/nav resolve to the
 // pre-rename key and break. Untagged tracks (no album_id) never group: keyed on
 // the queue index so they render as individual rows and synthetic queue-restore
 // stubs (id 0) never collide on a shared key.
+//
+// KAMP-809: a wishlist release has no album row either, but its tracks belong
+// together, so they group by the release in their URI.
 function albumRunKey(t: Track, queueIdx: number): string {
-  return t.album_id != null && t.canonical_album != null
-    ? `id:${t.album_id}`
-    : `missing:${queueIdx}`
+  if (t.album_id != null && t.canonical_album != null) return `id:${t.album_id}`
+  return wishlistGroupKey(t) ?? `missing:${queueIdx}`
 }
+
+// A run that can render as an album card: a library album or a wishlist release.
+const hasAlbumCard = (t: Track): boolean =>
+  (t.album_id != null && t.canonical_album != null) || wishlistGroupKey(t) !== null
 
 // Canonical album_artist/album for art + navigation (the albums-row key).
 const canonicalAlbumArtist = (t: Track): string => t.canonical_album_artist ?? t.album_artist
@@ -61,7 +72,8 @@ const QUEUE_DROP_TYPES = new Set([
   'text/kamp-album',
   'text/kamp-artist',
   'text/kamp-queue-idx',
-  'text/kamp-playlist'
+  'text/kamp-playlist',
+  WISHLIST_DRAG_TYPE
 ])
 function isQueueDrop(types: DOMStringList | readonly string[]): boolean {
   return Array.from(types).some((t) => QUEUE_DROP_TYPES.has(t))
@@ -107,6 +119,7 @@ export function QueuePanel(): React.JSX.Element {
   const insertIntoQueue = useStore((s) => s.insertIntoQueue)
   const insertAlbumAt = useStore((s) => s.insertAlbumAt)
   const addAlbumToQueue = useStore((s) => s.addAlbumToQueue)
+  const queueWishlist = useStore((s) => s.queueWishlist)
   const setFavorite = useStore((s) => s.setFavorite)
   const insertArtistAt = useStore((s) => s.insertArtistAt)
   const loadPlaylistTracks = useStore((s) => s.loadPlaylistTracks)
@@ -256,7 +269,7 @@ export function QueuePanel(): React.JSX.Element {
     if (!nowPlayingTrack) return null
     // An untagged now-playing track has no canonical album — render it as a row,
     // not a blank album card with default art (KAMP-633).
-    if (nowPlayingTrack.album_id == null || nowPlayingTrack.canonical_album == null) return null
+    if (!hasAlbumCard(nowPlayingTrack)) return null
     const key = albumRunKey(nowPlayingTrack, position)
 
     let start = position
@@ -475,10 +488,27 @@ export function QueuePanel(): React.JSX.Element {
     }
   }
 
+  // KAMP-809: a wishlist release or track has no ids until it is used, so the
+  // drop gives it rows, then inserts at `index` (or appends, with null).
+  // Returns true when the drop was a wishlist drag, handled or malformed.
+  function handleWishlistDrop(e: React.DragEvent, index: number | null): boolean {
+    const raw = e.dataTransfer.getData(WISHLIST_DRAG_TYPE)
+    if (!raw) return false
+    const drag = decodeWishlistDrag(raw)
+    if (drag) {
+      void queueWishlist(drag, index === null ? 'queue' : 'insert', {
+        position: drag.position,
+        index: index ?? undefined
+      })
+    }
+    return true
+  }
+
   function handleDrop(e: React.DragEvent, dropIdx: number): void {
     e.stopPropagation()
     e.currentTarget.classList.remove('drag-over')
     listRef.current?.classList.remove('queue-tail-drop')
+    if (handleWishlistDrop(e, dropIdx)) return
     const multiJson = e.dataTransfer.getData('text/kamp-queue-multi')
     const queueIdx = e.dataTransfer.getData('text/kamp-queue-idx')
     const trackId = e.dataTransfer.getData('text/kamp-track-id')
@@ -542,6 +572,7 @@ export function QueuePanel(): React.JSX.Element {
     // Fires only when dropping on the empty space below all track rows (li handlers
     // stop propagation, so this never fires when the target is a track row).
     e.currentTarget.classList.remove('queue-tail-drop')
+    if (handleWishlistDrop(e, null)) return
     const multiJson = e.dataTransfer.getData('text/kamp-queue-multi')
     const queueIdx = e.dataTransfer.getData('text/kamp-queue-idx')
     const trackId = e.dataTransfer.getData('text/kamp-track-id')
@@ -839,6 +870,7 @@ export function QueuePanel(): React.JSX.Element {
             e.preventDefault()
           }}
           onDrop={(e) => {
+            if (handleWishlistDrop(e, null)) return
             const trackId = e.dataTransfer.getData('text/kamp-track-id')
             const albumJson = e.dataTransfer.getData('text/kamp-album')
             if (trackId !== '') {

@@ -9,9 +9,11 @@
 // scratch, and Chromium on --user-data-dir=<scratch>/userData. Refuses to start
 // if 47483 or 9222 is in use: Electron would attach to the real daemon.
 //
-// Phases: grid (placement, persistence write, grid, states, live update,
-// navigation), restart (persistence across a real restart), race (config
-// delayed, must not bounce), disconnected (tab gone, lands on Library).
+// Phases: album (the album page, KAMP-808), queue (play and queue actions,
+// queue grouping, Go to Album, Now Playing art, KAMP-809), grid (placement,
+// persistence write, grid, states, live update, navigation), restart
+// (persistence across a real restart), race (config delayed, must not
+// bounce), disconnected (tab gone, lands on Library).
 // --only runs a subset, for mutation controls. Every check must pass.
 
 import { spawn, spawnSync } from "node:child_process";
@@ -41,9 +43,9 @@ if (!scratchArg) throw new Error("--scratch is required");
 const SCRATCH = resolve(scratchArg);
 const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
-const ONLY = (flag("--only") ?? "album,grid,restart,race,disconnected").split(
-  ",",
-);
+const ONLY = (
+  flag("--only") ?? "album,queue,menus,grid,restart,race,disconnected"
+).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let failures = 0;
@@ -820,6 +822,365 @@ async function phaseAlbum() {
   }
 }
 
+// KAMP-809: the album page's queue actions, the queue panel and navigation.
+// The engine is the harness's mock; the queue is real, read back over the API.
+const queueNow = async () => (await api("/api/v1/player/queue")).body;
+const wishlistUriOf = (t) =>
+  (t.sources ?? []).map((s) => s.uri).find((u) => u.includes("wishlist/")) ??
+  "";
+const clickIn = (cdp, selector) =>
+  cdp.call(
+    (pane, sel) => {
+      const el = document.querySelector(`${pane} ${sel}`);
+      if (!el) return false;
+      el.click();
+      return true;
+    },
+    PANE,
+    selector,
+  );
+
+async function phaseQueue() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+
+    // No dead buttons: a page that couldn't load its tracks offers no play.
+    await harness("bandcamp/rate-limit", { on: true });
+    check(await openCard(cdp, "a:1000006"), "a rate-limited album opens");
+    await waitFor(
+      cdp,
+      `!!document.querySelector('${PANE} [data-wishlist-refusal]')`,
+      "a refusal",
+    );
+    check(
+      (await cdp.evaluate(
+        `document.querySelectorAll('${PANE} [data-wishlist-action]').length`,
+      )) === 0,
+      "a page with no track list shows no play buttons",
+    );
+    await harness("bandcamp/rate-limit", { on: false });
+    await harness("governor/advance", { seconds: 61 });
+
+    // Add to queue: every track, in page order, as wishlist tracks.
+    check(await openCard(cdp, "a:1000001"), "an album with three tracks opens");
+    await tracksShown(cdp);
+    check(
+      JSON.stringify(
+        await cdp.evaluate(
+          `[...document.querySelectorAll('${PANE} [data-wishlist-action]')].map((b) => b.dataset.wishlistAction)`,
+        ),
+      ) === JSON.stringify(["play", "next", "queue"]),
+      "Play, Play next and Add to queue are offered",
+    );
+    await clickIn(cdp, '[data-wishlist-action="queue"]');
+    let q = null;
+    const queued = await waitUntil(
+      async () => {
+        q = await queueNow();
+        return q?.tracks?.length === 3;
+      },
+      "three tracks on the queue",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    const uris = (q?.tracks ?? []).map(wishlistUriOf);
+    check(
+      queued &&
+        JSON.stringify(uris.map((u) => u.split("/").slice(-2).join("/"))) ===
+          JSON.stringify(["a1000001/1", "a1000001/2", "a1000001/3"]),
+      "Add to queue puts the album's tracks on the main queue in page order",
+      JSON.stringify(uris),
+    );
+
+    // A row click replaces the queue and starts at that row.
+    await clickIn(cdp, '.wishlist-track[data-position="2"]');
+    const fromRow = await waitUntil(
+      async () => {
+        q = await queueNow();
+        return q?.position === 1 && q?.tracks?.length === 3;
+      },
+      "play from row 2",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      fromRow && wishlistUriOf(q.tracks[q.position]).endsWith("a1000001/2"),
+      "a row click plays the album from that track",
+      `position=${q?.position}`,
+    );
+
+    // The queue panel shows the release as one album card, not three rows.
+    await cdp.evaluate(
+      "document.querySelector('.panel-tab--queue')?.click(); true",
+    );
+    await waitFor(cdp, "!!document.querySelector('.queue-panel')", "the queue");
+    await cdp.evaluate(
+      "(() => { const b = document.querySelector('.queue-album-toggle'); if (b && b.getAttribute('aria-pressed') !== 'true') b.click(); return true })()",
+    );
+    const grouped = await waitFor(
+      cdp,
+      `[...document.querySelectorAll('.queue-album-card')].some((c) =>
+        c.querySelector('.queue-album-card-name')?.textContent === 'Harness Record 0001' &&
+        c.querySelector('.queue-album-card-count')?.textContent === '3')`,
+      "one album card for the release",
+    );
+    check(grouped, "the queue groups the wishlist release as one album card");
+
+    // Go to Album from the transport bar lands on the wishlist page.
+    await clickTab(cdp, "Library");
+    await cdp.evaluate("document.querySelector('.track-album')?.click(); true");
+    const landed = await waitFor(
+      cdp,
+      `document.querySelector('${PANE} [data-wishlist-open]')?.dataset.wishlistOpen === 'a:1000001'`,
+      "the wishlist page",
+    );
+    check(
+      landed && (await activeTab(cdp)) === "Wishlist",
+      "Go to Album on a wishlist track opens its wishlist page",
+      `tab=${await activeTab(cdp)}`,
+    );
+
+    // Now Playing shows the release cover, by the wishlist art route.
+    await clickTab(cdp, "Now Playing");
+    const art = await waitFor(
+      cdp,
+      `(document.querySelector('${PANE} .now-playing-art img')?.getAttribute('src') ?? '').includes('/api/v1/wishlist/art?tralbum_id=1000001&tralbum_type=a')`,
+      "the release cover",
+    );
+    check(art, "Now Playing shows the wishlist release's cover");
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
+// KAMP-809 follow-up: context menus and drag-and-drop for wishlist items.
+// Drags are real DragEvents with a real DataTransfer: dragstart on the source
+// (the producer's own handler writes the payload), then dragover and drop on
+// the queue target (the consumer's own handler reads it).
+const drag = (cdp, srcSel, dstSel) =>
+  cdp.call(
+    (src, dst) => {
+      const from = document.querySelector(src);
+      const to = document.querySelector(dst);
+      if (!from || !to) return { ok: false, why: `${from ? "" : src} ${to ? "" : dst}` };
+      const dt = new DataTransfer();
+      from.dispatchEvent(new DragEvent("dragstart", { bubbles: true, dataTransfer: dt }));
+      const payload = dt.getData("text/kamp-wishlist");
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        to.dispatchEvent(
+          new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }),
+        );
+      }
+      return { ok: true, payload };
+    },
+    srcSel,
+    dstSel,
+  );
+const rightClick = (cdp, selector) =>
+  cdp.call((sel) => {
+    const el = document.querySelector(sel);
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    el.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: r.left + 10,
+        clientY: r.top + 10,
+      }),
+    );
+    return true;
+  }, selector);
+// The open menu's own items (the first .track-context-menu; a submenu is a
+// second one).
+const menuItems = (cdp) =>
+  cdp.evaluate(
+    `[...(document.querySelector('.track-context-menu')?.querySelectorAll(':scope > .track-context-menu-item, :scope > div > .track-context-menu-item') ?? [])].map((b) => b.textContent.replace('›', '').trim())`,
+  );
+const clickMenuItem = (cdp, label) =>
+  cdp.call((wanted) => {
+    const b = [...document.querySelectorAll(".track-context-menu .track-context-menu-item")].find(
+      (el) => el.textContent.replace("›", "").trim() === wanted,
+    );
+    if (!b) return false;
+    b.click();
+    return true;
+  }, label);
+const queueTail = (q) =>
+  (q?.tracks ?? []).map((t) => wishlistUriOf(t).split("/").slice(-2).join("/"));
+
+async function phaseMenus() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+    await clickTab(cdp, "Wishlist");
+    await waitFor(cdp, `!!document.querySelector('${PANE} [data-wishlist-key]')`, "cards");
+    await cdp.evaluate("document.querySelector('.panel-tab--queue')?.click(); true");
+    await waitFor(cdp, "!!document.querySelector('.queue-empty')", "an empty queue");
+    // Plain rows, so a drop can target a row by its index.
+    await cdp.evaluate(
+      "(() => { const b = document.querySelector('.queue-album-toggle'); if (b && b.getAttribute('aria-pressed') === 'true') b.click(); return true })()",
+    );
+
+    // 1. Drag a grid card onto the empty queue: the whole release, in order.
+    const d1 = await drag(cdp, `${PANE} [data-wishlist-key="a:1000001"]`, ".queue-empty");
+    let q = null;
+    const dropped = await waitUntil(
+      async () => (q = await queueNow())?.tracks?.length === 3,
+      "the dropped release",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      d1.ok &&
+        dropped &&
+        JSON.stringify(queueTail(q)) ===
+          JSON.stringify(["a1000001/1", "a1000001/2", "a1000001/3"]),
+      "dragging a wishlist card onto the queue adds the release in page order",
+      `payload=${d1.payload} queue=${JSON.stringify(queueTail(q))}`,
+    );
+
+    // 2. Drag one track row onto queue row 1: that track, inserted there.
+    check(await openCard(cdp, "a:1000002"), "a two-track album opens");
+    await tracksShown(cdp);
+    await waitFor(cdp, `!!document.querySelector('.queue-panel li[data-drop-idx="1"]')`, "queue rows");
+    const d2 = await drag(
+      cdp,
+      `${PANE} .wishlist-track[data-position="2"]`,
+      '.queue-panel li[data-drop-idx="1"]',
+    );
+    const inserted = await waitUntil(
+      async () => (q = await queueNow())?.tracks?.length === 4,
+      "the dropped track",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      d2.ok && inserted && queueTail(q)[1] === "a1000002/2",
+      "dragging a wishlist track onto a queue row inserts just that track there",
+      `payload=${d2.payload} queue=${JSON.stringify(queueTail(q))}`,
+    );
+
+    // 3. A row's context menu is the library track menu, with a real track.
+    await rightClick(cdp, `${PANE} .wishlist-track[data-position="1"]`);
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the track menu");
+    const rowItems = await menuItems(cdp);
+    check(
+      ["Play Next", "Add to Queue", "Add to Favorites", "Go to Album", "Add to Playlist"].every(
+        (l) => rowItems.includes(l),
+      ) && !rowItems.includes("Go to Artist"),
+      "a track row's menu offers the track actions, and no Go to Artist without a library artist",
+      JSON.stringify(rowItems),
+    );
+    await clickMenuItem(cdp, "Play Next");
+    const nexted = await waitUntil(
+      async () => {
+        q = await queueNow();
+        return q && q.position >= 0 && queueTail(q)[q.position + 1] === "a1000002/1";
+      },
+      "play next",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(nexted, "Play Next from the track menu puts that track next", JSON.stringify(queueTail(q)));
+
+    // 4. A grid card's menu: queue actions, no library-only items, and a
+    // click on it doesn't open the card underneath.
+    await clickTab(cdp, "Wishlist");
+    await cdp.evaluate(
+      `document.querySelector('${PANE} .wishlist-album__back')?.click(); true`,
+    );
+    await waitFor(cdp, `!!document.querySelector('${PANE} [data-wishlist-key]')`, "the grid");
+    await rightClick(cdp, `${PANE} [data-wishlist-key="a:1000003"]`);
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the card menu");
+    const cardItems = await menuItems(cdp);
+    check(
+      JSON.stringify(cardItems) ===
+        JSON.stringify(["Play", "Play Next", "Add to Queue", "Add to Playlist"]),
+      "a wishlist card's menu offers Play, Play Next, Add to Queue and Add to Playlist",
+      JSON.stringify(cardItems),
+    );
+    const before = (await queueNow()).tracks.length;
+    await clickMenuItem(cdp, "Add to Queue");
+    const appended = await waitUntil(
+      async () => (q = await queueNow())?.tracks?.length === before + 2,
+      "the appended release",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      appended && queueTail(q).slice(-2).join() === "a1000003/1,a1000003/2",
+      "Add to Queue from the card menu appends the release",
+      JSON.stringify(queueTail(q)),
+    );
+    check(
+      !(await cdp.evaluate(`!!document.querySelector('${PANE} [data-wishlist-open]')`)),
+      "clicking a card's menu item does not open the card",
+    );
+
+    // 5. Add to Playlist > New Playlist from the card menu.
+    await rightClick(cdp, `${PANE} [data-wishlist-key="a:1000004"]`);
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the card menu");
+    const trigger = await cdp.call(() => {
+      const b = [...document.querySelectorAll(".track-context-menu .track-context-menu-item")].find(
+        (el) => el.textContent.includes("Add to Playlist"),
+      );
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    if (trigger) {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: trigger.x, y: trigger.y });
+    }
+    await waitFor(
+      cdp,
+      "document.querySelectorAll('.track-context-menu').length >= 2",
+      "the playlist submenu",
+    );
+    await clickMenuItem(cdp, "New Playlist");
+    let pl = null;
+    const made = await waitUntil(
+      async () => {
+        const lists = (await api("/api/v1/playlists")).body ?? [];
+        pl = lists.find((p) => p.title === "New Playlist");
+        if (!pl) return false;
+        const tracks = (await api(`/api/v1/playlists/${pl.id}/tracks`)).body ?? [];
+        return tracks.length === 2;
+      },
+      "the new playlist",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(made, "Add to Playlist > New Playlist puts the release in a new playlist");
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 async function phaseRestart() {
   // The DB persists in HOME; a fresh process reads ui.active_view from it.
   await startServer();
@@ -926,6 +1287,9 @@ async function main() {
   };
   // The album phase runs first: the grid phase ends by clearing every row.
   if (ONLY.includes("album")) await phaseAlbum();
+  // Before grid for the same reason; it needs the seeded rows.
+  if (ONLY.includes("queue")) await phaseQueue();
+  if (ONLY.includes("menus")) await phaseMenus();
   if (ONLY.includes("grid") || ONLY.includes("placement-only"))
     await phaseGrid();
   if (ONLY.includes("restart")) {

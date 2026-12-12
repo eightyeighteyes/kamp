@@ -12,8 +12,8 @@ import {
 } from './TransportIcons'
 import type { Track } from '../api/client'
 import { getPlaylistTracks } from '../api/client'
-import { albumForTrackNav } from '../utils/albumFromTrack'
 import { DuplicatePlaylistTrackModal } from './DuplicatePlaylistTrackModal'
+import { canGoToArtist } from '../utils/albumFromTrack'
 
 interface Props {
   x: number
@@ -45,8 +45,8 @@ export function QueueContextMenu({
   onClearSelection,
   onClose
 }: Props): React.JSX.Element {
+  const goToTrackAlbum = useStore((s) => s.goToTrackAlbum)
   const albums = useStore((s) => s.library.albums)
-  const selectAlbum = useStore((s) => s.selectAlbum)
   const selectArtist = useStore((s) => s.selectArtist)
   const setActiveView = useStore((s) => s.setActiveView)
   const setSearchQuery = useStore((s) => s.setSearchQuery)
@@ -140,14 +140,7 @@ export function QueueContextMenu({
               <button
                 className="track-context-menu-item"
                 onClick={() => {
-                  // KAMP-633: resolve by CANONICAL album identity (album_id), not
-                  // the mutable tag — otherwise a renamed album lands on a blank page.
-                  const found = albumForTrackNav(track, albums)
-                  // KAMP-555: dismiss the search overlay so the updated library
-                  // view is visible. No-op when search isn't open.
-                  void setSearchQuery('')
-                  void setActiveView('library')
-                  void selectAlbum(found)
+                  goToTrackAlbum(track)
                   onClose()
                 }}
               >
@@ -163,27 +156,29 @@ export function QueueContextMenu({
                 </span>
                 Go to Album
               </button>
-              <button
-                className="track-context-menu-item"
-                onClick={() => {
-                  void setSearchQuery('') // KAMP-555: dismiss search overlay
-                  void setActiveView('library')
-                  selectArtist(track.album_artist)
-                  onClose()
-                }}
-              >
-                <span
-                  style={{
-                    marginRight: 6,
-                    verticalAlign: 'middle',
-                    flexShrink: 0,
-                    display: 'inline-flex'
+              {canGoToArtist(track, albums) && (
+                <button
+                  className="track-context-menu-item"
+                  onClick={() => {
+                    void setSearchQuery('') // KAMP-555: dismiss search overlay
+                    void setActiveView('library')
+                    selectArtist(track.album_artist)
+                    onClose()
                   }}
                 >
-                  <GoToArtistIcon size={12} />
-                </span>
-                Go to Artist
-              </button>
+                  <span
+                    style={{
+                      marginRight: 6,
+                      verticalAlign: 'middle',
+                      flexShrink: 0,
+                      display: 'inline-flex'
+                    }}
+                  >
+                    <GoToArtistIcon size={12} />
+                  </span>
+                  Go to Artist
+                </button>
+              )}
               {selectedTracks.length > 0 && (
                 <button
                   className="track-context-menu-item"

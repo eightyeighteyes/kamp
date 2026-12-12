@@ -1182,6 +1182,8 @@ export const useStore = create<PlayerStore>((set, get) => ({
     } else {
       await api.addTracksToQueue(ids)
     }
+    // The queue endpoints push nothing; reload like the library album actions.
+    void get().loadQueue()
   },
   // ---------------------------------------------------------------------------
   // Crate (KAMP-650)

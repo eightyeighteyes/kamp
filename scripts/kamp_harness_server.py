@@ -2,7 +2,13 @@
 
 Usage:
     .venv/bin/python scripts/kamp_harness_server.py --home <scratch dir> \
-        [--disconnected] [--seed-wishlist N] [--port 47483]
+        [--disconnected] [--seed-wishlist N] [--port 47483] \
+        [--real-engine [--audio-port 47499]]
+
+--real-engine (KAMP-809) swaps the mocked engine for a real mpv with no sound
+device, wired with the daemon's own end-of-track, lookahead and restore code,
+and seeds wishlist albums whose stream links point at a local tone server (see
+scripts/harness_playback.py). scripts/verify_wishlist_playback.py drives it.
 
 Why not just start a daemon: on macOS dev a daemon reads the Bandcamp session
 from the Login Keychain whatever HOME says, and `core.start()` then runs a live
@@ -30,6 +36,13 @@ Harness routes (POST, JSON, same token as the API):
   /__harness/wishlist/clear           -> clears rows and the stamp, publishes
   /__harness/wishlist/add             {"tralbum_id", "tralbum_type", ...}
   /__harness/config-delay             {"seconds": float}
+
+With --real-engine:
+  /__harness/engine                   -> mpv's path and playlist, slot-1 url
+  /__harness/audio/requests           -> every request mpv made to the tones
+  /__harness/save-state               -> write the queue and position now
+  /__harness/backdate                 {"track_id"} -> age its cached link
+  /__harness/track-stats              {"ids"} -> play counts, source rows
 """
 
 from __future__ import annotations
@@ -165,6 +178,8 @@ class FakeBandcamp:
 
     def __init__(self) -> None:
         self.pages: dict[str, str] = {}
+        # Pages built per request (KAMP-809): each fetch signs fresh links.
+        self.factories: dict[str, Any] = {}
         self.requests: list[str] = []
         self.rate_limited = False
         self._lock = threading.Lock()
@@ -174,6 +189,8 @@ class FakeBandcamp:
             self.requests.append(url)
         if self.rate_limited:
             return FakeResponse("", 429)
+        if url in self.factories:
+            return FakeResponse(self.factories[url](), 200)
         # Any seeded row without a page of its own gets a plain two-track page.
         body = self.pages.get(url) or _tralbum_html(
             [
@@ -257,12 +274,95 @@ def _seed_custom_rows(index: Any) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Wishlist albums that really play (KAMP-809, --real-engine)
+# ---------------------------------------------------------------------------
+
+#: tralbum_id -> (title, one entry per track: "ok" plays, "missing" 404s).
+PLAY_ALBUMS: dict[str, tuple[str, list[str]]] = {
+    "1950001": ("Harness Play One", ["ok", "ok", "ok"]),
+    "1950002": ("Harness Play Fail", ["ok", "missing", "ok"]),
+    "1950003": ("Harness Play Refresh", ["ok", "ok"]),
+    "1950004": ("Harness Play Restart", ["ok", "ok"]),
+    # "unreleased" has no stream at all: a pre-order track.
+    "1950005": ("Harness Play Preorder", ["ok", "unreleased"]),
+}
+
+
+def play_album_url(tid: str) -> str:
+    return f"https://harness-play-{tid}.bandcamp.com/album/p{tid}"
+
+
+def tone_name(tid: str, position: int) -> str:
+    return f"{tid}-{position}"
+
+
+def _seed_play_albums(index: Any) -> None:
+    newest = time.time() + 7200
+    index.upsert_wishlist_items(
+        [
+            {
+                "tralbum_id": tid,
+                "tralbum_type": "a",
+                "band_name": "Harness Player",
+                "item_title": title,
+                "item_url": play_album_url(tid),
+                "item_art_id": str(3_000_000 + i),
+                "added": formatdate(newest - i * 60, usegmt=True),
+            }
+            for i, (tid, (title, _tracks)) in enumerate(PLAY_ALBUMS.items())
+        ],
+        walked_at=time.time(),
+    )
+
+
+def _register_play_pages(bc: FakeBandcamp, audio: Any) -> None:
+    """A page per playback album, built per request so every fetch signs
+    fresh links (a nonce in each says which fetch it came from)."""
+    from harness_playback import TRACK_SECONDS
+
+    fetches: dict[str, int] = {}
+
+    def factory(tid: str) -> Any:
+        def build() -> str:
+            fetches[tid] = fetches.get(tid, 0) + 1
+            now = time.time()
+            tracks = []
+            for pos, kind in enumerate(PLAY_ALBUMS[tid][1], start=1):
+                name = tone_name(tid, pos)
+                track: dict[str, Any] = {
+                    "track_num": pos,
+                    "title": f"Play Track {pos}",
+                    "duration": float(TRACK_SECONDS),
+                }
+                if kind == "unreleased":
+                    track.update(file=None, unreleased_track=True)
+                elif kind == "missing":
+                    track["file"] = {"mp3-128": audio.missing_url(name, now)}
+                else:
+                    track["file"] = {
+                        "mp3-128": audio.url(name, now, f"f{fetches[tid]}")
+                    }
+                tracks.append(track)
+            return _tralbum_html(tracks)
+
+        return build
+
+    for tid in PLAY_ALBUMS:
+        bc.factories[play_album_url(tid)] = factory(tid)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--home", type=Path, required=True)
     ap.add_argument("--port", type=int, default=47483)
     ap.add_argument("--disconnected", action="store_true")
     ap.add_argument("--seed-wishlist", type=int, default=0)
+    # KAMP-809: a real mpv (no sound device) and a local stream server.
+    ap.add_argument("--real-engine", action="store_true")
+    # Fixed, so a link saved before a restart still names the server after it
+    # and only its age decides whether it plays.
+    ap.add_argument("--audio-port", type=int, default=47499)
     args = ap.parse_args()
 
     home = args.home.resolve()
@@ -271,6 +371,8 @@ def main() -> int:
         _refuse(f"--home {home} is (or contains) the real home directory")
     if not _port_free(args.port):
         _refuse(f"port {args.port} is in use; quit Kamp first")
+    if args.real_engine and not _port_free(args.audio_port):
+        _refuse(f"audio port {args.audio_port} is in use")
 
     # Everything below resolves the state dir through HOME (kamp_daemon.config
     # _state_dir expands ~ at call time), so set it before any of it runs.
@@ -318,6 +420,25 @@ def main() -> int:
         _seed_wishlist(index, args.seed_wishlist)
         _seed_custom_rows(index)
 
+    audio: Any = None
+    if args.real_engine:
+        from harness_playback import AudioServer, make_tones
+
+        audio_dir = home / "audio"
+        make_tones(
+            audio_dir,
+            [
+                tone_name(tid, pos)
+                for tid, (_t, kinds) in PLAY_ALBUMS.items()
+                for pos, kind in enumerate(kinds, start=1)
+                if kind != "unreleased"
+            ],
+        )
+        audio = AudioServer(args.audio_port, audio_dir)
+        _register_play_pages(bandcamp, audio)
+        if fresh:
+            _seed_play_albums(index)
+
     # KAMP-808: the real WishlistTracklists over the real discovery source and
     # parser. Only the session is fake, and the governor's clock.
     gov_clock = FakeClock()
@@ -338,9 +459,38 @@ def main() -> int:
         token_file.chmod(0o600)
     token = token_file.read_text().strip()
 
-    engine = MagicMock()
-    engine.state = PlaybackState()
-    engine.current_position.side_effect = lambda: engine.state.position
+    queue = PlaybackQueue()
+    engine: Any
+    if args.real_engine:
+        from harness_playback import HeadlessEngine, wire_engine
+
+        from kamp_core.server import resolve_lookahead_uri, resolve_playback_uri
+
+        engine = HeadlessEngine("mpv", metering=False)
+
+        # The daemon's resolver, with the wishlist refresh it passes. No HEAD
+        # check: the stream server is http://, which the check skips anyway.
+        def _resolve(t: Any) -> str:
+            return resolve_playback_uri(
+                t, index, None, None, refresh_wishlist_stream=tracklists.refresh_stream
+            )
+
+        def _resolve_next(t: Any) -> str | None:
+            return resolve_lookahead_uri(
+                t, index, None, None, refresh_wishlist_stream=tracklists.refresh_stream
+            )
+
+        wire_engine(
+            engine=engine,
+            queue=queue,
+            index=index,
+            resolve=_resolve,
+            resolve_next=_resolve_next,
+        )
+    else:
+        engine = MagicMock()
+        engine.state = PlaybackState()
+        engine.current_position.side_effect = lambda: engine.state.position
 
     def _on_ui_state_set(key: str, value: str) -> None:
         index.set_setting(key, value)
@@ -353,7 +503,7 @@ def main() -> int:
     app = create_app(
         index=index,
         engine=engine,
-        queue=PlaybackQueue(),
+        queue=queue,
         library_path=music,
         ui_active_view=index.get_setting("ui.active_view") or "library",
         on_ui_state_set=_on_ui_state_set,
@@ -364,7 +514,28 @@ def main() -> int:
         art_cache_dir=state / "art_cache",
         auth_token=token,
         wishlist_tracks=lambda tid, ttype: tracklists.get(tid, ttype).to_dict(),
+        wishlist_materialize=tracklists.materialize,
+        refresh_wishlist_stream=tracklists.refresh_stream,
     )
+
+    if args.real_engine:
+        _real_engine_routes(app, index, queue, engine, audio)
+        # The daemon pushes track.changed after each advance (its notify
+        # wrapper); the renderer's queue panel follows that event.
+        inner = engine.on_track_end
+
+        def _notify(had_lookahead: bool) -> None:
+            inner(had_lookahead)
+            app.state.notify_track_changed()
+
+        engine.on_track_end = _notify
+
+        from kamp_daemon.queue_state import restore_saved_queue
+
+        # The daemon's restore, through the same resolver (KAMP-809).
+        restore_saved_queue(index, queue, engine, resolve=_resolve)
+        if queue.current() is not None:
+            engine.preload_next(queue.peek_next())
 
     control: dict[str, float] = {"config_delay": 0.0, "tracks_hits": 0}
 
@@ -451,11 +622,85 @@ def main() -> int:
 
     print(
         f"kamp_harness_server: home={home} port={args.port}"
-        f" connected={not args.disconnected} fresh_db={fresh}",
+        f" connected={not args.disconnected} fresh_db={fresh}"
+        f" real_engine={args.real_engine}",
         flush=True,
     )
+    if args.real_engine:
+        # A shutdown hook, not a finally: uvicorn re-raises SIGTERM after it
+        # stops, which ends the process before a finally after run() could
+        # run, and every stop left its mpv behind.
+        app.router.on_shutdown.append(engine.shutdown)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0
+
+
+def _real_engine_routes(
+    app: Any, index: Any, queue: Any, engine: Any, audio: Any
+) -> None:
+    """Harness routes for --real-engine: read mpv and the stream server, and
+    set up the states a check needs."""
+    from harness_playback import mpv_get
+
+    from kamp_core.wishlist_identity import parse_wishlist_uri
+    from kamp_daemon.queue_state import QueueStateWriter
+
+    @app.post("/__harness/engine")
+    def _engine() -> dict[str, Any]:
+        playlist = mpv_get(engine, "playlist") or []
+        return {
+            "path": mpv_get(engine, "path"),
+            "playlist": [e.get("filename") for e in playlist],
+            "lookahead_url": getattr(engine, "_lookahead_url"),
+            "playing": engine.state.playing,
+            "last_end_reason": engine.last_end_reason,
+        }
+
+    @app.post("/__harness/audio/requests")
+    def _audio_requests() -> dict[str, Any]:
+        return {"requests": audio.log()}
+
+    @app.post("/__harness/save-state")
+    def _save_state() -> dict[str, Any]:
+        """What the daemon's state saver writes, now, instead of within 5 s."""
+        QueueStateWriter(index, queue).tick()
+        current = queue.current()
+        if current is not None:
+            index.save_player_state(current.id, engine.state.position)
+        return {"ok": True}
+
+    @app.post("/__harness/backdate")
+    def _backdate(body: dict[str, Any]) -> dict[str, Any]:
+        """Age a track's cached stream link past expiry, as two days closed would."""
+        tid = int(body["track_id"])
+        row = index._conn.execute(
+            "SELECT id, uri FROM track_sources WHERE track_id = ? AND kind = 'stream'",
+            (tid,),
+        ).fetchone()
+        ref = parse_wishlist_uri(str(row["uri"]))
+        assert ref is not None, row["uri"]
+        _type, tralbum_id, position = ref
+        stale = audio.url(
+            tone_name(tralbum_id, position), time.time() - 2 * 86400, "stale"
+        )
+        index.update_stream_url_for_source(int(row["id"]), stale, 1.0)
+        return {"stale_url": stale}
+
+    @app.post("/__harness/track-stats")
+    def _track_stats(body: dict[str, Any]) -> dict[str, Any]:
+        ids = [int(i) for i in body["ids"]]
+        marks = ",".join("?" * len(ids))
+        counts = {
+            int(r["id"]): int(r["play_count"] or 0)
+            for r in index._conn.execute(
+                f"SELECT id, play_count FROM tracks_with_stats WHERE id IN ({marks})",
+                ids,
+            )
+        }
+        sources = index._conn.execute(
+            f"SELECT COUNT(*) FROM track_sources WHERE track_id IN ({marks})", ids
+        ).fetchone()[0]
+        return {"play_counts": counts, "sources": int(sources)}
 
 
 if __name__ == "__main__":

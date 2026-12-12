@@ -840,6 +840,7 @@ def _cmd_daemon(
     from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
 
     from .discovery_preview import PreviewPlayer
+    from .lookahead import make_preload_on_file_loaded, make_remote_lookahead
     from .queue_state import QueueStateWriter, restore_saved_queue
     from .track_end import make_queue_advance, make_scrobble_on_end
     from .wishlist import (
@@ -1018,42 +1019,20 @@ def _cmd_daemon(
         ),
     )
 
-    def _prefetch_remote_lookahead(nxt: Track) -> None:
-        """Resolve *nxt*'s playable uri and wire it into mpv's slot-1 lookahead.
-
-        The uri comes from the DB's preferred source: a CDN URL for a stream, or
-        the local path of a downloaded purchase whose queue snapshot is stale
-        (KAMP-790). preload_next_url() rejects stale results automatically if
-        the queue has changed by the time the resolve completes.
-        """
-        uri = resolve_lookahead_uri(
+    # Wired before the restore-path preload_next below so it fires there too.
+    # A lambda for the same late-binding reason as uri_for above.
+    engine.on_remote_lookahead = make_remote_lookahead(
+        engine=engine,
+        resolve=lambda nxt: resolve_lookahead_uri(
             nxt,
             index,
             _refresh_stream_url,
             _check_stream_url,
             refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
-        )
-        if uri is not None and nxt.id is not None:
-            engine.preload_next_url(uri, nxt.id)
-
-    def _on_remote_lookahead(nxt: Track) -> None:
-        # The engine calls this from every preload_next site, including the
-        # mpv reader thread and API handlers. A refresh is an HTTP request, so
-        # resolve on a thread of its own.
-        threading.Thread(
-            target=_prefetch_remote_lookahead, args=(nxt,), daemon=True
-        ).start()
-
-    # Wired before the restore-path preload_next below so it fires there too.
-    engine.on_remote_lookahead = _on_remote_lookahead
-
-    def _on_file_loaded() -> None:
-        # Prime or refresh the gapless lookahead whenever a new file starts.
-        # retry=True re-resolves a remote next-track whose earlier resolve left
-        # slot 1 empty (e.g. at restore, before the proxy relay was up).
-        engine.preload_next(queue.peek_next(), retry=True)
-
-    engine.on_file_loaded = _on_file_loaded
+        ),
+    )
+    # Prime or refresh the gapless lookahead whenever a new file starts.
+    engine.on_file_loaded = make_preload_on_file_loaded(engine=engine, queue=queue)
 
     # Set up Last.fm scrobbler.  The ref is a mutable box so the connect /
     # disconnect endpoints can replace the scrobbler at runtime without

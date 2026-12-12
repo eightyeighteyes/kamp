@@ -49,7 +49,7 @@ const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
 const ONLY = (
   flag("--only") ??
-  "album,queue,purchase,menus,remove,sort,grid,restart,race,disconnected,seek"
+  "album,queue,purchase,menus,remove,sort,scroll,grid,restart,race,disconnected,seek"
 ).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1007,8 +1007,11 @@ async function phaseQueue() {
 // snapshots; after the sync's promotion, Go to Album (queue menu) and the
 // transport's title must open the owned album in the Library, not the
 // single-track card the snapshot's NULL album_id led to.
-const PURCHASE_KEY = "a:1000010";
-const PURCHASE_TITLE = "Harness Record 0010";
+// An album no other phase touches: buying it takes it off the wishlist, and
+// the remove phase uses 1000010-1000012 later in the same scratch DB.
+const PURCHASE_ID = "1000020";
+const PURCHASE_KEY = `a:${PURCHASE_ID}`;
+const PURCHASE_TITLE = "Harness Record 0020";
 async function phasePurchase() {
   await startServer();
   const cdp = await startElectron();
@@ -1029,7 +1032,7 @@ async function phasePurchase() {
         q = await queueNow();
         return (
           q?.tracks?.length === 2 &&
-          q.tracks.every((t) => wishlistUriOf(t).includes("a1000010/"))
+          q.tracks.every((t) => wishlistUriOf(t).includes(`a${PURCHASE_ID}/`))
         );
       },
       "the wishlist album on the queue",
@@ -1044,7 +1047,7 @@ async function phasePurchase() {
       JSON.stringify((q?.tracks ?? []).map((t) => t.album_id)),
     );
 
-    const purchase = await harness("buy", { tralbum_id: "1000010", sync: true });
+    const purchase = await harness("buy", { tralbum_id: PURCHASE_ID, sync: true });
     bought += 1; // it leaves the grid
     check(
       purchase.body?.promoted === 2,
@@ -1485,6 +1488,124 @@ const sortState = (cdp) =>
     `document.querySelector('${PANE} [data-wishlist-sort]')?.dataset.wishlistSort ?? null`,
   );
 
+// KAMP-827: the grid keeps its scroll position across a visit to an album.
+// The grid unmounts while an album is open, so without a retained offset it
+// comes back at the top.
+const mainScrollTop = (cdp) =>
+  cdp.evaluate("document.querySelector('.main-content')?.scrollTop ?? null");
+// Cards whose art box is inside the scroller's visible area.
+const visibleCards = (cdp) =>
+  cdp.evaluate(`(() => {
+    const sc = document.querySelector('.main-content').getBoundingClientRect();
+    return [...document.querySelectorAll('${PANE} [data-wishlist-key]')]
+      .filter((c) => {
+        const r = c.getBoundingClientRect();
+        return r.bottom > sc.top && r.top < sc.bottom;
+      })
+      // A row with no art id has no <img> at all, so nothing to wait for.
+      .map((c) => ({
+        key: c.dataset.wishlistKey,
+        art: !c.querySelector('img') || !!c.querySelector('.album-art.has-art'),
+      }));
+  })()`);
+
+async function phaseScroll() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+    await clickTab(cdp, "Wishlist");
+    await waitFor(
+      cdp,
+      `document.querySelectorAll('${PANE} [data-wishlist-key]').length > 100`,
+      "the grid",
+    );
+    await cdp.evaluate(
+      "document.querySelector('.main-content').scrollTop = 4000; true",
+    );
+    await sleep(500);
+    const before = await mainScrollTop(cdp);
+    check(before > 1000, "the grid scrolls well past the top", `scrollTop=${before}`);
+    const shown = await visibleCards(cdp);
+    // Open a card that is on screen, the way a user would.
+    const target = shown[Math.floor(shown.length / 2)]?.key;
+    const opened = await cdp.call(
+      (pane, k) => {
+        const c = [...document.querySelectorAll(`${pane} [data-wishlist-key]`)].find(
+          (el) => el.dataset.wishlistKey === k,
+        );
+        if (!c) return false;
+        c.click();
+        return true;
+      },
+      PANE,
+      target,
+    );
+    check(
+      opened &&
+        (await waitFor(
+          cdp,
+          `!!document.querySelector('${PANE} [data-wishlist-open]')`,
+          "the album page",
+        )),
+      "a card in the middle of the grid opens",
+      target,
+    );
+    await cdp.evaluate(
+      `document.querySelector('${PANE} .wishlist-album__back').click(); true`,
+    );
+    await waitFor(
+      cdp,
+      `!!document.querySelector('${PANE} [data-wishlist-key]')`,
+      "the grid again",
+    );
+    const after = await mainScrollTop(cdp);
+    check(
+      Math.abs(after - before) <= 1,
+      "back from an album, the grid is where it was",
+      `before=${before} after=${after}`,
+    );
+    const again = await visibleCards(cdp);
+    check(
+      again.some((c) => c.key === target),
+      "the opened card is on screen again",
+      `target=${target}`,
+    );
+    const arted = await waitUntil(
+      async () => (await visibleCards(cdp)).every((c) => c.art),
+      "art for the restored cards",
+      15000,
+    )
+      .then(() => true)
+      .catch(() => false);
+    check(
+      arted,
+      "the cards in view at the restored position show their art",
+      JSON.stringify((await visibleCards(cdp)).filter((c) => !c.art).map((c) => c.key)),
+    );
+
+    // Another tab and back keeps it too (App's per-view offset).
+    await clickTab(cdp, "Library");
+    await sleep(300);
+    await clickTab(cdp, "Wishlist");
+    await sleep(300);
+    check(
+      Math.abs((await mainScrollTop(cdp)) - before) <= 1,
+      "switching tabs and back keeps the grid's position",
+      `scrollTop=${await mainScrollTop(cdp)}`,
+    );
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 async function phaseSort() {
   await startServer();
   const cdp = await startElectron();
@@ -1791,6 +1912,7 @@ async function main() {
   if (ONLY.includes("menus")) await phaseMenus();
   if (ONLY.includes("remove")) await phaseRemove();
   if (ONLY.includes("sort")) await phaseSort();
+  if (ONLY.includes("scroll")) await phaseScroll();
   if (ONLY.includes("grid") || ONLY.includes("placement-only"))
     await phaseGrid();
   if (ONLY.includes("restart")) {

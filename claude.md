@@ -213,6 +213,13 @@ A queued wishlist album that got bought still navigated as a wishlist release. T
 - **The renderer already reloads the queue on `library.changed`, and every WS ping re-serializes the player state.** Fixing the serializer was enough. A snapshot refresh driven by the sync subprocess would have needed a new `Syncer` callback, the KAMP-436 shape.
 - **`/__harness/buy` with `sync: true` runs the sync's promotion and upsert** (`kamp_harness_server.py: _sync_purchase`), for any check that needs a purchase to land under a live queue.
 
+## Every view scrolls the same `.main-content` — KAMP-827
+The Library and Wishlist both swap their grid for an album page, so the grid unmounts and its offset is lost. `useRetainedScroll(key)` (`hooks/useRetainedScroll.ts`) keeps one offset per view across that swap. App's `viewScrollRef` already covers tab switches; the hook covers only the swap.
+- **Read and write the offset only while the grid's own pane is active** (`closest('.view-pane--active')`). Every pane stays mounted, and they all share one scroller. A grid that mounts or unmounts in the background (an album opened from another view, a bought wishlist page closing) would otherwise move the visible view or save its offset.
+- **Native `loading="lazy"` needs no help after a restore.** The layout effect scrolls before paint, so the cards are on screen when the browser decides what to load.
+- **The harness has no local library album** (the KAMP-818 note), so the Library's side of the shared hook is covered by typecheck only.
+- **Run a new `verify_wishlist_view.mjs` phase in the full driver, not just `--only`.** The phases share one scratch DB. KAMP-826's purchase phase bought `a:1000010`, which the remove phase right-clicks later. Run alone, every phase passed. Run in full, the remove phase failed and the grid count was off by one. Before picking a seeded row for a phase that buys or removes, grep the driver for its id.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

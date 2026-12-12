@@ -25,6 +25,7 @@ import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlist
 import { WishlistAlbumView } from './WishlistAlbumView'
 import { WishlistItemMenu } from './WishlistItemMenu'
 import { useWishlistRemove } from '../hooks/useWishlistRemove'
+import { useRetainedScroll } from '../hooks/useRetainedScroll'
 
 // The stale note has to appear on its own while the view stays open, so the
 // clock it compares against ticks each minute.
@@ -155,6 +156,10 @@ function WishlistGrid(): React.JSX.Element {
     }
   }
   const sorted = useMemo(() => sortWishlist(items, sort.order, sort.dir), [items, sort])
+  // KAMP-827: the grid unmounts while an album is open; back lands where it
+  // was. Lazy art needs nothing extra: the cards are on screen before paint,
+  // so the browser loads their covers as it would after a scroll.
+  const containerRef = useRetainedScroll<HTMLDivElement>('wishlist')
 
   const renderBody = (): React.JSX.Element => {
     if (state === 'loading') return <div className="album-grid-empty">Loading your wishlist…</div>
@@ -181,7 +186,7 @@ function WishlistGrid(): React.JSX.Element {
   }
 
   return (
-    <div className="album-grid-container" data-wishlist-state={state}>
+    <div className="album-grid-container" data-wishlist-state={state} ref={containerRef}>
       {state === 'items' && (
         <div className="album-grid-toolbar" data-wishlist-sort={`${sort.order}:${sort.dir}`}>
           <SortControl

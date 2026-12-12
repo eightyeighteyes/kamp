@@ -226,6 +226,13 @@ Now Playing's "Copy Bandcamp link" read only the library album's `album_url`, so
 - **A context menu that renders nothing must not swallow the right-click.** Return before `preventDefault` when there is no target, as the handler already did.
 - **Stub `navigator.clipboard.writeText` over CDP and read back what it was given.** That checks the copied value, not just that a menu item exists, and it never touches the real clipboard.
 
+## An MSYS2 package can stop pulling in a DLL it links — KAMP-830
+The v1.29.0 Windows build failed with no change in the repo: after an MSYS2 update (ffmpeg 9.1), mpv's chain imported `libcurl-4.dll`, but pacman no longer installed `mingw-w64-ucrt-x86_64-curl`. `ldd` found Strawberry Perl's copy on the runner PATH, and the KAMP-751 allowlist failed the build, as it should.
+- **Of the REJECTED lines, only the first-level one is the real gap.** `libgss-3`, `libnettle-8` and `libpsl-5` were Strawberry curl's own deps, so they vanish once the real package is installed. Fix the DLL a staged binary imports, not its transitive tail.
+- **Add the package explicitly to `$packages`.** pacman can't know about a dependency the package forgot to declare.
+- **A release run builds from its tag, so a fix on main can't repair it.** Ship it as a patch release, and verify it first with `gh workflow run build-app.yml --ref <branch>`.
+- **PowerShell 5.1's `Out-File -Encoding utf8` writes a BOM, and `git commit -F` keeps it in the subject.** A BOM'd `fix(...)` subject fails the conventional-commit check, and release-please skips it. Write message files with `[IO.File]::WriteAllText($p, $s, (New-Object Text.UTF8Encoding $false))`.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

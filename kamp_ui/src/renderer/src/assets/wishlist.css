@@ -82,6 +82,45 @@
 }
 
 /* KAMP-808: the [Buy] pill, the track list and its states. */
+/* KAMP-814: the "last free listen" nudge. Bottom-left, clear of the flash
+   toast (bottom-right); interactive, unlike the toast. */
+.streaming-nudge {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+  color: var(--text);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.55);
+}
+
+.streaming-nudge__buy {
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.streaming-nudge__close {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 16px;
+  cursor: pointer;
+}
+
 /* KAMP-809: the queue actions sit in one row with [Buy], which stays last. */
 .wishlist-album__actions {
   display: flex;

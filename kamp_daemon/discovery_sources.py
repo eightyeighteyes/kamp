@@ -890,7 +890,7 @@ class BandcampDiscoverySource(DiscoverySource):
         makes the *crate builder* back off -- the cost lands on the background
         work rather than on the click.
         """
-        from .bandcamp import parse_tralbum, stream_url_expiry
+        from .bandcamp import parse_tracklist, parse_tralbum, stream_url_expiry
 
         # item_url is remote data read back out of discovery_items, so it gets
         # the same host check the art proxy applies (KAMP-649). A Bandcamp Pro
@@ -919,24 +919,20 @@ class BandcampDiscoverySource(DiscoverySource):
             _preview_unavailable("no_tralbum", candidate.item_url)
             return []
 
-        # A standalone single-track page exposes its lone track with
-        # track_num=None; it is #1 everywhere else in kamp, so match that here.
-        is_single = tralbum.get("item_type") == "track"
-        out: list[PreviewStream] = []
-        for track in tralbum.get("trackinfo") or []:
-            files = track.get("file") or {}
-            url = files.get("mp3-128") or files.get("mp3-v0")
-            if not url:
-                continue  # unreleased / pre-order tracks carry no stream
-            out.append(
-                PreviewStream(
-                    url=url,
-                    track_num=int(track.get("track_num") or (1 if is_single else 1)),
-                    title=track.get("title") or "",
-                    duration=float(track.get("duration") or 0.0),
-                    expires_at=stream_url_expiry(url),
-                )
+        # parse_tracklist is the one definition of a playable track (KAMP-808),
+        # shared with the wishlist album page. A preview only wants the ones
+        # with a stream; unreleased and not-streamable tracks are skipped.
+        out = [
+            PreviewStream(
+                url=track.stream_url,
+                track_num=track.track_num,
+                title=track.title,
+                duration=track.duration,
+                expires_at=stream_url_expiry(track.stream_url),
             )
+            for track in parse_tracklist(tralbum)
+            if track.stream_url
+        ]
         if not out:
             # The cause KAMP-670's gather-time filter is meant to pre-empt. If
             # this still appears after that shipped, the surface did not tell us

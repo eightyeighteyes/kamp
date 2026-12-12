@@ -1681,6 +1681,68 @@ def stream_url_expiry(url: str) -> float:
     return time.time() + _STREAM_URL_TTL
 
 
+@dataclass(frozen=True)
+class AlbumTrack:
+    """One track on a Bandcamp album page, as the page describes it (KAMP-808).
+
+    ``status`` is the one definition of whether a track can be streamed:
+
+    * ``playable`` -- the page carries an ``mp3-128`` (or ``mp3-v0``) URL.
+    * ``unreleased`` -- a pre-order track: ``unreleased_track`` is set, or the
+      whole album is a pre-order.
+    * ``not_streamable`` -- no stream and not a pre-order. The artist turned
+      streaming off (Bandcamp Pro "Optional Streaming"). KAMP-805 found this
+      shape (file null, streaming null, unreleased_track false) on a real page;
+      treating it as a pre-order tells the user to wait for something that is
+      not coming.
+
+    ``stream_url`` is a signed CDN URL that expires in about a day
+    (:func:`stream_url_expiry`). Never persist it, and never hand it to the
+    renderer.
+    """
+
+    track_num: int
+    title: str
+    duration: float
+    stream_url: str | None
+    status: str  # 'playable' | 'unreleased' | 'not_streamable'
+
+
+def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
+    """Every track on a parsed ``data-tralbum`` blob, in page order.
+
+    Numbering: ``track_num`` when the page gives one, else the track's 1-based
+    position. A single-track page exposes ``track_num=None`` (KAMP-526) and is
+    #1 by position; an album page with missing numbers keeps distinct ones
+    rather than collapsing every track onto #1.
+    """
+    preorder_album = bool(tralbum.get("album_is_preorder"))
+    out: list[AlbumTrack] = []
+    for position, track in enumerate(tralbum.get("trackinfo") or [], start=1):
+        files = track.get("file") or {}
+        stream = files.get("mp3-128") or files.get("mp3-v0") or None
+        if stream:
+            status = "playable"
+        elif track.get("unreleased_track") or preorder_album:
+            status = "unreleased"
+        else:
+            status = "not_streamable"
+        try:
+            number = int(track.get("track_num") or 0)
+        except (TypeError, ValueError):
+            number = 0
+        out.append(
+            AlbumTrack(
+                track_num=number if number > 0 else position,
+                title=str(track.get("title") or ""),
+                duration=float(track.get("duration") or 0.0),
+                stream_url=stream,
+                status=status,
+            )
+        )
+    return out
+
+
 def fetch_stream_url(
     album_url: str,
     track_number: int,

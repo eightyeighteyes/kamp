@@ -25,7 +25,8 @@ Checks:
   9  a pre-order track handed to play-files never reaches the queue
   10 a streaming limit of 1: the player state carries it on the first play,
      one clean end caps the track, the album page says capped, and play-files
-     refuses it (KAMP-814)
+     refuses it (KAMP-814); so do a queue double-click (skip-to) and
+     Previous, while the next track keeps playing (KAMP-821)
   11 repeat single on a limit of 2: the first replay is gapless, the second
      play's replay is never armed, and playback stops on the capped track,
      which stays current with a capped streaming limit (KAMP-820). The
@@ -352,15 +353,26 @@ def check_10_streaming_limit(h: Harness) -> str:
     # Track 1 plays to its end: one complete play, the limit.
     wait_until(lambda: h.queue()["position"] >= 1, 25, "track 1 to end")
     assert h.stats(ids)["play_counts"][ids[0]] == 1
+    wait_until(lambda: _path_is(h, P_CAPPED, 2), 10, "mpv to play track 2")
+    # KAMP-821: a double-click on the capped track in the queue is refused,
+    # and so is Previous; track 2 keeps playing either way.
+    skip = h._req_status("/api/v1/player/queue/skip-to", {"position": 0})
+    assert skip == 409, f"skip-to answered {skip}"
+    h.post("/api/v1/player/prev")
+    time.sleep(1)
+    assert _path_is(h, P_CAPPED, 2), f"mpv moved to {h.engine()['path']}"
+    assert h.queue()["position"] == 1, h.queue()["position"]
+    assert h.stats(ids)["play_counts"][ids[0]] == 1
     h.stop_playback()
     page = h.get(f"/api/v1/wishlist/tracks?tralbum_id={P_CAPPED}&tralbum_type=a")
     statuses = [t["status"] for t in page["tracks"]]
     assert statuses == ["capped", "playable"], statuses
-    # Asked to play it anyway, the daemon queues nothing. (play-files leaves
-    # the queue as it was when nothing is playable, and queue/clear keeps the
-    # current track, so check only that the capped one never appears.)
+    # Asked to play it anyway, the daemon refuses and queues nothing.
+    # (queue/clear keeps the current track, so check only that the capped
+    # one never appears.)
     h.post("/api/v1/player/queue/clear")
-    h.post("/api/v1/player/play-files", {"ids": [ids[0]], "start_index": 0})
+    refused = h._req_status("/api/v1/player/play-files", {"ids": [ids[0]]})
+    assert refused == 409, f"play-files answered {refused}"
     queued = [t["id"] for t in h.queue()["tracks"]]
     assert ids[0] not in queued, queued
     single = h._req_status("/api/v1/player/queue/add", {"id": ids[0]})

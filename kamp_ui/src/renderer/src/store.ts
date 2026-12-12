@@ -594,6 +594,23 @@ const _downloadBarRaw = (
 const _ratchetFloor = (prevFloor: number, raw: number): number =>
   Math.min(99, Math.max(prevFloor, raw))
 
+// KAMP-821: the daemon refuses to start a track that can't play now (a capped
+// wishlist track, a pre-order) and changes nothing. That's an answer, not a
+// failure: say so, and return true. Any other error still throws.
+async function refusedIfUnavailable(
+  get: () => PlayerStore,
+  start: () => Promise<unknown>
+): Promise<boolean> {
+  try {
+    await start()
+    return false
+  } catch (err) {
+    if (!api.isUnavailable(err)) throw err
+    get().showFlashToast('That track can’t be played right now')
+    return true
+  }
+}
+
 export const useStore = create<PlayerStore>((set, get) => ({
   player: initialPlayer,
   preMuteVolume: 100,
@@ -1753,13 +1770,14 @@ export const useStore = create<PlayerStore>((set, get) => ({
   },
 
   playPlaylist: async (playlistId, startIndex = 0) => {
-    await api.playPlaylist(playlistId, startIndex)
+    if (!(await refusedIfUnavailable(get, () => api.playPlaylist(playlistId, startIndex)))) {
+      void get().loadPlaylists()
+    }
     void get().loadQueue()
-    void get().loadPlaylists()
   },
 
   playFiles: async (trackIds, startIndex = 0) => {
-    await api.playFiles(trackIds, startIndex)
+    await refusedIfUnavailable(get, () => api.playFiles(trackIds, startIndex))
     void get().loadQueue()
   },
 
@@ -2059,7 +2077,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
   },
 
   skipToQueueTrack: async (position) => {
-    await api.skipToQueueTrack(position)
+    await refusedIfUnavailable(get, () => api.skipToQueueTrack(position))
     void get().loadQueue()
   },
 

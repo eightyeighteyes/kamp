@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable
 
+from kamp_core.playability import first_playable
+
 if TYPE_CHECKING:
     from kamp_core.library import LibraryIndex, Track
     from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
@@ -37,44 +39,6 @@ _CLEAN_END = "eof"
 def ended_cleanly(engine: MpvPlaybackEngine) -> bool:
     """True when the file that just ended played to its end, not a failed load."""
     return engine.last_end_reason == _CLEAN_END
-
-
-def _playable(index: LibraryIndex, track: Track) -> bool:
-    """True when the queue may start *track*: reachable, and available in the DB."""
-    if not track.reachable:
-        return False
-    if not track.id:
-        return True  # nothing to re-read; the snapshot is all there is
-    fresh = index.get_track_by_id(track.id)
-    if fresh is None:
-        return True  # let the resolver decide, as before
-    if not fresh.is_available:
-        logger.info("track end: skipping unavailable track %s", track.id)
-        return False
-    return True
-
-
-def _first_playable(
-    index: LibraryIndex, queue: PlaybackQueue, track: Track | None
-) -> Track | None:
-    """Advance past tracks that can't play, or None when none can.
-
-    Skips unreachable stub tracks (remote tracks missing from the DB) and
-    tracks unavailable NOW: a pre-order, a retired wishlist track, or one at
-    its streaming limit (KAMP-814). Reads the DB, not the queue's snapshot
-    (KAMP-790), which can be hours old.
-
-    At most one pass over the queue (KAMP-820). Under repeat single next()
-    returns the same track forever, and under repeat queue or album a queue
-    with nothing playable cycles forever; both used to spin this loop.
-    """
-    tried = 0
-    while track is not None and not _playable(index, track):
-        tried += 1
-        if tried >= max(queue.track_count, 1):
-            return None
-        track = queue.next()
-    return track
 
 
 def make_queue_advance(
@@ -109,7 +73,8 @@ def make_queue_advance(
                     engine.last_end_reason,
                     finished.file_path,
                 )
-        track = _first_playable(index, queue, head)
+        # Skip what can't play now (KAMP-814), at most one pass (KAMP-820).
+        track = first_playable(index, queue, head, queue.next)
         # When the first candidate was refused, mpv may already be playing it
         # gaplessly (KAMP-820). The lookahead refuses only tracks unavailable
         # when it armed slot 1, but a track can turn unavailable during the

@@ -28,8 +28,9 @@ htmlcov/
 # macOS
 .DS_Store
 
-# Claude
-.claude/
+# Claude: local settings and worktrees stay out; project skills are shared.
+.claude/*
+!.claude/skills/
 
 # App bundle build artifacts (generated; not committed)
 kamp_ui/resources/kamp/

@@ -18,6 +18,7 @@ import { AlbumMetaPanel } from './AlbumMetaPanel'
 import { MusicBrainzModal } from './MusicBrainzModal'
 import type { MBApplyPayload } from './MusicBrainzModal'
 import { AlbumArtModal } from './AlbumArtModal'
+import { AlbumHero, AlbumPlayControls, HERO_DEFAULT } from './AlbumHero'
 import {
   BandcampIcon,
   CloudIcon,
@@ -26,8 +27,6 @@ import {
   PencilIcon,
   PlayIcon,
   PauseIcon,
-  QueueAddIcon,
-  PlayNextIcon,
   RemoveFromQueueIcon,
   ShareIcon,
   WarnIcon
@@ -37,7 +36,6 @@ import { formatTime, formatLongDuration } from '../utils/formatTime'
 
 const TOAST_TTL = 10_000 // ms
 
-const HERO_DEFAULT = 45
 const HERO_MIN = 15
 const HERO_KEY = 'kamp:hero-height-pct'
 const ART_OFFSET_DEFAULT = 0
@@ -60,27 +58,6 @@ type MBFetchState =
   | { status: 'loading' }
   | { status: 'ready'; candidates: MusicBrainzCandidate[] }
   | { status: 'error'; message: string }
-
-function HeroImage({
-  src,
-  objectPositionY = 0
-}: {
-  src: string
-  objectPositionY?: number
-}): React.JSX.Element {
-  const [loaded, setLoaded] = useState(false)
-  return (
-    <img
-      className={`track-list-hero-img${loaded ? ' loaded' : ''}`}
-      src={src}
-      alt=""
-      draggable={false}
-      style={{ objectPosition: `center ${objectPositionY}%` }}
-      onLoad={() => setLoaded(true)}
-      onError={() => setLoaded(false)}
-    />
-  )
-}
 
 export function TrackList(): React.JSX.Element | null {
   const album = useStore((s) => s.library.selectedAlbum)
@@ -433,8 +410,16 @@ export function TrackList(): React.JSX.Element | null {
       style={{ '--hero-height-pct': heroHeightPct } as React.CSSProperties}
     >
       {/* Hero: full-width art — image intentionally taller than hero to bleed into track list */}
-      <div
-        className={`track-list-hero${album.has_art ? ' has-art' : ''}`}
+      <AlbumHero
+        src={
+          album.has_art
+            ? artUrl(album.album_artist, album.album, {
+                trackId: album.track_id,
+                version: album.art_version
+              })
+            : null
+        }
+        objectPositionY={artOffsetPct}
         title={albumEditMode && album.has_art ? 'Drag to reposition art' : undefined}
         onMouseDown={albumEditMode && album.has_art ? handleArtPanMouseDown : undefined}
         onContextMenu={(e) => {
@@ -442,19 +427,7 @@ export function TrackList(): React.JSX.Element | null {
           e.preventDefault()
           setHeroMenu({ x: e.clientX, y: e.clientY })
         }}
-      >
-        {album.has_art && (
-          <HeroImage
-            src={artUrl(album.album_artist, album.album, {
-              trackId: album.track_id,
-              version: album.art_version
-            })}
-            objectPositionY={artOffsetPct}
-          />
-        )}
-      </div>
-      {/* Overlay spans the full view so the gradient covers both hero and the top of the track list */}
-      <div className="track-list-hero-overlay" />
+      />
       {heroMenu && album.album_url && (
         <ContextMenu x={heroMenu.x} y={heroMenu.y} onClose={() => setHeroMenu(null)}>
           <button
@@ -726,35 +699,16 @@ export function TrackList(): React.JSX.Element | null {
             </div>
           )}
 
-          <div className="album-controls">
-            <button
-              className="album-secondary-btn"
-              {...tooltip(TOOLTIPS.LIBRARY_ADD_TO_QUEUE)}
-              aria-label="Add album to queue"
-              onClick={() => void addAlbumToQueue(album.album_artist, album.album, album.track_id)}
-            >
-              <QueueAddIcon size={16} />
-            </button>
-            <button
-              className="album-secondary-btn"
-              {...tooltip(TOOLTIPS.LIBRARY_PLAY_NEXT)}
-              aria-label="Play album next"
-              onClick={() => void playAlbumNext(album.album_artist, album.album, album.track_id)}
-            >
-              <PlayNextIcon size={16} />
-            </button>
-            <button
-              className="play-all-btn"
-              aria-label={isCurrentAlbum && playing ? 'Pause' : 'Play all'}
-              onClick={() =>
-                isCurrentAlbum
-                  ? togglePlayPause()
-                  : playTrack(album.album_artist, album.album, 0, album.track_id)
-              }
-            >
-              {isCurrentAlbum && playing ? <PauseIcon size={18} /> : <PlayIcon size={18} />}
-            </button>
-          </div>
+          <AlbumPlayControls
+            onQueue={() => void addAlbumToQueue(album.album_artist, album.album, album.track_id)}
+            onPlayNext={() => void playAlbumNext(album.album_artist, album.album, album.track_id)}
+            onPlay={() =>
+              isCurrentAlbum
+                ? togglePlayPause()
+                : playTrack(album.album_artist, album.album, 0, album.track_id)
+            }
+            playing={isCurrentAlbum && playing}
+          />
         </div>
       </div>
 

@@ -178,6 +178,11 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **A null sorts last in both directions.** An undated or never-played record is unknown, not oldest or least. Ties break on `wishlistKey`, so cards don't shuffle between snapshots.
 - **A CDP phase that changes a per-viewer setting must reset it.** The phases share one Electron user-data dir, so a sort saved by one phase reordered the next phase's "API order" check.
 
+## Sharing the Library album page's look — KAMP-818
+- **Extract the presentational pieces, not a variant of the whole page.** `TrackList` is about 1,000 stateful lines (tag editing, hero resize, art pan, MusicBrainz, collisions). The shared seam is `AlbumHero` (the hero and its overlay) and `AlbumPlayControls` (queue, next, play), both prop-driven. Every other piece is the `track-list-*` CSS classes. A `variant` threaded through `TrackList` would have put the Library page's editing logic at risk for the sake of a read-only page.
+- **Keep the data hooks, and keep a harness class on the element that replaced it.** The breadcrumb's Wishlist link keeps the old back button's `wishlist-album__back` class, which the CDP driver clicks. A check on button order becomes a check on the set when the layout reorders them.
+- **The CDP harness has no local library album,** so the Library page's side of a shared-component refactor is covered by typecheck and the user's visual pass, not by a driver check. Seeding a local album into `kamp_harness_server.py` would close that gap for the next ticket that touches `TrackList`.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

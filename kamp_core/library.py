@@ -6265,6 +6265,26 @@ class LibraryIndex:
         )
         return len(doomed)
 
+    def wishlist_playlist_references(
+        self, tralbum_id: str, tralbum_type: str
+    ) -> tuple[int, int]:
+        """(tracks, playlists): how many of a release's materialized tracks sit
+        in how many playlists (KAMP-811).
+
+        What the Wishlist view asks before a removal: they stay in those
+        playlists, unavailable, and the user is told so first.
+        """
+        from kamp_core.wishlist_identity import provider_item_id
+
+        row = self._conn.execute(
+            "SELECT COUNT(DISTINCT pt.track_id), COUNT(DISTINCT pt.playlist_id)"
+            " FROM playlist_tracks pt"
+            " JOIN track_sources s ON s.track_id = pt.track_id"
+            " WHERE s.provider = ? AND s.provider_item_id = ?",
+            (WISHLIST_PROVIDER, provider_item_id(tralbum_type, tralbum_id)),
+        ).fetchone()
+        return int(row[0]), int(row[1])
+
     def _referenced_track_ids(self, candidates: "Sequence[int]") -> set[int]:
         """The *candidates* something still points at: the saved queue, the
         saved current track, a playlist, or stats worth keeping."""

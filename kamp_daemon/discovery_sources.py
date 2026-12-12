@@ -1007,12 +1007,40 @@ class BandcampDiscoverySource(DiscoverySource):
         """Put *candidate* in the fan's Bandcamp wishlist."""
         return self._collect(candidate, COLLECT_URL, "collect_item_cb", want=True)
 
-    def unsave_remote(self, candidate: Candidate) -> bool:
-        """Take *candidate* back out of the fan's Bandcamp wishlist."""
-        return self._collect(candidate, UNCOLLECT_URL, "uncollect_item_cb", want=False)
+    def unsave_remote(
+        self,
+        candidate: Candidate,
+        *,
+        item_type: str = "album",
+        url_allowed: Callable[[str], bool] | None = None,
+    ) -> bool:
+        """Take *candidate* back out of the fan's Bandcamp wishlist.
+
+        The keywords serve a removal from the Wishlist view (KAMP-811), whose
+        rows include single tracks (``item_type='track'``) and walked custom
+        domains. A crate item is always an album on a Bandcamp host, so the
+        Crate keeps the defaults. *url_allowed* replaces the Bandcamp-only host
+        rule, the way ``album_tracklist`` takes it: the host policy is the
+        caller's (KAMP-808).
+        """
+        return self._collect(
+            candidate,
+            UNCOLLECT_URL,
+            "uncollect_item_cb",
+            want=False,
+            item_type=item_type,
+            url_allowed=url_allowed,
+        )
 
     def _collect(
-        self, candidate: Candidate, url: str, crumb_key: str, *, want: bool
+        self,
+        candidate: Candidate,
+        url: str,
+        crumb_key: str,
+        *,
+        want: bool,
+        item_type: str = "album",
+        url_allowed: Callable[[str], bool] | None = None,
     ) -> bool:
         """One crumb-authenticated wishlist mutation. Add and remove differ only
         in the endpoint, the crumb key, and which end state counts as done.
@@ -1033,7 +1061,7 @@ class BandcampDiscoverySource(DiscoverySource):
         """
         from .bandcamp import _get_fan_info
 
-        if not _is_fetchable(candidate.item_url):
+        if not (url_allowed or _is_fetchable)(candidate.item_url):
             # Unreachable for anything the builder produced -- _to_candidates
             # drops custom-domain albums before they can enter a crate -- but
             # item_url is remote data read back out of the database, so it gets
@@ -1092,9 +1120,10 @@ class BandcampDiscoverySource(DiscoverySource):
         form = {
             "fan_id": fan_id,
             "item_id": candidate.provider_item_id,
-            # "album", not the discover API's "a" -- the same concept is spelled
-            # differently on the two surfaces and the short form earns a bare 400.
-            "item_type": "album",
+            # "album"/"track", not the discover API's "a"/"t" -- the same concept
+            # is spelled differently on the two surfaces and the short form
+            # earns a bare 400.
+            "item_type": item_type,
             "band_id": band_id,
             "crumb": crumb,
         }

@@ -25,6 +25,7 @@ from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 
 from kamp_core.discovery_api import (
+    _WISHLIST_STATUS,
     ART_SIZES,
     DEFAULT_ART_SIZE,
     _fetch_art_bytes,
@@ -106,6 +107,7 @@ def register_wishlist_routes(
     fetch_bytes: Callable[[str], bytes | None] | None = None,
     tracks: Callable[[str, str], dict[str, Any]] | None = None,
     materialize: Callable[[str, str], dict[str, Any]] | None = None,
+    remove: Callable[[str, str], str] | None = None,
 ) -> None:
     """Register the wishlist routes on *app*.
 
@@ -208,6 +210,40 @@ def register_wishlist_routes(
                 for t in result.get("tracks") or []
             ],
         }
+
+    @app.get("/api/v1/wishlist/references")
+    def get_wishlist_references(
+        tralbum_id: str, tralbum_type: str = "a"
+    ) -> dict[str, int]:
+        """How many of a release's tracks sit in how many playlists (KAMP-811).
+
+        The view asks before a removal, so it can say "N tracks are in M
+        playlists. They'll stay there, unavailable." A read of local rows only.
+        """
+        n_tracks, n_playlists = index.wishlist_playlist_references(
+            tralbum_id, tralbum_type
+        )
+        return {"tracks": n_tracks, "playlists": n_playlists}
+
+    @app.post("/api/v1/wishlist/remove")
+    def remove_from_wishlist(req: MaterializeRequest) -> dict[str, Any]:
+        """Take a release off the Bandcamp wishlist, then out of Kamp (KAMP-811).
+
+        *remove* is the daemon's ``remove_wishlist_row`` behind the session and
+        walker. Bandcamp is asked first and the local rows change only after it
+        confirms, so a refusal leaves everything as it was. A refusal is the
+        Crate's status for the same reason (``_WISHLIST_STATUS``), with the
+        machine reason as the detail: the renderer writes the words. A sync def,
+        so the two Bandcamp requests run on the threadpool.
+        """
+        if remove is None:
+            raise HTTPException(status_code=503, detail="not_connected")
+        reason = remove(req.tralbum_id, req.tralbum_type)
+        if reason != "ok":
+            status = 404 if reason == "not_found" else _WISHLIST_STATUS.get(reason, 502)
+            raise HTTPException(status_code=status, detail=reason)
+        _publish()
+        return {"ok": True}
 
     @app.get("/api/v1/wishlist/art")
     def get_wishlist_art(

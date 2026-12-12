@@ -1372,6 +1372,8 @@ def create_app(
     wishlist_tracks: Callable[[str, str], dict[str, Any]] | None = None,
     # (tralbum_id, tralbum_type) -> materialized track ids (KAMP-809).
     wishlist_materialize: Callable[[str, str], dict[str, Any]] | None = None,
+    # (tralbum_id, tralbum_type) -> machine reason (KAMP-811).
+    wishlist_remove: Callable[[str, str], str] | None = None,
     on_allowlist_changed: Callable[[], None] | None = None,
     get_default_allowlist: Callable[[], list[str]] | None = None,
     dl_queue: _queue.Queue[str] | None = None,
@@ -5328,6 +5330,7 @@ def create_app(
         art_cache_dir=art_cache_dir,
         tracks=wishlist_tracks,
         materialize=wishlist_materialize,
+        remove=wishlist_remove,
     )
 
     return app

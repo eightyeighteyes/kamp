@@ -133,6 +133,18 @@ def test_next_walks_past_a_capped_track(world: _World) -> None:
     assert world.current_id() == world.ids[2]
 
 
+def test_next_under_repeat_single_never_restarts_a_capped_track(
+    world: _World,
+) -> None:
+    """The cap stopped playback on this track (KAMP-820), and Next under
+    repeat single used to restart it: queue.next() returns the same track."""
+    world.load(1, repeat="single")
+    world.client.post("/api/v1/player/next")
+    world.engine.play.assert_not_called()
+    world.engine.stop.assert_called_once()
+    assert world.current_id() == world.capped
+
+
 def test_previous_walks_back_past_a_capped_track(world: _World) -> None:
     world.load(2)
     world.client.post("/api/v1/player/prev")

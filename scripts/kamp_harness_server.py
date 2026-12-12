@@ -453,7 +453,9 @@ def main() -> int:
         )
         audio = AudioServer(args.audio_port, audio_dir)
         _register_play_pages(bandcamp, audio)
-        if fresh:
+        # Also when the DB came from a mock-engine run (a CDP driver phase
+        # before this one shares the scratch home), which never seeded them.
+        if fresh or index.wishlist_item(next(iter(PLAY_ALBUMS)), "a") is None:
             _seed_play_albums(index)
 
     # KAMP-808: the real WishlistTracklists over the real discovery source and

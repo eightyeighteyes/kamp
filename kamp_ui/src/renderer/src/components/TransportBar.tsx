@@ -234,8 +234,18 @@ export function TransportBar(): React.JSX.Element {
             }}
             onChange={(e) => {
               const val = parseFloat(e.target.value)
-              setScrubPos(val)
-              if (pointerDown.current) seek(val)
+              if (pointerDown.current) {
+                setScrubPos(val)
+                seek(val)
+                return
+              }
+              // A change with no pointer down comes from the keyboard: a click
+              // leaves the slider focused, and the app's arrow-key shortcuts
+              // skip a focused input, so the arrows move the slider. Seek, but
+              // hold nothing: only pointerup clears scrubPos, so holding it here
+              // froze the bar on that value until the next click or a new track
+              // id. A capped wishlist track restarting kept its id (KAMP-822).
+              seek(val)
             }}
             onPointerUp={() => {
               pointerDown.current = false

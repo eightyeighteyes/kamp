@@ -46,7 +46,8 @@ const SCRATCH = resolve(scratchArg);
 const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
 const ONLY = (
-  flag("--only") ?? "album,queue,menus,remove,sort,grid,restart,race,disconnected"
+  flag("--only") ??
+  "album,queue,menus,remove,sort,grid,restart,race,disconnected,seek"
 ).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -112,7 +113,7 @@ async function api(path, init = {}) {
 const harness = (path, body = {}) =>
   api(`/__harness/${path}`, { method: "POST", body: JSON.stringify(body) });
 
-async function startServer({ connected = true } = {}) {
+async function startServer({ connected = true, realEngine = false } = {}) {
   const argv = [
     "scripts/kamp_harness_server.py",
     "--home",
@@ -121,6 +122,8 @@ async function startServer({ connected = true } = {}) {
     String(SEED),
   ];
   if (!connected) argv.push("--disconnected");
+  // A real mpv (no sound device) playing generated tones (KAMP-809).
+  if (realEngine) argv.push("--real-engine");
   server = spawn(PY, argv, {
     cwd: REPO,
     detached: true,
@@ -1478,6 +1481,111 @@ async function phaseRace() {
   }
 }
 
+// KAMP-822: a click on the seek bar must not leave the bar holding the click
+// position. The range input snaps the server's position to its step, so the
+// browser's change event after pointerup looked like a user edit, re-armed
+// the scrub value, and the bar ignored every position after it.
+async function phaseSeek() {
+  await startServer({ realEngine: true });
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    const mat = await api("/api/v1/wishlist/materialize", {
+      method: "POST",
+      body: JSON.stringify({ tralbum_id: "1950001", tralbum_type: "a" }),
+    });
+    const ids = (mat.body?.tracks ?? []).map((t) => t.id);
+    const played = await api("/api/v1/player/play-files", {
+      method: "POST",
+      body: JSON.stringify({ ids: ids.slice(0, 1), start_index: 0 }),
+    });
+    console.log(
+      `      materialize ${mat.status} ids=${JSON.stringify(ids)}; play-files ${played.status}`,
+    );
+    const label = () =>
+      cdp.evaluate(
+        `document.querySelector('.transport-progress .time')?.textContent ?? ''`,
+      );
+    const seconds = (text) => {
+      const m = /^(\d+):(\d\d)$/.exec(text);
+      return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+    };
+    check(
+      await waitFor(
+        cdp,
+        `/^0:0[1-9]$/.test(document.querySelector('.transport-progress .time')?.textContent ?? '')`,
+        "the tone to start playing",
+        15000,
+      ),
+      "the transport shows a moving position before any click",
+      `${await label()}; engine ${JSON.stringify((await harness("engine")).body)}`,
+    );
+    const bar = await cdp.evaluate(
+      `(() => { const r = document.querySelector('.seek-bar').getBoundingClientRect();
+        return { left: r.left, width: r.width, y: r.top + r.height / 2 }; })()`,
+    );
+    // Clicks between 10% and 45% of a 15 s tone, so each stays inside the
+    // track: a track change would clear a wedge and hide it (KAMP-284).
+    // Real hands vary: a still click, a click that drifts a few pixels before
+    // release, a click on the thumb itself, and a click then an arrow key
+    // (the click leaves the slider focused).
+    const mouse = (type, x, buttons) =>
+      cdp.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y: bar.y,
+        button: "left",
+        buttons,
+        clickCount: 1,
+      });
+    const thumbX = () =>
+      cdp.evaluate(
+        `(() => { const el = document.querySelector('.seek-bar');
+          const r = el.getBoundingClientRect();
+          return r.left + r.width * (Number(el.value) / Number(el.max || 1)); })()`,
+      );
+    for (let n = 0; n < 12; n++) {
+      const kind = ["still", "drift", "thumb", "key"][n % 4];
+      const x =
+        kind === "thumb" ? await thumbX() : bar.left + bar.width * (0.1 + n * 0.03);
+      await mouse("mouseMoved", x, 0);
+      await mouse("mousePressed", x, 1);
+      if (kind === "drift") {
+        await sleep(40);
+        await mouse("mouseMoved", x + 3, 1);
+        await sleep(40);
+        await mouse("mouseReleased", x + 3, 0);
+      } else {
+        await sleep(60);
+        await mouse("mouseReleased", x, 0);
+      }
+      if (kind === "key") {
+        // The click leaves the slider focused; an arrow key then reaches it.
+        for (const type of ["keyDown", "keyUp"])
+          await cdp.send("Input.dispatchKeyEvent", {
+            type,
+            key: "ArrowRight",
+            code: "ArrowRight",
+            windowsVirtualKeyCode: 39,
+          });
+      }
+      await sleep(2500);
+      const server = (await api("/api/v1/player/state")).body?.position ?? -1;
+      const shown = seconds(await label());
+      // Playback has to be moving (every click lands past 1.5 s), or "the
+      // label matches the server" is 0 = 0 and proves nothing.
+      check(
+        server > 1.5 && shown !== null && Math.abs(shown - server) <= 1.5,
+        `after click ${n + 1} (${kind}), the bar follows playback`,
+        `shows ${shown}s, playing at ${server.toFixed(1)}s`,
+      );
+    }
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 async function phaseDisconnected() {
   await startServer({ connected: false });
   const cdp = await startElectron();
@@ -1556,6 +1664,9 @@ async function main() {
     await persistWishlistView();
     await phaseDisconnected();
   }
+  // Last: its real-engine server seeds the playback albums into the shared
+  // scratch DB, which would change the grid's card count.
+  if (ONLY.includes("seek")) await phaseSeek();
   console.log(
     failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`,
   );

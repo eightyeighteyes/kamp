@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import sys
 from pathlib import Path
 from typing import Iterator
 from unittest.mock import MagicMock, patch
@@ -105,3 +106,56 @@ class TestDaemonLogFile:
         # A file where the logs directory should be makes mkdir fail.
         (tmp_path / "logs").write_text("not a directory")
         assert daemon_main._add_daemon_log_file(tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGQUIT is POSIX-only")
+class TestThreadDump:
+    """KAMP-822: a stuck thread leaves no log line. SIGQUIT dumps every
+    thread's stack so a live hang can be read instead of guessed at."""
+
+    def test_sigquit_writes_every_threads_stack(self, tmp_path: Path) -> None:
+        import faulthandler
+        import os
+        import signal
+        import threading
+
+        parked = threading.Event()
+        release = threading.Event()
+
+        def _kamp_822_parked_thread() -> None:
+            parked.set()
+            release.wait(10)
+
+        t = threading.Thread(target=_kamp_822_parked_thread, daemon=True)
+        t.start()
+        parked.wait(5)
+        try:
+            dump = daemon_main._register_thread_dump(tmp_path)
+            assert dump is not None
+            os.kill(os.getpid(), signal.SIGQUIT)
+            dump.flush()
+            text = (tmp_path / "logs" / "threads.txt").read_text()
+            # Every thread, not just the one that took the signal.
+            assert "_kamp_822_parked_thread" in text
+        finally:
+            faulthandler.unregister(signal.SIGQUIT)
+            release.set()
+            t.join(5)
+
+    def test_the_pipeline_signals_do_not_take_the_dump_signal(self) -> None:
+        """SIGUSR1/2 pause and resume the pipeline (daemon_core). The first
+        version of the hook used SIGUSR1, and the pipeline's handler, set
+        later, replaced it: the dump stayed empty and the pipeline paused."""
+        import inspect
+
+        from kamp_daemon import daemon_core
+
+        src = inspect.getsource(daemon_core)
+        assert "SIGQUIT" not in src
+        assert "SIGQUIT" in inspect.getsource(daemon_main._register_thread_dump)
+
+    def test_an_unwritable_state_dir_does_not_stop_the_daemon(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "logs").write_text("not a directory")
+        assert daemon_main._register_thread_dump(tmp_path) is None

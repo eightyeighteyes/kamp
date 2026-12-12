@@ -190,6 +190,14 @@ Repeat single played a wishlist track past its streaming limit. KAMP-814's two b
 - **When the end-of-track chain refuses a track mpv already moved onto gaplessly, it must replace or stop it.** `had_lookahead=True` used to mean "don't call play" unconditionally.
 - **Test every repeat mode when a rule depends on play counts.** KAMP-814 tested repeat off only, where a track's own play can never cap the track that follows it.
 
+## A frozen transport: find the layer before the cause — KAMP-822
+Seeking a wishlist track froze the time label while audio played on. Four engine-level probes (single seeks, slot 1 armed, drag bursts, metering) never froze, because nothing below the renderer was wrong.
+- **Read each layer live before theorising.** A thread dump showed no stuck thread, mpv's own `time-pos` moved over a second IPC client, `GET /player/state` moved, and a fresh WebSocket got a moving frame per ping. That left only the renderer, so the next probe was a CDP one.
+- **`kill -QUIT <daemon pid>` writes every thread's stack to `logs/threads.txt`** (`_register_thread_dump`). Not SIGUSR1/SIGUSR2: those pause and resume the pipeline (`daemon_core`), whose handler is installed later and silently replaced the first version of the hook. The only symptom was "Pipeline pausing…" in the log.
+- **The cause: the app's key shortcuts skip a focused `<input>`, and a click leaves the seek bar (a range input) focused.** ArrowRight then moved the slider instead of going to Next. `onChange` set `scrubPos` with no pointer down, and only pointerup clears it, so the bar held that value. The KAMP-284 escape hatch (a track id change) hid it everywhere except a capped wishlist track restarting under the same id.
+- **Drive a renderer check with input that matches the user's whole action, not just the click.** Nine CDP clicks of three kinds (still, drifting, on the thumb) passed on the broken code. Adding the key the user presses next reproduced it every time. The `seek` phase in `scripts/verify_wishlist_view.mjs` runs on the real-engine harness server, so the position moves on its own, and it compares the label with `/player/state`.
+- **Write a probe client with a separate reader and pinger.** A loop that pinged only after a receive timed out never pinged again, because `audio.level` frames arrive at about 20 Hz. It produced a 26-second "server stall" that was the probe's own bug.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

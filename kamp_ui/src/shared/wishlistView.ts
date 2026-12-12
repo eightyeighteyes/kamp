@@ -12,6 +12,84 @@ export const wishlistKey = (item: WishlistIdentity): string =>
 export const sameWishlistItem = (a: WishlistIdentity, b: WishlistIdentity): boolean =>
   a.tralbum_id === b.tralbum_id && a.tralbum_type === b.tralbum_type
 
+// KAMP-819: the Wishlist grid's sorts, the Library's minus Release Date (the
+// wishlist stores none).
+export const WISHLIST_SORTS = [
+  'artist',
+  'album',
+  'date_added',
+  'last_played',
+  'most_played'
+] as const
+export type WishlistSort = (typeof WISHLIST_SORTS)[number]
+export type SortDir = 'asc' | 'desc'
+
+export type SortableWishlistItem = WishlistIdentity & {
+  band_name: string
+  item_title: string
+  added_at: number | null
+  play_count?: number
+  last_played_at?: number | null
+}
+
+// The value each sort reads, or null when the row has none. A null always
+// sorts after every value, in either direction: an undated or never-played
+// record is "unknown", not "oldest" or "least".
+function sortValue(item: SortableWishlistItem, order: WishlistSort): string | number | null {
+  switch (order) {
+    case 'artist':
+      return item.band_name.toLocaleLowerCase()
+    case 'album':
+      return item.item_title.toLocaleLowerCase()
+    case 'date_added':
+      return item.added_at
+    case 'last_played':
+      return item.last_played_at ?? null
+    case 'most_played':
+      return item.play_count ? item.play_count : null
+  }
+}
+
+// Sort a copy of *items*. Ties break on the (type, id) key, so cards don't
+// shuffle between snapshots.
+export function sortWishlist<T extends SortableWishlistItem>(
+  items: readonly T[],
+  order: WishlistSort,
+  dir: SortDir
+): T[] {
+  const sign = dir === 'asc' ? 1 : -1
+  return [...items].sort((a, b) => {
+    const va = sortValue(a, order)
+    const vb = sortValue(b, order)
+    if (va === null || vb === null) {
+      if (va !== vb) return va === null ? 1 : -1
+    } else if (va !== vb) {
+      const cmp = typeof va === 'string' ? va.localeCompare(vb as string) : va - (vb as number)
+      return sign * cmp
+    }
+    return wishlistKey(a).localeCompare(wishlistKey(b))
+  })
+}
+
+// The saved choice, checked rather than trusted (KAMP-770/795): an older or
+// newer build may have written something this one doesn't know.
+export const DEFAULT_WISHLIST_SORT: { order: WishlistSort; dir: SortDir } = {
+  order: 'date_added',
+  dir: 'desc'
+}
+
+export function parseWishlistSort(raw: string | null): { order: WishlistSort; dir: SortDir } {
+  try {
+    const v = JSON.parse(raw ?? '') as { order?: unknown; dir?: unknown }
+    const order = WISHLIST_SORTS.find((s) => s === v.order)
+    const dir = v.dir === 'asc' || v.dir === 'desc' ? v.dir : null
+    if (order && dir) return { order, dir }
+  } catch {
+    // fall through to the default
+  }
+  return DEFAULT_WISHLIST_SORT
+}
+
 export type WishlistPaneState = 'loading' | 'not-loaded' | 'empty' | 'items'
 
 // Rows win over the walk stamp. A walk that hits a rate limit part-way writes

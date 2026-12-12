@@ -173,6 +173,11 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **A pure-render component isn't worth a CDP phase if its rule is a tested pure function and its data comes from a harnessed API.** `streamingNudge` is node-tested, and the player state's `streaming_limit` is asserted by the real-engine harness. How the nudge looks goes to the user's visual pass.
 - **`play-files` with nothing playable leaves the queue as it was, and `queue/clear` keeps the current track.** A harness that asserts "nothing was queued" has to look for the refused id, not for an empty queue.
 
+## Sorting the wishlist — KAMP-819
+- **Sort a view's own copy, not the Library's store fields.** The Library sorts on the server through `sortOrder`/`sortDir`. Reusing those fields for the wishlist would change the Library's sort too. The wishlist sorts its ~1,000 rows on the client (`sortWishlist`), and keeps its choice in validated localStorage, the way the Playlists grid does.
+- **A null sorts last in both directions.** An undated or never-played record is unknown, not oldest or least. Ties break on `wishlistKey`, so cards don't shuffle between snapshots.
+- **A CDP phase that changes a per-viewer setting must reset it.** The phases share one Electron user-data dir, so a sort saved by one phase reordered the next phase's "API order" check.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

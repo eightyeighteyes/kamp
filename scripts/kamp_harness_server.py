@@ -628,6 +628,17 @@ def main() -> int:
         hits = [u for u in bandcamp.requests if url is None or u == url]
         return {"count": len(hits)}
 
+    @app.post("/__harness/record-play")
+    def _record_play(body: dict[str, Any]) -> dict[str, Any]:
+        """One complete play of a track, as a clean end records it (KAMP-819)."""
+        track = index.get_track_by_id(int(body["track_id"]))
+        if track is None:
+            return {"ok": False}
+        index.record_track_started(track.file_path)
+        index.record_played(track.file_path)
+        _publish()
+        return {"ok": True}
+
     @app.post("/__harness/bandcamp/removals")
     def _bc_removals() -> dict[str, Any]:
         """Wishlist removals Bandcamp was asked for (KAMP-811)."""

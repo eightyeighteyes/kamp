@@ -686,6 +686,13 @@ def _real_engine_routes(
         index.update_stream_url_for_source(int(row["id"]), stale, 1.0)
         return {"stale_url": stale}
 
+    @app.post("/__harness/rebuild-fts")
+    def _rebuild_fts() -> dict[str, Any]:
+        """What the scanner does after every scan, now (KAMP-810)."""
+        index._rebuild_fts()
+        index._conn.commit()
+        return {"ok": True}
+
     @app.post("/__harness/track-stats")
     def _track_stats(body: dict[str, Any]) -> dict[str, Any]:
         ids = [int(i) for i in body["ids"]]

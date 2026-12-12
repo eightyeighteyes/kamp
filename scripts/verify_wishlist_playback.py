@@ -20,8 +20,8 @@ Checks:
   6  a restart with an expired cached link cues a fresh one (the positive
      control: on code that restores the stored link, mpv gets a 410)
   7  the library art route serves a wishlist track's release cover
-  8  records (does not assert) whether search finds played wishlist tracks,
-     the leak KAMP-810 closes
+  8  played wishlist tracks stay out of search (after an FTS rebuild) and
+     Top Tracks (KAMP-810)
   9  a pre-order track handed to play-files never reaches the queue
 
 Mutation controls: break the code under test, run the named check, and it
@@ -290,10 +290,24 @@ def check_7_art(h: Harness) -> str:
     return "album-art by track id served the wishlist cover"
 
 
-def check_8_search_leak(h: Harness) -> str:
-    res = h.get("/api/v1/search?" + urllib.parse.urlencode({"q": "Harness Play"}))
+def check_8_library_surfaces(h: Harness) -> str:
+    """KAMP-810: played wishlist tracks stay out of search and Top Tracks,
+    including after the FTS rebuild every scan does. Runs after check 3, so
+    wishlist tracks have plays by now."""
+    h.post("/__harness/rebuild-fts")
+    res = h.get("/api/v1/search?" + urllib.parse.urlencode({"q": "Play Track"}))
     found = {k: len(v) for k, v in res.items() if isinstance(v, list)}
-    return f"recorded, not asserted (KAMP-810): search returned {found}"
+    assert not any(found.values()), f"search found wishlist items: {found}"
+    top = h.get("/api/v1/tracks/top?limit=50")
+    leaked = [
+        t["id"]
+        for t in top
+        if any("wishlist/" in s["uri"] for s in t.get("sources") or [])
+    ]
+    assert not leaked, f"Top Tracks lists wishlist tracks {leaked}"
+    played = h.stats(h.materialize(P_ONE))["play_counts"]
+    assert any(played.values()), "positive control: no wishlist track was played"
+    return f"search and Top Tracks show no played wishlist track ({found})"
 
 
 def check_9_unavailable_never_queues(h: Harness) -> str:
@@ -327,7 +341,7 @@ CHECKS: list[tuple[int, Callable[[Harness], str]]] = [
     (4, check_4_play_next_order),
     (5, check_5_refresh),
     (7, check_7_art),
-    (8, check_8_search_leak),
+    (8, check_8_library_surfaces),
     (9, check_9_unavailable_never_queues),
     (1, check_1_materialize),  # after 3, so there are play counts to keep
     (6, check_6_restart),  # last: it restarts the server

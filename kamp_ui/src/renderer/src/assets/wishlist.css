@@ -23,63 +23,9 @@
   pointer-events: none;
 }
 
-.wishlist-album {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding-top: 12px;
-}
-
-.wishlist-album__back {
-  align-self: flex-start;
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 13px;
-  padding: 0;
-}
-
-.wishlist-album__back:hover {
-  color: var(--text);
-}
-
-.wishlist-album__header {
-  display: flex;
-  align-items: flex-end;
-  gap: 20px;
-}
-
-.wishlist-album__art {
-  width: 200px;
-  flex: none;
-  border-radius: 6px;
-}
-
-.wishlist-album__meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.wishlist-album__kind {
-  color: var(--text-dim);
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.wishlist-album__title {
-  font-size: 28px;
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-.wishlist-album__artist {
-  color: var(--text-dim);
-  font-size: 15px;
-}
+/* KAMP-818: the album page uses the Library's layout (track-list-* classes,
+   AlbumHero, AlbumPlayControls). Only what a record you don't own adds is
+   styled here: [Buy], Remove, the track list's statuses and the refusals. */
 
 /* KAMP-808: the [Buy] pill, the track list and its states. */
 /* KAMP-814: the "last free listen" nudge. Bottom-left, clear of the flash
@@ -121,35 +67,17 @@
   cursor: pointer;
 }
 
-/* KAMP-809: the queue actions sit in one row with [Buy], which stays last. */
+/* [Buy] and Remove, in the Library's streaming-controls slot. */
 .wishlist-album__actions {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  margin-top: 10px;
 }
 
-.wishlist-album__action {
-  padding: 5px 16px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text);
+.wishlist-album__remove {
+  width: auto;
+  padding: 0 10px;
   font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  cursor: pointer;
-}
-
-.wishlist-album__action:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.wishlist-album__action:disabled {
-  opacity: 0.5;
-  cursor: default;
 }
 
 /* A playable row plays the album from that track. */

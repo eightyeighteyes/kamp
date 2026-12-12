@@ -877,11 +877,21 @@ async function phaseQueue() {
     await tracksShown(cdp);
     check(
       JSON.stringify(
-        await cdp.evaluate(
-          `[...document.querySelectorAll('${PANE} [data-wishlist-action]')].map((b) => b.dataset.wishlistAction)`,
-        ),
-      ) === JSON.stringify(["play", "next", "queue", "remove"]),
+        (
+          await cdp.evaluate(
+            `[...document.querySelectorAll('${PANE} [data-wishlist-action]')].map((b) => b.dataset.wishlistAction)`,
+          )
+        ).sort(),
+      ) === JSON.stringify(["next", "play", "queue", "remove"]),
       "Play, Play next and Add to queue are offered (and Remove, KAMP-811)",
+    );
+    // KAMP-818: the Library album page's layout, through the shared pieces.
+    check(
+      await cdp.evaluate(
+        `['.track-list-hero', '.track-list-identity .track-list-album-title', '.album-controls .play-all-btn', '.track-list-body .wishlist-track']
+          .every((s) => !!document.querySelector('${PANE} ' + s))`,
+      ),
+      "the wishlist album page uses the Library's hero, identity block, controls and rows",
     );
     await clickIn(cdp, '[data-wishlist-action="queue"]');
     let q = null;

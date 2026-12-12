@@ -43,6 +43,7 @@ from kamp_daemon.discovery_sources import (
     CRITERION_CAPS,
     BandcampDiscoverySource,
     RateLimitedError,
+    TracklistUnavailable,
     _SEEDS_PER_CRITERION,
     _seeds_allowed,
 )
@@ -1905,6 +1906,93 @@ class TestPreviewNeverWaitsOnTheGovernor:
             source.preview_tracks(_candidate())
         governor.report_429.assert_called_once_with("album_page")
         governor.wait_turn.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Wishlist album page (KAMP-808)
+# ---------------------------------------------------------------------------
+
+
+def _allow_all(_url: str) -> bool:
+    return True
+
+
+class TestAlbumTracklist:
+    URL = "https://a.bandcamp.com/album/x"
+
+    def test_returns_every_track_with_its_status(self) -> None:
+        """Unlike the preview, nothing is skipped: the page shows unplayable
+        tracks too, marked."""
+        html = _album_html(
+            [
+                {"track_num": 1, "title": "One", "file": {"mp3-128": "https://cdn/1"}},
+                {"track_num": 2, "title": "Off", "file": None},
+                {"track_num": 3, "title": "Soon", "unreleased_track": True},
+            ]
+        )
+        tracks = _source(FakeSession(get_body=html)).album_tracklist(
+            self.URL, url_allowed=_allow_all
+        )
+        assert [(t.title, t.status) for t in tracks] == [
+            ("One", "playable"),
+            ("Off", "not_streamable"),
+            ("Soon", "unreleased"),
+        ]
+
+    def test_a_refused_host_sends_no_request(self) -> None:
+        session = FakeSession(get_body=_album_html([]))
+        with pytest.raises(TracklistUnavailable) as e:
+            _source(session).album_tracklist(self.URL, url_allowed=lambda _u: False)
+        assert e.value.reason == "host_blocked"
+        assert session.gets == []
+
+    def test_a_cooldown_refuses_without_a_request(self) -> None:
+        """A click must not spend the shared album_page ladder while it is
+        cooling down: a 429 would escalate it, and a 200 would clear it under
+        the background work that earned it (KAMP-637/639)."""
+        clock = FakeClock()
+        governor = BandcampGovernor(clock=clock)
+        governor.report_429("album_page")
+        session = FakeSession(get_body=_album_html([]))
+        source = BandcampDiscoverySource(session, governor=governor)
+
+        with pytest.raises(RateLimitedError) as e:
+            source.album_tracklist(self.URL, url_allowed=_allow_all)
+        assert session.gets == []
+        assert e.value.retry_after == pytest.approx(60.0)
+
+    def test_a_429_is_reported_raised_and_carries_the_cooldown(self) -> None:
+        governor = BandcampGovernor(clock=FakeClock())
+        session = FakeSession()
+        session.get_status = 429
+        source = BandcampDiscoverySource(session, governor=governor)
+        with pytest.raises(RateLimitedError) as e:
+            source.album_tracklist(self.URL, url_allowed=_allow_all)
+        assert len(session.gets) == 1
+        assert governor.blocked_for("album_page") > 0
+        assert e.value.retry_after == pytest.approx(60.0)
+
+    @pytest.mark.parametrize(
+        ("status", "body", "reason"),
+        [(404, "", "http_404"), (200, "<html>no blob</html>", "no_tralbum")],
+    )
+    def test_an_unusable_page_is_unavailable_with_its_reason(
+        self, status: int, body: str, reason: str
+    ) -> None:
+        session = FakeSession(get_body=body)
+        session.get_status = status
+        with pytest.raises(TracklistUnavailable) as e:
+            _source(session).album_tracklist(self.URL, url_allowed=_allow_all)
+        assert e.value.reason == reason
+
+    def test_a_network_failure_is_unavailable(self) -> None:
+        class Broken(FakeSession):
+            def get(self, url: str, timeout: int = 30) -> FakeResponse:
+                raise OSError("down")
+
+        with pytest.raises(TracklistUnavailable) as e:
+            _source(Broken()).album_tracklist(self.URL, url_allowed=_allow_all)
+        assert e.value.reason == "fetch_failed"
 
 
 # ---------------------------------------------------------------------------

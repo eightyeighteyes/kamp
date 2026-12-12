@@ -285,6 +285,32 @@ class TestWishlistItemsForDisplay:
             "added": added,
         }
 
+    def test_each_row_carries_its_releases_listening(self, tmp_path: Path) -> None:
+        """KAMP-819: plays and last play, summed over the release's materialized
+        tracks, for the Most Played / Last Played sorts."""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.upsert_wishlist_items(
+            [
+                self._row("1", "01 Feb 2026 10:00:00 GMT"),
+                self._row("2", "02 Feb 2026 10:00:00 GMT"),
+            ],
+            walked_at=1.0,
+        )
+        ids = index.materialize_wishlist_tracks(
+            {"tralbum_id": "1", "tralbum_type": "a"}, _album_tracks()
+        )
+        for i in (ids[0], ids[0], ids[2]):
+            track = index.get_track_by_id(i)
+            assert track is not None
+            index.record_track_started(track.file_path)
+            index.record_played(track.file_path)
+        rows = {r["tralbum_id"]: r for r in index.wishlist_items()}
+        index.close()
+        assert rows["1"]["play_count"] == 3
+        assert rows["1"]["last_played_at"] is not None
+        # Never played: zero plays and no last play, so it sorts after.
+        assert rows["2"]["play_count"] == 0 and rows["2"]["last_played_at"] is None
+
     def test_rows_come_back_newest_added_first(self, tmp_path: Path) -> None:
         """`added` is Bandcamp's RFC 2822 string, which does not sort as text:
         "01 Feb" < "15 Jan" lexically. The order has to come from the date."""

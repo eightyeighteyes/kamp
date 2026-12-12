@@ -46,7 +46,7 @@ const SCRATCH = resolve(scratchArg);
 const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
 const ONLY = (
-  flag("--only") ?? "album,queue,menus,remove,grid,restart,race,disconnected"
+  flag("--only") ?? "album,queue,menus,remove,sort,grid,restart,race,disconnected"
 ).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1310,6 +1310,117 @@ async function phaseRemove() {
   }
 }
 
+// KAMP-819: the Wishlist grid's sort control.
+const pickSort = async (cdp, label) => {
+  await cdp.call((pane) => {
+    document
+      .querySelector(`${pane} .album-grid-toolbar .toolbar-dropdown-trigger:not(.sort-dir-btn)`)
+      ?.click();
+    return true;
+  }, PANE);
+  await waitFor(cdp, "!!document.querySelector('.toolbar-dropdown-popover')", "the sort menu");
+  return cdp.call((wanted) => {
+    const opt = [...document.querySelectorAll(".toolbar-dropdown-popover [role=option]")].find(
+      (b) => b.textContent.trim() === wanted,
+    );
+    opt?.click();
+    return !!opt;
+  }, label);
+};
+const sortState = (cdp) =>
+  cdp.evaluate(
+    `document.querySelector('${PANE} [data-wishlist-sort]')?.dataset.wishlistSort ?? null`,
+  );
+
+async function phaseSort() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+    const libraryBefore = (await api("/api/v1/ui")).body;
+    await clickTab(cdp, "Wishlist");
+    await waitFor(cdp, `!!document.querySelector('${PANE} [data-wishlist-key]')`, "cards");
+    check(
+      (await sortState(cdp)) === "date_added:desc",
+      "the grid opens sorted by Date Added, newest first",
+    );
+
+    // Artist, ascending then reversed.
+    const items = (await api("/api/v1/wishlist")).body.items;
+    const byArtist = [...items]
+      .sort(
+        (a, b) =>
+          a.band_name.toLowerCase().localeCompare(b.band_name.toLowerCase()) ||
+          keyOf(a).localeCompare(keyOf(b)),
+      )
+      .map(keyOf);
+    check(await pickSort(cdp, "Artist"), "the sort menu offers Artist");
+    // Artist keeps the current direction (desc); compare against reversed.
+    await waitFor(cdp, `document.querySelector('${PANE} [data-wishlist-sort]')?.dataset.wishlistSort === 'artist:desc'`, "artist sort");
+    check(
+      JSON.stringify(await cardKeys(cdp)) === JSON.stringify([...byArtist].reverse()),
+      "Artist sorts the cards by artist (descending)",
+    );
+    await cdp.evaluate(
+      `document.querySelector('${PANE} .album-grid-toolbar .sort-dir-btn').click(); true`,
+    );
+    await waitFor(cdp, `document.querySelector('${PANE} [data-wishlist-sort]')?.dataset.wishlistSort === 'artist:asc'`, "asc");
+    check(
+      JSON.stringify(await cardKeys(cdp)) === JSON.stringify(byArtist),
+      "the direction toggle reverses it",
+    );
+
+    // Most Played: a played release comes first, the never-played after it.
+    const mat = (
+      await api("/api/v1/wishlist/materialize", {
+        method: "POST",
+        body: JSON.stringify({ tralbum_id: "1000050", tralbum_type: "a" }),
+      })
+    ).body;
+    await harness("record-play", { track_id: mat.tracks[0].id });
+    await pickSort(cdp, "Most Played");
+    await cdp.evaluate(
+      `(() => { const b = document.querySelector('${PANE} .album-grid-toolbar .sort-dir-btn'); if (b && b.getAttribute('aria-label') === 'Sort ascending') b.click(); return true })()`,
+    );
+    const firstPlayed = await waitFor(
+      cdp,
+      `document.querySelector('${PANE} [data-wishlist-key]')?.dataset.wishlistKey === 'a:1000050'`,
+      "the played release first",
+    );
+    check(firstPlayed, "Most Played puts the played release first");
+
+    // The choice survives a reload; the Library's sort is untouched.
+    const chosen = await sortState(cdp);
+    await cdp.send("Page.reload", {});
+    await appReady(cdp);
+    await clickTab(cdp, "Wishlist");
+    const kept = await waitFor(
+      cdp,
+      `document.querySelector('${PANE} [data-wishlist-sort]')?.dataset.wishlistSort === ${JSON.stringify(chosen)}`,
+      "the saved sort",
+    );
+    check(kept, "the wishlist's sort survives a reload", String(chosen));
+    const libraryAfter = (await api("/api/v1/ui")).body;
+    check(
+      libraryAfter.sort_order === libraryBefore.sort_order &&
+        libraryAfter.sort_dir === libraryBefore.sort_dir,
+      "sorting the wishlist leaves the Library's sort alone",
+      `${libraryBefore.sort_order}/${libraryBefore.sort_dir} -> ${libraryAfter.sort_order}/${libraryAfter.sort_dir}`,
+    );
+    // Later phases share this user-data dir and expect the default order.
+    await cdp.evaluate("localStorage.removeItem('kamp:wishlist-sort'); true");
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
 async function phaseRestart() {
   // The DB persists in HOME; a fresh process reads ui.active_view from it.
   await startServer();
@@ -1420,6 +1531,7 @@ async function main() {
   if (ONLY.includes("queue")) await phaseQueue();
   if (ONLY.includes("menus")) await phaseMenus();
   if (ONLY.includes("remove")) await phaseRemove();
+  if (ONLY.includes("sort")) await phaseSort();
   if (ONLY.includes("grid") || ONLY.includes("placement-only"))
     await phaseGrid();
   if (ONLY.includes("restart")) {

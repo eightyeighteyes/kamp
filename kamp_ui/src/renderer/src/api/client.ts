@@ -362,6 +362,9 @@ export type WishlistItem = {
   added_at: number | null
   // A daemon-relative path to the cover proxy, or null with no art id.
   art_url: string | null
+  // KAMP-819: listening summed over the release's materialized tracks.
+  play_count: number
+  last_played_at: number | null
 }
 
 // walked_at is the last COMPLETE walk in Unix seconds, or null if there has

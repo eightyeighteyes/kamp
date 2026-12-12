@@ -6199,15 +6199,31 @@ class LibraryIndex:
         """
         import email.utils
 
+        # KAMP-819: each release's listening, summed over its materialized
+        # tracks, for the Most Played / Last Played sorts. One grouped join, not
+        # a query per row. Wishlist sources only: a bought release's owned
+        # tracks are another album (and the row is filtered out anyway).
         rows = self._conn.execute(f"""
-            SELECT tralbum_id, tralbum_type, band_name, item_title, item_url,
-                   item_art_id, added
+            SELECT w.tralbum_id, w.tralbum_type, w.band_name, w.item_title,
+                   w.item_url, w.item_art_id, w.added,
+                   COALESCE(p.play_count, 0) AS play_count,
+                   p.last_played AS last_played_at
             FROM bandcamp_wishlist w
+            LEFT JOIN (
+                SELECT s.provider_item_id AS pid,
+                       SUM(COALESCE(ts.play_count, 0)) AS play_count,
+                       MAX(ts.last_played) AS last_played
+                FROM track_sources s
+                LEFT JOIN track_stats ts ON ts.track_id = s.track_id
+                WHERE s.provider = '{WISHLIST_PROVIDER}'
+                GROUP BY s.provider_item_id
+            ) p ON p.pid = w.tralbum_type || w.tralbum_id
             WHERE {_WISHLIST_NOT_OWNED}
-            """).fetchall()  # noqa: S608 - a constant, not input
+            """).fetchall()  # noqa: S608 - constants, not input
         items: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
+            item["play_count"] = int(item["play_count"] or 0)
             try:
                 item["added_at"] = email.utils.parsedate_to_datetime(
                     r["added"]

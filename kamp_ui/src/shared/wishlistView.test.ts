@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_WISHLIST_SORT,
   STALE_AFTER_SECONDS,
   formatWishlistAge,
+  parseWishlistSort,
+  sortWishlist,
   retrySecondsLeft,
   trackStatusLabel,
   streamingNudge,
@@ -69,6 +72,86 @@ test('a playable track has no label; the two unplayable kinds read differently',
   assert.match(trackStatusLabel('capped') ?? '', /buy/)
   // An unknown status from a newer daemon reads as unplayable, not playable.
   assert.equal(trackStatusLabel('something_new'), 'Not streamable')
+})
+
+// KAMP-819: sorting the grid.
+const rec = (
+  id: string,
+  over: Partial<{
+    band_name: string
+    item_title: string
+    added_at: number | null
+    play_count: number
+    last_played_at: number | null
+  }> = {}
+): {
+  tralbum_id: string
+  tralbum_type: string
+  band_name: string
+  item_title: string
+  added_at: number | null
+  play_count: number
+  last_played_at: number | null
+} => ({
+  tralbum_id: id,
+  tralbum_type: 'a',
+  band_name: `Band ${id}`,
+  item_title: `Title ${id}`,
+  added_at: Number(id),
+  play_count: 0,
+  last_played_at: null,
+  ...over
+})
+const ids = (xs: { tralbum_id: string }[]): string[] => xs.map((x) => x.tralbum_id)
+
+test('artist and album sort case-insensitively, both ways', () => {
+  const xs = [
+    rec('1', { band_name: 'beta' }),
+    rec('2', { band_name: 'Alpha' }),
+    rec('3', { band_name: 'Gamma' })
+  ]
+  assert.deepEqual(ids(sortWishlist(xs, 'artist', 'asc')), ['2', '1', '3'])
+  assert.deepEqual(ids(sortWishlist(xs, 'artist', 'desc')), ['3', '1', '2'])
+})
+
+test('date added puts undated records last in either direction', () => {
+  const xs = [rec('1'), rec('2', { added_at: null }), rec('3')]
+  assert.deepEqual(ids(sortWishlist(xs, 'date_added', 'desc')), ['3', '1', '2'])
+  assert.deepEqual(ids(sortWishlist(xs, 'date_added', 'asc')), ['1', '3', '2'])
+})
+
+test('never-played records sort after played ones, both ways', () => {
+  const xs = [
+    rec('1', { play_count: 2, last_played_at: 50 }),
+    rec('2'),
+    rec('3', { play_count: 5, last_played_at: 10 })
+  ]
+  assert.deepEqual(ids(sortWishlist(xs, 'most_played', 'desc')), ['3', '1', '2'])
+  assert.deepEqual(ids(sortWishlist(xs, 'most_played', 'asc')), ['1', '3', '2'])
+  assert.deepEqual(ids(sortWishlist(xs, 'last_played', 'desc')), ['1', '3', '2'])
+})
+
+test('ties keep a stable order, and the input is not mutated', () => {
+  const xs = [rec('2', { band_name: 'X' }), rec('1', { band_name: 'X' })]
+  assert.deepEqual(ids(sortWishlist(xs, 'artist', 'asc')), ['1', '2'])
+  assert.deepEqual(ids(sortWishlist(xs, 'artist', 'desc')), ['1', '2'])
+  assert.deepEqual(ids(xs), ['2', '1'])
+})
+
+test('a saved sort is checked, and anything unknown falls back', () => {
+  assert.deepEqual(parseWishlistSort('{"order":"artist","dir":"asc"}'), {
+    order: 'artist',
+    dir: 'asc'
+  })
+  for (const raw of [
+    null,
+    '',
+    'junk',
+    '{"order":"release_date","dir":"asc"}',
+    '{"order":"artist","dir":"up"}'
+  ]) {
+    assert.deepEqual(parseWishlistSort(raw), DEFAULT_WISHLIST_SORT, String(raw))
+  }
 })
 
 test('the nudge comes on the play that reaches the limit, not before (KAMP-814)', () => {

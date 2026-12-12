@@ -38,13 +38,8 @@ from urllib.parse import urlparse
 
 from dataclasses import dataclass
 
-from kamp_core.proxy_hosts import (
-    ALLOWED_PROXY_HOSTS,
-    ART_HOSTS,
-    host_allowed,
-    proxy_host_allowed,
-    strict_https_host,
-)
+from kamp_core.proxy_hosts import ART_HOSTS, host_allowed
+from kamp_core.wishlist_identity import wishlist_url_allowed
 
 from .bandcamp_ratelimit import BandcampGovernor, get_governor
 from .discovery import FANCOLLECTION
@@ -688,10 +683,7 @@ class WishlistTracklists:
         self._inflight: dict[tuple[str, str, str], _InFlight] = {}
 
     def _url_allowed(self, url: str) -> bool:
-        host = strict_https_host(url)
-        return host is not None and proxy_host_allowed(
-            host, ALLOWED_PROXY_HOSTS, self._index.wishlist_album_hosts()
-        )
+        return wishlist_url_allowed(self._index, url)
 
     def get(self, tralbum_id: str, tralbum_type: str) -> TracklistResult:
         row = self._index.wishlist_item(tralbum_id, tralbum_type)

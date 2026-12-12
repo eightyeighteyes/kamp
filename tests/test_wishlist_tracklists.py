@@ -30,6 +30,7 @@ def _track(
         duration=60.0,
         stream_url=stream,
         status="playable" if stream else "not_streamable",
+        position=n,
     )
 
 

@@ -434,3 +434,126 @@ class TestWishlistItemLookup:
         index = LibraryIndex(tmp_path / "library.db")
         assert index.wishlist_item("404", "a") is None
         index.close()
+
+    def test_the_resolver_can_still_read_a_just_bought_row(
+        self, tmp_path: Path
+    ) -> None:
+        """A queued wishlist track must keep refreshing after the purchase lands
+        and before KAMP-812 promotes it: the album page is the same."""
+        index = LibraryIndex(tmp_path / "library.db")
+        _seed(index, "5")
+        index.upsert_collection_item("900", mode="remote", tralbum_id="5")
+        item = index.wishlist_item("5", "a", include_owned=True)
+        assert item is not None and item["item_url"].endswith("/5")
+        index.close()
+
+
+def _album_tracks(n: int = 3) -> list[dict[str, object]]:
+    return [
+        {
+            "position": p,
+            "track_num": p,
+            "title": f"Song {p}",
+            "duration": 100.0 + p,
+            "status": "playable" if p != 2 else "not_streamable",
+            "stream_url": f"https://t4.bcbits.com/s/{p}?ts=1000" if p != 2 else None,
+            "stream_url_expires_at": 87400.0 if p != 2 else None,
+        }
+        for p in range(1, n + 1)
+    ]
+
+
+class TestMaterialize:
+    """Wishlist tracks become real rows on play or queue (KAMP-804 model C)."""
+
+    def _row(self) -> dict[str, object]:
+        return {
+            "tralbum_id": "77",
+            "tralbum_type": "a",
+            "band_name": "The Band",
+            "item_title": "The Record",
+        }
+
+    def test_creates_one_track_per_page_position_in_order(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        assert len(ids) == 3 and len(set(ids)) == 3
+        tracks = [index.get_track_by_id(i) for i in ids]
+        assert [t.title for t in tracks if t] == ["Song 1", "Song 2", "Song 3"]
+        first = tracks[0]
+        assert first is not None
+        assert (first.artist, first.album_artist, first.album) == (
+            "The Band",
+            "The Band",
+            "The Record",
+        )
+        assert str(first.file_path).endswith("wishlist/a77/1")
+        assert first.stream_url == "https://t4.bcbits.com/s/1?ts=1000"
+        assert first.is_available
+        index.close()
+
+    def test_no_albums_row_and_no_album_id(self, tmp_path: Path) -> None:
+        """The structural guarantee KAMP-804 chose: album surfaces never see
+        a wishlist album, in this build or an older one."""
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        assert index._conn.execute("SELECT COUNT(*) FROM albums").fetchone()[0] == 0
+        row = index._conn.execute(
+            "SELECT album_id FROM tracks WHERE id = ?", (ids[0],)
+        ).fetchone()
+        assert row[0] is None
+        index.close()
+
+    def test_an_unplayable_track_is_unavailable(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        second = index.get_track_by_id(ids[1])
+        assert second is not None and not second.is_available
+        index.close()
+
+    def test_the_source_carries_the_wishlist_identity(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        src = index.preferred_source(ids[0])
+        assert src is not None
+        assert (src["kind"], src["provider"], src["provider_item_id"]) == (
+            "stream",
+            "bandcamp_wishlist",
+            "a77",
+        )
+        index.close()
+
+    def test_rematerializing_keeps_ids_sources_and_stats(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        index.record_played(index.get_track_by_id(ids[0]).file_path)  # type: ignore[union-attr]
+        again = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        assert again == ids
+        count = index._conn.execute(
+            "SELECT COUNT(*) FROM track_sources WHERE provider = 'bandcamp_wishlist'"
+        ).fetchone()[0]
+        assert count == 3
+        played = index.get_track_by_id(ids[0])
+        assert played is not None and played.play_count == 1
+        index.close()
+
+    def test_a_rematerialize_refreshes_titles_and_streams(self, tmp_path: Path) -> None:
+        index = LibraryIndex(tmp_path / "library.db")
+        ids = index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        newer = _album_tracks()
+        newer[0]["title"] = "Song 1 (Remastered)"
+        newer[0]["stream_url"] = "https://t4.bcbits.com/s/1?ts=2000"
+        index.materialize_wishlist_tracks(self._row(), newer)
+        track = index.get_track_by_id(ids[0])
+        assert track is not None
+        assert track.title == "Song 1 (Remastered)"
+        assert track.stream_url == "https://t4.bcbits.com/s/1?ts=2000"
+        index.close()
+
+    def test_wishlist_rows_are_not_indexed_for_search(self, tmp_path: Path) -> None:
+        """Materializing writes no FTS row. (A later full FTS rebuild still
+        indexes them until KAMP-810.)"""
+        index = LibraryIndex(tmp_path / "library.db")
+        index.materialize_wishlist_tracks(self._row(), _album_tracks())
+        assert index.search("Song") == []
+        index.close()

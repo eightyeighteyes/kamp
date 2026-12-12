@@ -1706,6 +1706,9 @@ class AlbumTrack:
     duration: float
     stream_url: str | None
     status: str  # 'playable' | 'unreleased' | 'not_streamable'
+    #: 1-based page order. Distinct by construction, unlike ``track_num``,
+    #: which a page can repeat; wishlist track URIs key on this (KAMP-809).
+    position: int
 
 
 def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
@@ -1738,6 +1741,7 @@ def parse_tracklist(tralbum: dict[str, Any]) -> list[AlbumTrack]:
                 duration=float(track.get("duration") or 0.0),
                 stream_url=stream,
                 status=status,
+                position=position,
             )
         )
     return out

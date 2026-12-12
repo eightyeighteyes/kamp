@@ -146,6 +146,14 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **The engine's `_current_uri` isn't updated across a gapless advance**, so its `end-file` log names the previous track's URI. A harness should ask mpv for `path` and `playlist` over a second IPC client (`scripts/harness_playback.py: mpv_get`). mpv accepts several clients on one socket.
 - **A store action that calls a queue endpoint directly must call `loadQueue()` afterwards.** The endpoints push nothing, and the library album actions all reload. The first version of the album page's buttons left the queue panel stale.
 
+## Filtering wishlist tracks out of "your library" — KAMP-810
+- **One predicate, as a view flag, not a view filter.** `_wishlist_only(alias)` in library.py means "has a `bandcamp_wishlist` source and no other". `tracks_with_stats.is_wishlist` is that predicate. The queue, the resolver and playlists must still read wishlist tracks, so the view keeps them, and each library reader filters on `is_wishlist = 0`. A new library-wide reader (anything not keyed by `album_id`) must add it. Album-keyed readers are safe, because wishlist tracks have `album_id` NULL.
+- **Filter FTS at the reader, not the writer.** `_rebuild_fts` also runs inside early migrations that predate `track_sources`, so a predicate there would break an upgrade. `search()` is the only FTS reader, and the filter lives there.
+- **Don't change a pure builder that tests pin byte for byte.** `build_query` (criteria) has about 40 exact-string tests. The exclusion lives in `_magic_where`, which all three smart-playlist queries share.
+- **Missing-album cards are a library-wide reader too** (`WHERE t.album = ''`). A wishlist release with an empty title has exactly that shape.
+- **"Not the wishlist provider", not "is bandcamp".** Owned file sources can carry an empty provider, so a purchase matcher scopes with `provider <> 'bandcamp_wishlist'`. Matchers already limited to `kind = 'file'` can't hit a wishlist source, which is always a stream.
+- **The pre-existing local `package-lock.json` change blocks `git pull` on main** ("cannot pull with rebase: You have unstaged changes"). The branch then silently starts from a stale main. Fetch and `git merge --ff-only origin/main` on the new branch, and check that `git log -1 origin/main` is an ancestor before writing code.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

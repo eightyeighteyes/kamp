@@ -8941,8 +8941,11 @@ class LibraryIndex:
         return cur.rowcount
 
     def all_tracks(self) -> list[Track]:
-        """Return all indexed tracks in insertion order."""
-        rows = self._conn.execute("SELECT * FROM tracks_with_stats").fetchall()
+        """Return all library tracks in insertion order (wishlist tracks excluded,
+        KAMP-810: they aren't the user's)."""
+        rows = self._conn.execute(
+            "SELECT * FROM tracks_with_stats WHERE is_wishlist = 0"
+        ).fetchall()
         return [_row_to_track(r) for r in rows]
 
     def top_tracks(self, limit: int) -> list[Track]:

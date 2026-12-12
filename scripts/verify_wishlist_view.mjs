@@ -31,7 +31,9 @@ const SEED = 800;
 // The server seeds SEED rows plus two custom-domain rows (KAMP-808), minus
 // one the user already owns. The album phase buys one more before the grid.
 let bought = 0;
-const expectedVisible = () => SEED + 2 - 1 - bought;
+// The remove phase (KAMP-811) takes records off the wishlist too.
+let removed = 0;
+const expectedVisible = () => SEED + 2 - 1 - bought - removed;
 
 const args = process.argv.slice(2);
 const flag = (n) => {
@@ -44,7 +46,7 @@ const SCRATCH = resolve(scratchArg);
 const HOME = join(SCRATCH, "home");
 const USER_DATA = join(SCRATCH, "userData");
 const ONLY = (
-  flag("--only") ?? "album,queue,menus,grid,restart,race,disconnected"
+  flag("--only") ?? "album,queue,menus,remove,grid,restart,race,disconnected"
 ).split(",");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -862,7 +864,8 @@ async function phaseQueue() {
     );
     check(
       (await cdp.evaluate(
-        `document.querySelectorAll('${PANE} [data-wishlist-action]').length`,
+        // Remove (KAMP-811) is always there: it needs no track list.
+        `document.querySelectorAll('${PANE} [data-wishlist-action]:not([data-wishlist-action="remove"])').length`,
       )) === 0,
       "a page with no track list shows no play buttons",
     );
@@ -877,8 +880,8 @@ async function phaseQueue() {
         await cdp.evaluate(
           `[...document.querySelectorAll('${PANE} [data-wishlist-action]')].map((b) => b.dataset.wishlistAction)`,
         ),
-      ) === JSON.stringify(["play", "next", "queue"]),
-      "Play, Play next and Add to queue are offered",
+      ) === JSON.stringify(["play", "next", "queue", "remove"]),
+      "Play, Play next and Add to queue are offered (and Remove, KAMP-811)",
     );
     await clickIn(cdp, '[data-wishlist-action="queue"]');
     let q = null;
@@ -1117,8 +1120,14 @@ async function phaseMenus() {
     const cardItems = await menuItems(cdp);
     check(
       JSON.stringify(cardItems) ===
-        JSON.stringify(["Play", "Play Next", "Add to Queue", "Add to Playlist"]),
-      "a wishlist card's menu offers Play, Play Next, Add to Queue and Add to Playlist",
+        JSON.stringify([
+          "Play",
+          "Play Next",
+          "Add to Queue",
+          "Add to Playlist",
+          "Remove from Wishlist",
+        ]),
+      "a wishlist card's menu offers Play, Play Next, Add to Queue, Add to Playlist and Remove",
       JSON.stringify(cardItems),
     );
     const before = (await queueNow()).tracks.length;
@@ -1175,6 +1184,126 @@ async function phaseMenus() {
       .then(() => true)
       .catch(() => false);
     check(made, "Add to Playlist > New Playlist puts the release in a new playlist");
+  } finally {
+    await stopElectron(cdp);
+    await stopServer();
+  }
+}
+
+// KAMP-811: remove from the wishlist, from the card menu and the album page.
+// Bandcamp's write is a stand-in that records the request (or refuses while
+// the harness rate limit is on); Kamp's side of the removal is the real one.
+const wishlistKeys = async () =>
+  ((await api("/api/v1/wishlist")).body?.items ?? []).map(keyOf);
+const removals = async () => (await harness("bandcamp/removals")).body.removals;
+
+async function phaseRemove() {
+  await startServer();
+  const cdp = await startElectron();
+  try {
+    if (!(await appReady(cdp))) throw new Error("app never rendered tabs");
+    await waitFor(
+      cdp,
+      `${TABS}.some((b) => b.textContent.trim() === 'Wishlist')`,
+      "the Wishlist tab",
+      30000,
+    );
+    await clickTab(cdp, "Wishlist");
+    await waitFor(cdp, `!!document.querySelector('${PANE} [data-wishlist-key]')`, "cards");
+
+    // 1. From the card menu, with nothing in a playlist: no prompt, gone.
+    await rightClick(cdp, `${PANE} [data-wishlist-key="a:1000010"]`);
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the card menu");
+    check(
+      (await menuItems(cdp)).includes("Remove from Wishlist"),
+      "the card menu offers Remove from Wishlist",
+    );
+    await clickMenuItem(cdp, "Remove from Wishlist");
+    const gone = await waitFor(
+      cdp,
+      `!document.querySelector('${PANE} [data-wishlist-key="a:1000010"]')`,
+      "the card to go",
+    );
+    check(
+      gone &&
+        (await removals()).includes("1000010") &&
+        !(await wishlistKeys()).includes("a:1000010"),
+      "Remove asks Bandcamp, then the card and the row are gone",
+    );
+    if (gone) removed += 1;
+
+    // 2. A refusal changes nothing.
+    await harness("bandcamp/rate-limit", { on: true });
+    await rightClick(cdp, `${PANE} [data-wishlist-key="a:1000011"]`);
+    await waitFor(cdp, "!!document.querySelector('.track-context-menu')", "the card menu");
+    await clickMenuItem(cdp, "Remove from Wishlist");
+    await sleep(1500);
+    check(
+      (await cdp.evaluate(
+        `!!document.querySelector('${PANE} [data-wishlist-key="a:1000011"]')`,
+      )) && (await wishlistKeys()).includes("a:1000011"),
+      "a refused removal leaves the card and the row",
+    );
+    await harness("bandcamp/rate-limit", { on: false });
+    await harness("governor/advance", { seconds: 61 });
+
+    // 3. With a track in a playlist: the prompt, Keep it, then Take it off.
+    const mat = (
+      await api("/api/v1/wishlist/materialize", {
+        method: "POST",
+        body: JSON.stringify({ tralbum_id: "1000012", tralbum_type: "a" }),
+      })
+    ).body;
+    const tid = mat.tracks[0].id;
+    const pl = (
+      await api("/api/v1/playlists", {
+        method: "POST",
+        body: JSON.stringify({ title: "Keeps" }),
+      })
+    ).body;
+    await api(`/api/v1/playlists/${pl.id}/tracks`, {
+      method: "POST",
+      body: JSON.stringify({ id: tid }),
+    });
+    check(await openCard(cdp, "a:1000012"), "an album with a track in a playlist opens");
+    await clickIn(cdp, '[data-wishlist-action="remove"]');
+    const prompted = await waitFor(
+      cdp,
+      "document.querySelector('[data-wishlist-remove-prompt]')?.dataset.wishlistRemovePrompt === '1/1'",
+      "the prompt",
+    );
+    check(prompted, "removing a record with playlist entries asks first (1 track, 1 playlist)");
+    await cdp.call(() => {
+      const keep = [...document.querySelectorAll(".modal-btn")].find(
+        (b) => b.textContent.trim() === "keep it",
+      );
+      keep?.click();
+      return !!keep;
+    });
+    await sleep(500);
+    check(
+      (await wishlistKeys()).includes("a:1000012") &&
+        !(await removals()).includes("1000012"),
+      "Keep it removes nothing and asks Bandcamp nothing",
+    );
+    await clickIn(cdp, '[data-wishlist-action="remove"]');
+    await waitFor(cdp, "!!document.querySelector('[data-wishlist-remove-confirm]')", "the prompt");
+    await cdp.evaluate("document.querySelector('[data-wishlist-remove-confirm]').click(); true");
+    const closed = await waitFor(
+      cdp,
+      `!document.querySelector('${PANE} [data-wishlist-open]')`,
+      "the page to close",
+    );
+    if (closed) removed += 1;
+    const entries = (await api(`/api/v1/playlists/${pl.id}/tracks`)).body ?? [];
+    check(
+      closed &&
+        !(await wishlistKeys()).includes("a:1000012") &&
+        entries.length === 1 &&
+        entries[0].is_available === false,
+      "Take it off removes the record, and its playlist entry stays, unavailable",
+      JSON.stringify(entries.map((e) => [e.id, e.is_available])),
+    );
   } finally {
     await stopElectron(cdp);
     await stopServer();
@@ -1290,6 +1419,7 @@ async function main() {
   // Before grid for the same reason; it needs the seeded rows.
   if (ONLY.includes("queue")) await phaseQueue();
   if (ONLY.includes("menus")) await phaseMenus();
+  if (ONLY.includes("remove")) await phaseRemove();
   if (ONLY.includes("grid") || ONLY.includes("placement-only"))
     await phaseGrid();
   if (ONLY.includes("restart")) {

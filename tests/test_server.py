@@ -1531,6 +1531,37 @@ class TestAlbumQueueEndpoints:
         mock_engine.preload_next.assert_not_called()
 
 
+class TestSingleTrackQueueAvailability:
+    """KAMP-811 (the KAMP-804 lifecycle rule): every play and insert handler
+    filters on availability, like the album ones. A retired wishlist track is
+    kept, dimmed, in playlists, and its menu still offers Add to Queue."""
+
+    @pytest.mark.parametrize(
+        "endpoint, method, body",
+        [
+            ("/api/v1/player/queue/add", "add_to_queue", {"id": 5}),
+            ("/api/v1/player/queue/play-next", "play_next", {"id": 5}),
+            ("/api/v1/player/queue/insert", "insert_at", {"id": 5, "index": 0}),
+        ],
+    )
+    def test_an_unavailable_track_is_refused(
+        self,
+        client: TestClient,
+        mock_index: MagicMock,
+        mock_queue: MagicMock,
+        endpoint: str,
+        method: str,
+        body: dict[str, int],
+    ) -> None:
+        track = _track(5)
+        track.is_available = False
+        mock_index.get_track_by_id.side_effect = lambda i: track if i == 5 else None
+        resp = client.post(endpoint, json=body)
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "unavailable"
+        getattr(mock_queue, method).assert_not_called()
+
+
 class TestAlbumQueueByIds:
     """KAMP-809: a wishlist album is queued by its materialized ids, through
     the same three album endpoints (one shared resolver, KAMP-554)."""

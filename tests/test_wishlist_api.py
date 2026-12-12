@@ -52,6 +52,7 @@ class _Harness:
         art_bytes: bytes | None = b"JPEGDATA",
         tracks: Any = None,
         materialize: Any = None,
+        remove: Any = None,
     ) -> None:
         self.events: list[dict[str, Any]] = []
         self.fetched: list[str] = []
@@ -70,6 +71,7 @@ class _Harness:
             fetch_bytes=_fetch,
             tracks=tracks,
             materialize=materialize,
+            remove=remove,
         )
         self.client = TestClient(self.app)
 
@@ -287,6 +289,72 @@ class TestTracks:
         self, index: LibraryIndex
     ) -> None:
         assert self._get(_Harness(index)).status_code == 404
+
+
+class TestRemove:
+    """POST /api/v1/wishlist/remove and GET .../references (KAMP-811)."""
+
+    def _post(self, h: _Harness, tid: str = "1", ttype: str = "a") -> Any:
+        return h.client.post(
+            "/api/v1/wishlist/remove", json={"tralbum_id": tid, "tralbum_type": ttype}
+        )
+
+    def test_a_confirmed_removal_pushes_the_new_snapshot(
+        self, index: LibraryIndex
+    ) -> None:
+        _seed(index, _row("1"), _row("2"))
+        calls: list[tuple[str, str]] = []
+
+        def remove(tid: str, ttype: str) -> str:
+            calls.append((tid, ttype))
+            index.remove_wishlist_item(tid, ttype)
+            return "ok"
+
+        h = _Harness(index, remove=remove)
+        r = self._post(h, "1")
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        assert calls == [("1", "a")]
+        pushed = [e for e in h.events if e["type"] == WISHLIST_EVENT]
+        assert [i["tralbum_id"] for i in pushed[-1]["items"]] == ["2"]
+
+    @pytest.mark.parametrize(
+        "reason, status",
+        [
+            ("rate_limited", 429),
+            ("not_found", 404),
+            ("needs_login", 401),
+            ("rejected", 502),
+            ("unsupported", 501),
+        ],
+    )
+    def test_a_refusal_is_a_status_with_the_reason(
+        self, index: LibraryIndex, reason: str, status: int
+    ) -> None:
+        h = _Harness(index, remove=lambda *_: reason)
+        r = self._post(h)
+        assert r.status_code == status
+        assert r.json()["detail"] == reason
+        assert not [e for e in h.events if e["type"] == WISHLIST_EVENT]
+
+    def test_no_provider_is_not_connected(self, index: LibraryIndex) -> None:
+        _seed(index, _row("1"))
+        assert self._post(_Harness(index)).status_code == 503
+
+    def test_references_count_playlist_entries(self, index: LibraryIndex) -> None:
+        _seed(index, _row("1"))
+        (tid,) = index.materialize_wishlist_tracks(
+            {"tralbum_id": "1", "tralbum_type": "a"},
+            [{"position": 1, "track_num": 1, "title": "S", "status": "playable"}],
+        )
+        pl = index.create_playlist("P")["id"]
+        track = index.get_track_by_id(tid)
+        assert track is not None
+        index.add_track_to_playlist(pl, str(track.file_path))
+        r = _Harness(index).client.get(
+            "/api/v1/wishlist/references",
+            params={"tralbum_id": "1", "tralbum_type": "a"},
+        )
+        assert r.json() == {"tracks": 1, "playlists": 1}
 
 
 class TestMaterialize:

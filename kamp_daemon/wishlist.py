@@ -338,6 +338,99 @@ def write_wishlist(
     return "ok"
 
 
+def remove_wishlist_row(
+    source: Any,
+    index: "LibraryIndex",
+    tralbum_id: str,
+    tralbum_type: str,
+    *,
+    walker: "WishlistWalker | None" = None,
+) -> str:
+    """Take one Wishlist-view row off the Bandcamp wishlist, then locally (KAMP-811).
+
+    The Wishlist view's counterpart to :func:`write_wishlist`, which takes a
+    crate item. Same machine reasons, and the same order: nothing changes in
+    Kamp until Bandcamp confirms, so a failed call can't make an item vanish
+    here and come back on the next walk.
+
+    Once confirmed:
+
+    * the walker's discard path deletes the row, which retires the release's
+      materialized tracks (keep, dim: KAMP-810);
+    * a matching crate record loses its heart;
+    * ``"not_found"`` is returned for a row that isn't on the wishlist (or is
+      owned), before anything is sent.
+    """
+    from .discovery import SAVE_REMOTE, Candidate, UnsupportedCapability
+    from .discovery_sources import RateLimitedError
+
+    row = index.wishlist_item(tralbum_id, tralbum_type)
+    if row is None:
+        return "not_found"
+    if source is None:
+        return "not_connected"
+    if SAVE_REMOTE not in getattr(source, "capabilities", frozenset()):
+        return "unsupported"
+
+    candidate = Candidate(
+        provider="bandcamp",
+        provider_item_id=str(tralbum_id),
+        item_url=str(row.get("item_url") or ""),
+        artist=str(row.get("band_name") or ""),
+        title=str(row.get("item_title") or ""),
+    )
+    try:
+        ok = source.unsave_remote(
+            candidate,
+            item_type="track" if tralbum_type == "t" else "album",
+            # The relay validator's rule (KAMP-638/813): a walked custom domain
+            # is allowed, a scraped one never.
+            url_allowed=lambda url: wishlist_url_allowed(index, url),
+        )
+    except RateLimitedError:
+        return "rate_limited"
+    except UnsupportedCapability:
+        return "unsupported"
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "NeedsLoginError":  # see write_wishlist
+            return "needs_login"
+        logger.warning(
+            "wishlist: removal failed for %s%s", tralbum_type, tralbum_id, exc_info=True
+        )
+        return "rejected"
+    if not ok:
+        return "rejected"
+
+    if walker is not None:
+        walker.discard(tralbum_id, tralbum_type)
+    else:
+        index.remove_wishlist_item(tralbum_id, tralbum_type)
+    if tralbum_type == "a":
+        _unmark_wishlisted_crate_items(index, str(tralbum_id))
+    return "ok"
+
+
+def _unmark_wishlisted_crate_items(index: "LibraryIndex", tralbum_id: str) -> None:
+    """Take the heart off the current crate's record of *tralbum_id*, if any.
+
+    The inverse of :func:`mark_wishlisted_crate_items`, for a removal made from
+    the Wishlist view, so the Crate doesn't keep claiming it's wishlisted.
+    Crate items are albums only, hence the caller's type check.
+    """
+    crate_no = index.latest_crate_no()
+    if crate_no is None:
+        return
+    for item in index.crate_items(crate_no):
+        if item["state"] != "wishlisted":
+            continue
+        if str(item["provider_item_id"]) != tralbum_id:
+            continue
+        try:
+            index.record_discovery_event(int(item["id"]), "unwishlisted")
+        except Exception:  # noqa: BLE001 - a badge is not worth failing over
+            logger.warning("wishlist: could not unmark crate item %s", item["id"])
+
+
 class WishlistWalker:
     """Walk coordination over the persisted wishlist (KAMP-652, KAMP-666).
 

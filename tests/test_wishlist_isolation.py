@@ -209,6 +209,9 @@ class TestRetireOnPrune:
         assert self._available(index, loose) is None  # deleted
         assert self._available(index, played) is False  # kept, dimmed
         assert self._available(index, listed) is False
+        # KAMP-811: a kept track loses its cached link too.
+        kept = index.get_track_by_id(played)
+        assert kept is not None and kept.stream_url is None
 
     def test_a_queued_track_stays(self, index: LibraryIndex) -> None:
         queued, _, _ = self._release(index, "71")
@@ -250,6 +253,22 @@ class TestRetireOnPrune:
         again = self._release(index, "74")
         assert again[0] == played
         assert self._available(index, played) is True
+
+    def test_playlist_references_count_tracks_and_playlists(
+        self, index: LibraryIndex
+    ) -> None:
+        """KAMP-811's confirm prompt: 'N tracks are in M playlists'."""
+        a, b, _ = self._release(index, "76")
+        assert index.wishlist_playlist_references("76", "a") == (0, 0)
+        p1 = index.create_playlist("One")["id"]
+        p2 = index.create_playlist("Two")["id"]
+        for pl, tid in ((p1, a), (p1, b), (p2, a)):
+            t = index.get_track_by_id(tid)
+            assert t is not None
+            index.add_track_to_playlist(pl, str(t.file_path))
+        assert index.wishlist_playlist_references("76", "a") == (2, 2)
+        # The same id as a single track is a different release.
+        assert index.wishlist_playlist_references("76", "t") == (0, 0)
 
     def test_an_unwishlist_in_kamp_retires_too(self, index: LibraryIndex) -> None:
         _, _, loose = self._release(index, "75")

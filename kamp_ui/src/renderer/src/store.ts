@@ -324,6 +324,10 @@ type PlayerStore = {
     mode: 'play' | 'next' | 'queue' | 'insert',
     opts?: { fromPosition?: number; position?: number; index?: number }
   ) => Promise<void>
+  // KAMP-811: remove a release from the Bandcamp wishlist and Kamp. Resolves
+  // true on success; a refusal shows a toast and resolves false. The prompt
+  // about playlist entries is the caller's (useWishlistRemove).
+  removeWishlistItem: (item: WishlistIdentity) => Promise<boolean>
   // KAMP-809: one wishlist track as a full Track, for the track context menu.
   wishlistTrack: (item: WishlistIdentity, position: number) => Promise<Track | null>
   // KAMP-651: preview transport. Every action returns the authoritative state,
@@ -526,6 +530,20 @@ const CRATE_TERMINAL_STATES = new Set<CrateState>(['ready', 'empty', 'error', 'p
 const SEARCH_DEBOUNCE_MS = 250
 let _searchTimer: ReturnType<typeof setTimeout> | null = null
 let _searchAbort: AbortController | null = null
+
+// KAMP-811: the words for a refused removal. The daemon sends the reason.
+const wishlistRemoveError = (reason: string): string => {
+  switch (reason) {
+    case 'rate_limited':
+      return 'Bandcamp asked Kamp to slow down — try again in a moment'
+    case 'needs_login':
+      return 'Sign in to Bandcamp again to change your wishlist'
+    case 'not_connected':
+      return 'Sign in to Bandcamp to change your wishlist'
+    default:
+      return 'Bandcamp didn’t take that change — try again'
+  }
+}
 
 // KAMP-653: the daemon answers a failed wishlist write with a machine reason and
 // no prose — it does not write brand voice. This is where the reason becomes the
@@ -1207,6 +1225,23 @@ export const useStore = create<PlayerStore>((set, get) => ({
     }
     // The queue endpoints push nothing; reload like the library album actions.
     void get().loadQueue()
+  },
+  removeWishlistItem: async (item) => {
+    try {
+      await api.removeWishlist(item.tralbum_id, item.tralbum_type)
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : ''
+      if (reason === 'not_found') {
+        // Already gone (bought, or removed elsewhere): refresh, nothing to say.
+        void get().loadWishlist()
+        return true
+      }
+      get().showFlashToast(wishlistRemoveError(reason))
+      return false
+    }
+    // The wishlist.items push removes the card and closes an open page.
+    get().showFlashToast('Taken off your wishlist')
+    return true
   },
   wishlistTrack: async (item, position) => {
     const [one] = await get().wishlistPlayable(item, position)

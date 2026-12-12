@@ -16,11 +16,13 @@ import pytest
 
 from kamp_core.library import LibraryIndex
 from kamp_daemon.discovery import FANCOLLECTION, PREVIEW, SAVE_REMOTE
+from kamp_daemon.discovery_sources import RateLimitedError
 from kamp_daemon.wishlist import (
     PAGE_SIZE,
     POST_SYNC_DELAY_SECS,
     PostSyncWishlistRefresh,
     WishlistWalker,
+    remove_wishlist_row,
     walk_wishlist,
     write_wishlist,
 )
@@ -274,6 +276,27 @@ class TestMarkingCrateItems:
         from kamp_daemon.wishlist import mark_wishlisted_crate_items
 
         assert mark_wishlisted_crate_items(index, {"1"}) == 0
+
+    def test_a_removal_from_the_wishlist_view_unhearts_the_crate_record(
+        self, index: Any
+    ) -> None:
+        """KAMP-811: removed in the Wishlist view, the Crate stops claiming it."""
+        from kamp_daemon.wishlist import mark_wishlisted_crate_items
+
+        self._crate(index, ["2"])
+        mark_wishlisted_crate_items(index, {"2"})
+        index.upsert_wishlist_items(
+            [
+                {
+                    "tralbum_id": "2",
+                    "tralbum_type": "a",
+                    "item_url": "https://a.bandcamp.com/album/x",
+                }
+            ],
+            walked_at=100.0,
+        )
+        assert remove_wishlist_row(_FakeSource(), index, "2", "a") == "ok"
+        assert index.crate_items(1)[0]["state"] != "wishlisted"
 
 
 class TestWalker:
@@ -597,8 +620,9 @@ class _FakeSource:
         self.saved.append(candidate)
         return self._answer(candidate)
 
-    def unsave_remote(self, candidate: Any) -> bool:
+    def unsave_remote(self, candidate: Any, **kw: Any) -> bool:
         self.unsaved.append(candidate)
+        self.unsave_kwargs = kw
         return self._answer(candidate)
 
 
@@ -610,6 +634,78 @@ _ITEM = {
     "artist": "Artist",
     "title": "Title",
 }
+
+
+class TestRemoveWishlistRow:
+    """KAMP-811: removal from the Wishlist view, keyed by the wishlist row."""
+
+    def _seed(self, index: Any, tid: str = "555", ttype: str = "a") -> None:
+        index.upsert_wishlist_items(
+            [
+                {
+                    "tralbum_id": tid,
+                    "tralbum_type": ttype,
+                    "band_name": "Artist",
+                    "item_title": "Title",
+                    "item_url": "https://a.bandcamp.com/album/x",
+                }
+            ],
+            walked_at=100.0,
+        )
+
+    def test_a_confirmed_removal_drops_the_row_after_bandcamp_says_yes(
+        self, index: Any
+    ) -> None:
+        self._seed(index)
+        source = _FakeSource()
+        walker = WishlistWalker(index)
+        assert remove_wishlist_row(source, index, "555", "a", walker=walker) == "ok"
+        assert index.wishlist_item("555", "a") is None
+        assert source.unsaved[0].item_url == "https://a.bandcamp.com/album/x"
+        assert source.unsave_kwargs["item_type"] == "album"
+
+    def test_a_single_track_is_removed_as_a_track(self, index: Any) -> None:
+        self._seed(index, "556", "t")
+        source = _FakeSource()
+        assert remove_wishlist_row(source, index, "556", "t") == "ok"
+        assert source.unsave_kwargs["item_type"] == "track"
+
+    @pytest.mark.parametrize(
+        "result, reason",
+        [
+            (False, "rejected"),
+            (RateLimitedError("slow down"), "rate_limited"),
+        ],
+    )
+    def test_a_refusal_changes_nothing_locally(
+        self, index: Any, result: Any, reason: str
+    ) -> None:
+        """Deleting locally first would make the item vanish here and come
+        back on the next walk."""
+        self._seed(index)
+        source = _FakeSource(result=result)
+        assert remove_wishlist_row(source, index, "555", "a") == reason
+        assert index.wishlist_item("555", "a") is not None
+
+    def test_an_unknown_row_sends_nothing(self, index: Any) -> None:
+        source = _FakeSource()
+        assert remove_wishlist_row(source, index, "999", "a") == "not_found"
+        assert source.unsaved == []
+
+    def test_no_source_or_no_capability(self, index: Any) -> None:
+        self._seed(index)
+        assert remove_wishlist_row(None, index, "555", "a") == "not_connected"
+        no_write = _FakeSource(caps=frozenset({PREVIEW}))
+        assert remove_wishlist_row(no_write, index, "555", "a") == "unsupported"
+
+    def test_the_host_rule_is_the_relay_validators(self, index: Any) -> None:
+        """A walked custom domain is allowed; the rule comes from the caller."""
+        self._seed(index)
+        source = _FakeSource()
+        remove_wishlist_row(source, index, "555", "a")
+        allowed = source.unsave_kwargs["url_allowed"]
+        assert allowed("https://a.bandcamp.com/album/x") is True
+        assert allowed("https://evil.example.com/album/x") is False
 
 
 class TestWriteWishlist:

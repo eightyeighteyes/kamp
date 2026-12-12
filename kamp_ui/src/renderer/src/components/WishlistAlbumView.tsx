@@ -19,6 +19,7 @@ import {
 import type { WishlistIdentity } from '../../../shared/wishlistView'
 import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlistTrack'
 import { TrackContextMenu } from './TrackContextMenu'
+import { useWishlistRemove } from '../hooks/useWishlistRemove'
 import { formatTime } from '../utils/formatTime'
 import { WishlistCover } from './WishlistView'
 
@@ -148,6 +149,7 @@ export function WishlistAlbumView(): React.JSX.Element | null {
   const queueWishlist = useStore((s) => s.queueWishlist)
   const wishlistTrack = useStore((s) => s.wishlistTrack)
   const [menu, setMenu] = useState<{ track: Track; x: number; y: number } | null>(null)
+  const { request: requestRemove, prompt: removePrompt } = useWishlistRemove()
   const item = selected ? items.find((i) => sameWishlistItem(i, selected)) : undefined
   const entry = useStore((s) => (item ? s.wishlistTracks[wishlistKey(item)] : undefined))
   // One queue action at a time: each one may fetch the album page.
@@ -269,6 +271,14 @@ export function WishlistAlbumView(): React.JSX.Element | null {
                 Buy
               </button>
             )}
+            {/* KAMP-811: on success the wishlist push closes this page. */}
+            <button
+              className="wishlist-album__action"
+              data-wishlist-action="remove"
+              onClick={() => requestRemove(item)}
+            >
+              Remove
+            </button>
           </div>
         </div>
       </div>
@@ -276,6 +286,7 @@ export function WishlistAlbumView(): React.JSX.Element | null {
       {menu && (
         <TrackContextMenu x={menu.x} y={menu.y} track={menu.track} onClose={() => setMenu(null)} />
       )}
+      {removePrompt}
     </div>
   )
 }

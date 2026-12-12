@@ -154,6 +154,13 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **"Not the wishlist provider", not "is bandcamp".** Owned file sources can carry an empty provider, so a purchase matcher scopes with `provider <> 'bandcamp_wishlist'`. Matchers already limited to `kind = 'file'` can't hit a wishlist source, which is always a stream.
 - **The pre-existing local `package-lock.json` change blocks `git pull` on main** ("cannot pull with rebase: You have unstaged changes"). The branch then silently starts from a stale main. Fetch and `git merge --ff-only origin/main` on the new branch, and check that `git log -1 origin/main` is an ancestor before writing code.
 
+## Removing from the wishlist — KAMP-811
+- **A prompt opened from a context menu must live in the menu's owner, not the menu.** The menu closes (unmounts) before the prompt appears, taking any state it held with it. `useWishlistRemove` is held by the card and the album page, and the menu only gets an `onRemove` callback.
+- **react-refresh rejects a hook file that also defines a component** (`only-export-components`, an error, not a warning). Put the modal in `components/` and import it into the hook.
+- **The Crate's write path was album-only and Bandcamp-host-only.** `_collect` hardcoded `item_type: "album"`, and `_is_fetchable` refuses a custom domain. A Wishlist-view row can be a single track (`'track'`) on a walked custom domain, so `unsave_remote` takes `item_type` and `url_allowed` (the relay's rule), the way `album_tracklist` takes its host policy.
+- **Single-track queue endpoints didn't check availability**, only the album ones did. `_queueable_track` refuses an unavailable track with a 409, for all three.
+- **A new item in a menu or a page breaks every harness check that lists the items exactly.** Update those checks in the same change, and count rows the new phase removes (`removed`) wherever a later phase expects a total.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

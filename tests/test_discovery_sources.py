@@ -2076,6 +2076,30 @@ class TestWishlistWrite:
         assert session.posts[0][0] == "https://bandcamp.com/uncollect_item_cb"
         assert session.post_forms[0]["crumb"] == "|uncollect_item_cb|1754|def="
 
+    def test_removing_a_single_track_sends_its_item_type(self, fan_id: int) -> None:
+        """KAMP-811: the wishlist holds tracks too, and Bandcamp's form spells
+        the type out ('track'), as it does 'album'."""
+        session = FakeSession(
+            get_body=_write_page(is_wishlisted=True), post_body='{"ok":true}'
+        )
+        assert _source(session).unsave_remote(_candidate(), item_type="track") is True
+        assert session.post_forms[0]["item_type"] == "track"
+
+    def test_a_caller_may_allow_a_custom_domain(self, fan_id: int) -> None:
+        """KAMP-811: a wishlist row can live on a walked custom domain, which
+        the Crate's Bandcamp-only rule refuses. The caller passes the relay's
+        own host rule instead."""
+        custom = _candidate("https://music.example.com/album/x")
+        refused = FakeSession(get_body=_write_page(is_wishlisted=True))
+        assert _source(refused).unsave_remote(custom) is False
+        assert refused.gets == []  # refused before any request
+        session = FakeSession(
+            get_body=_write_page(is_wishlisted=True), post_body='{"ok":true}'
+        )
+        assert (
+            _source(session).unsave_remote(custom, url_allowed=lambda u: True) is True
+        )
+
     def test_origin_is_sent_and_referer_is_not(self, fan_id: int) -> None:
         """Bandcamp insists on an origin OR a referrer, but Chromium blocks a
         manually-set Referer on net.request (net::ERR_BLOCKED_BY_CLIENT). A

@@ -453,6 +453,32 @@ def main() -> int:
 
     tracklists = WishlistTracklists(index, _source)
 
+    # KAMP-811: the real remove_wishlist_row, with only the Bandcamp write
+    # replaced. The write's own protocol (page GET, crumbs, form POST) has
+    # unit tests against canned pages; this checks Kamp's side of a removal.
+    from kamp_daemon.discovery import SAVE_REMOTE
+    from kamp_daemon.discovery_sources import RateLimitedError
+    from kamp_daemon.wishlist import remove_wishlist_row
+
+    class _FakeWishlistWriter:
+        capabilities = frozenset({SAVE_REMOTE})
+
+        def __init__(self) -> None:
+            self.removals: list[str] = []
+
+        def unsave_remote(self, candidate: Any, **_kw: Any) -> bool:
+            if bandcamp.rate_limited:
+                raise RateLimitedError("harness: rate limited")
+            self.removals.append(candidate.provider_item_id)
+            return True
+
+    writer = _FakeWishlistWriter()
+
+    def _remove(tid: str, ttype: str) -> str:
+        if args.disconnected:
+            return remove_wishlist_row(None, index, tid, ttype)
+        return remove_wishlist_row(writer, index, tid, ttype)
+
     token_file = state / ".token"
     if not token_file.exists():
         token_file.write_text(secrets.token_hex(32))
@@ -515,6 +541,7 @@ def main() -> int:
         auth_token=token,
         wishlist_tracks=lambda tid, ttype: tracklists.get(tid, ttype).to_dict(),
         wishlist_materialize=tracklists.materialize,
+        wishlist_remove=_remove,
         refresh_wishlist_stream=tracklists.refresh_stream,
     )
 
@@ -585,6 +612,11 @@ def main() -> int:
         url = body.get("url")
         hits = [u for u in bandcamp.requests if url is None or u == url]
         return {"count": len(hits)}
+
+    @app.post("/__harness/bandcamp/removals")
+    def _bc_removals() -> dict[str, Any]:
+        """Wishlist removals Bandcamp was asked for (KAMP-811)."""
+        return {"removals": list(writer.removals)}
 
     @app.post("/__harness/bandcamp/rate-limit")
     def _bc_rate_limit(body: dict[str, Any]) -> dict[str, Any]:

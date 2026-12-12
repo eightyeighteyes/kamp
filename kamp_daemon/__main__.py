@@ -848,6 +848,7 @@ def _cmd_daemon(
         WishlistTracklists,
         WishlistWalker,
         mark_wishlisted_crate_items,
+        remove_wishlist_row,
         write_wishlist,
     )
     from kamp_core.scrobbler import Scrobbler, authenticate as _lastfm_authenticate
@@ -1347,6 +1348,24 @@ def _cmd_daemon(
             _publish_wishlist()
         return reason
 
+    def _on_wishlist_remove(tralbum_id: str, tralbum_type: str) -> str:
+        """Remove one Wishlist-view row from Bandcamp, then Kamp (KAMP-811).
+
+        A fresh source per call, for the reason ``_on_wishlist_write`` gives.
+        The wishlist route publishes the new snapshot; the Crate is told too,
+        since a matching record may have lost its heart.
+        """
+        reason = remove_wishlist_row(
+            _discovery_source(),
+            index,
+            tralbum_id,
+            tralbum_type,
+            walker=_wishlist_walker,
+        )
+        if reason == "ok":
+            app.state.discovery_publish({})
+        return reason
+
     def _on_crate_build_start() -> None:
         """Assemble a crate on a background thread.
 
@@ -1568,6 +1587,7 @@ def _cmd_daemon(
             tid, ttype
         ).to_dict(),
         wishlist_materialize=_wishlist_tracklists.materialize,
+        wishlist_remove=_on_wishlist_remove,
         preview_player=preview_player,
         on_allowlist_changed=_on_allowlist_changed,
         get_default_allowlist=_genre_sources.default_allowlist_names,

@@ -309,6 +309,7 @@ class TestPayload:
         assert payload["status"] == "ok"
         assert payload["item_url"] == BC_URL
         assert payload["tracks"][0] == {
+            "position": 1,
             "track_num": 1,
             "title": "T1",
             "duration": 60.0,

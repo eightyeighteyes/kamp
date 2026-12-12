@@ -12,7 +12,6 @@ import {
 } from './TransportIcons'
 import type { Track } from '../api/client'
 import { getPlaylistTracks, trackUri } from '../api/client'
-import { albumForTrackNav } from '../utils/albumFromTrack'
 import { truncateTitle } from '../utils/truncateTitle'
 import { DuplicatePlaylistTrackModal } from './DuplicatePlaylistTrackModal'
 
@@ -51,8 +50,7 @@ export function TrackContextMenu({
   const addTrackToPlaylist = useStore((s) => s.addTrackToPlaylist)
   const createPlaylist = useStore((s) => s.createPlaylist)
   const selectPlaylist = useStore((s) => s.selectPlaylist)
-  const albums = useStore((s) => s.library.albums)
-  const selectAlbum = useStore((s) => s.selectAlbum)
+  const goToTrackAlbum = useStore((s) => s.goToTrackAlbum)
   const selectArtist = useStore((s) => s.selectArtist)
   const setActiveView = useStore((s) => s.setActiveView)
   const setSearchQuery = useStore((s) => s.setSearchQuery)
@@ -195,15 +193,7 @@ export function TrackContextMenu({
               <button
                 className="track-context-menu-item"
                 onClick={() => {
-                  // KAMP-633: resolve by CANONICAL album identity (album_id), not
-                  // the mutable tag — otherwise a renamed album lands on a blank page.
-                  const found = albumForTrackNav(track, albums)
-                  // KAMP-555: dismiss the search overlay so the updated library
-                  // view is visible (App renders SearchView whenever searchQuery
-                  // is non-empty). No-op when search isn't open.
-                  void setSearchQuery('')
-                  void setActiveView('library')
-                  void selectAlbum(found)
+                  goToTrackAlbum(track)
                   onClose()
                 }}
               >

@@ -173,7 +173,10 @@ def register_wishlist_routes(
             # A whitelist, not a blocklist: a field added to the daemon's
             # track later must be chosen to reach the renderer.
             "tracks": [
-                {k: t.get(k) for k in ("track_num", "title", "duration", "status")}
+                {
+                    k: t.get(k)
+                    for k in ("position", "track_num", "title", "duration", "status")
+                }
                 for t in result.get("tracks") or []
             ],
         }

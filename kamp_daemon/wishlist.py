@@ -631,6 +631,9 @@ class TracklistResult:
             "reason": self.reason,
             "tracks": [
                 {
+                    # The page order, and the key a row click plays from:
+                    # track_num can repeat (KAMP-809).
+                    "position": t.position,
                     "track_num": t.track_num,
                     "title": t.title,
                     "duration": t.duration,

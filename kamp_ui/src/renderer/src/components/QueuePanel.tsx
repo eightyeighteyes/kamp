@@ -9,17 +9,24 @@ import type { Track } from '../api/client'
 import { computeNewOrder } from '../utils/computeNewOrder'
 import { formatLongDuration } from '../utils/formatTime'
 import { formatQueueRemaining, queueRemaining } from '../../../shared/queueRemaining'
+import { wishlistGroupKey } from '../../../shared/wishlistTrack'
 
 // KAMP-633: group album runs by CANONICAL album identity (the albums row via
 // album_id), never the mutable track tag — otherwise art/nav resolve to the
 // pre-rename key and break. Untagged tracks (no album_id) never group: keyed on
 // the queue index so they render as individual rows and synthetic queue-restore
 // stubs (id 0) never collide on a shared key.
+//
+// KAMP-809: a wishlist release has no album row either, but its tracks belong
+// together, so they group by the release in their URI.
 function albumRunKey(t: Track, queueIdx: number): string {
-  return t.album_id != null && t.canonical_album != null
-    ? `id:${t.album_id}`
-    : `missing:${queueIdx}`
+  if (t.album_id != null && t.canonical_album != null) return `id:${t.album_id}`
+  return wishlistGroupKey(t) ?? `missing:${queueIdx}`
 }
+
+// A run that can render as an album card: a library album or a wishlist release.
+const hasAlbumCard = (t: Track): boolean =>
+  (t.album_id != null && t.canonical_album != null) || wishlistGroupKey(t) !== null
 
 // Canonical album_artist/album for art + navigation (the albums-row key).
 const canonicalAlbumArtist = (t: Track): string => t.canonical_album_artist ?? t.album_artist
@@ -256,7 +263,7 @@ export function QueuePanel(): React.JSX.Element {
     if (!nowPlayingTrack) return null
     // An untagged now-playing track has no canonical album — render it as a row,
     // not a blank album card with default art (KAMP-633).
-    if (nowPlayingTrack.album_id == null || nowPlayingTrack.canonical_album == null) return null
+    if (!hasAlbumCard(nowPlayingTrack)) return null
     const key = albumRunKey(nowPlayingTrack, position)
 
     let start = position

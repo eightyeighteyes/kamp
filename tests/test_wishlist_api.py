@@ -191,6 +191,7 @@ def _payload(**kw: Any) -> dict[str, Any]:
         "reason": "",
         "tracks": [
             {
+                "position": 1,
                 "track_num": 1,
                 "title": "One",
                 "duration": 60.0,
@@ -225,7 +226,13 @@ class TestTracks:
         assert body["status"] == "ok"
         assert body["buy_url"] == "https://b.bandcamp.com/album/1"
         assert body["tracks"] == [
-            {"track_num": 1, "title": "One", "duration": 60.0, "status": "playable"}
+            {
+                "position": 1,
+                "track_num": 1,
+                "title": "One",
+                "duration": 60.0,
+                "status": "playable",
+            }
         ]
         assert calls == [("1", "a")]
 

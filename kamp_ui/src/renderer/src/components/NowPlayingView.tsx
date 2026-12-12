@@ -2,7 +2,8 @@ import React, { useState } from 'react'
 import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
-import { artUrl } from '../api/client'
+import { artUrl, trackArtUrl } from '../api/client'
+import { hasLibraryAlbum } from '../../../shared/wishlistTrack'
 import { ContextMenu } from './ContextMenu'
 import { ShareIcon } from './TransportIcons'
 import { NowPlayingBackground } from './nowplaying/NowPlayingBackground'
@@ -42,7 +43,10 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
     )
   }
 
-  const currentAlbum = current_track
+  // Only a track with an album row has a library album. A wishlist track
+  // (KAMP-809) carries real tags, and matching on them would land on a library
+  // album that happens to share the names.
+  const currentAlbum = hasLibraryAlbum(current_track)
     ? albums.find(
         (a) =>
           (a.album === current_track.album || a.display_album === current_track.album) &&
@@ -51,11 +55,9 @@ export function NowPlayingView({ active = false }: { active?: boolean }): React.
       )
     : undefined
 
-  const nowPlayingArtUrl = artUrl(
-    currentAlbum?.album_artist ?? current_track.album_artist,
-    currentAlbum?.album ?? current_track.album,
-    { trackId: current_track.album ? null : current_track.id }
-  )
+  const nowPlayingArtUrl = currentAlbum
+    ? artUrl(currentAlbum.album_artist, currentAlbum.album)
+    : trackArtUrl(current_track)
 
   return (
     <div

@@ -6,6 +6,9 @@
  * wire format changes.
  */
 
+import { trackArtPath } from '../../../shared/wishlistTrack'
+import type { ArtTrack } from '../../../shared/wishlistTrack'
+
 // One way to obtain a track's bytes (KAMP-537). A track has one row per
 // delivery — a local file and/or a bandcamp stream.
 export type TrackSource = {
@@ -374,6 +377,8 @@ export const wishlistArtUrl = (item: WishlistItem): string | null =>
 // status per track: 'playable' | 'unreleased' | 'not_streamable'. No stream
 // URL ever comes over this route; the daemon keeps those for playback.
 export type WishlistTrack = {
+  // 1-based page order: the key a row plays from (track_num can repeat).
+  position: number
   track_num: number
   title: string
   duration: number
@@ -401,6 +406,26 @@ export const getWishlistTracks = (
     `/api/v1/wishlist/tracks?tralbum_id=${encodeURIComponent(tralbumId)}` +
       `&tralbum_type=${encodeURIComponent(tralbumType)}`
   )
+
+// KAMP-809: give a wishlist album's tracks real rows, so the existing id-based
+// queue endpoints can play them. Same refusal statuses as the track list; the
+// tracks come back in page order, unplayable ones included.
+export type MaterializedWishlist = {
+  status: string
+  retry_after: number
+  reason: string
+  tracks: { id: number; position: number; track_num: number; status: string }[]
+}
+
+export const materializeWishlist = (
+  tralbumId: string,
+  tralbumType: string
+): Promise<MaterializedWishlist> =>
+  post('/api/v1/wishlist/materialize', { tralbum_id: tralbumId, tralbum_type: tralbumType })
+
+// A track's cover by the shape it has (shared/wishlistTrack): a wishlist
+// release's cover, an untagged track by id, else its canonical album.
+export const trackArtUrl = (track: ArtTrack): string => `${BASE_URL}${trackArtPath(track)}`
 
 export type Artist = {
   name: string
@@ -885,6 +910,12 @@ export const insertAlbumAt = (
     index,
     id: trackId
   })
+// KAMP-809: queue explicit track ids as one album, in the given order (the
+// album endpoints' `ids` form). Unavailable tracks are dropped server-side.
+export const addTracksToQueue = (ids: number[]): Promise<unknown> =>
+  post('/api/v1/player/queue/add-album', { ids })
+export const playTracksNext = (ids: number[]): Promise<unknown> =>
+  post('/api/v1/player/queue/play-album-next', { ids })
 // KAMP-552: a track is addressed by its canonical id only (the file_path fallback
 // is gone). id wins server-side.
 export type TrackRef = { id: number }

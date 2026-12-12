@@ -15,6 +15,7 @@ import {
   VolumeMutedIcon
 } from './TransportIcons'
 import { formatTime } from '../utils/formatTime'
+import { hasLibraryAlbum, wishlistRefOf } from '../../../shared/wishlistTrack'
 
 export function TransportBar(): React.JSX.Element {
   const player = useStore((s) => s.player)
@@ -36,20 +37,24 @@ export function TransportBar(): React.JSX.Element {
   const selectAlbum = useStore((s) => s.selectAlbum)
   const selectArtist = useStore((s) => s.selectArtist)
   const setActiveView = useStore((s) => s.setActiveView)
+  const openWishlistRelease = useStore((s) => s.openWishlistRelease)
 
   const { playing, position, duration, volume, muted, current_track, buffering } = player
   // Show the muted glyph while explicitly muted OR at volume 0, so the icon never
   // implies sound at zero output (KAMP-559).
   const showMuted = muted || volume === 0
 
-  const currentAlbum = current_track
-    ? albums.find(
-        (a) =>
-          (a.album === current_track.album || a.display_album === current_track.album) &&
-          (a.album_artist === current_track.album_artist ||
-            a.display_album_artist === current_track.album_artist)
-      )
-    : undefined
+  // No tag match for a track without an album row: a wishlist track's names
+  // can equal a library album's (KAMP-809).
+  const currentAlbum =
+    current_track && hasLibraryAlbum(current_track)
+      ? albums.find(
+          (a) =>
+            (a.album === current_track.album || a.display_album === current_track.album) &&
+            (a.album_artist === current_track.album_artist ||
+              a.display_album_artist === current_track.album_artist)
+        )
+      : undefined
 
   function goToNowPlaying(): void {
     void setActiveView('now-playing')
@@ -62,6 +67,11 @@ export function TransportBar(): React.JSX.Element {
   }
 
   function goToAlbum(): void {
+    const wishlistRef = current_track ? wishlistRefOf(current_track) : null
+    if (wishlistRef) {
+      openWishlistRelease(wishlistRef)
+      return
+    }
     if (!currentAlbum) return
     void setActiveView('library')
     void selectAlbum(currentAlbum)

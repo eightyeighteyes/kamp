@@ -67,6 +67,36 @@ def _art_path(item: dict[str, Any]) -> str | None:
     return f"/api/v1/wishlist/art?{query}"
 
 
+def wishlist_art_response(
+    index: "LibraryIndex",
+    art_cache_dir: Path | None,
+    tralbum_id: str,
+    tralbum_type: str,
+    *,
+    size: int = DEFAULT_ART_SIZE,
+    fetch: Callable[[str], bytes | None] | None = None,
+) -> Response:
+    """Serve one wishlist release's cover, from the cache or the art CDN.
+
+    Shared by the wishlist grid's art route and the library art route, which
+    serves it for a materialized wishlist track on Now Playing and the queue
+    (KAMP-809), so both read the same file. The URL is built here from the
+    stored numeric art id, never taken from stored data or the client, so there
+    is no host to validate. Every failure is a 404: callers draw a placeholder.
+    """
+    if art_cache_dir is None:
+        raise HTTPException(status_code=404, detail="No art found")
+    art_id = index.wishlist_art_id(tralbum_id, tralbum_type)
+    if art_id is None or not _ART_ID.match(art_id):
+        raise HTTPException(status_code=404, detail="No art found")
+    url = f"https://f4.bcbits.com/img/a{art_id}_{size}.jpg"
+    # Shares the Crate's cache directory: the URL is the key, so an album
+    # that is both a crate pick and wishlisted is cached once.
+    return cached_art_response(
+        url, art_cache_dir / "discovery", fetch or _fetch_art_bytes
+    )
+
+
 def register_wishlist_routes(
     app: FastAPI,
     *,
@@ -176,26 +206,13 @@ def register_wishlist_routes(
             ],
         }
 
-    _fetch = fetch_bytes or _fetch_art_bytes
-
     @app.get("/api/v1/wishlist/art")
     def get_wishlist_art(
         tralbum_id: str, tralbum_type: str = "a", s: int = DEFAULT_ART_SIZE
     ) -> Response:
-        """Proxy and cache one wishlist cover from the Bandcamp art CDN.
-
-        The URL is built here from the stored numeric art id, never taken from
-        stored data or the client, so there is no host to validate. Every
-        failure is a 4xx: the view draws a placeholder either way.
-        """
+        """Proxy and cache one wishlist cover from the Bandcamp art CDN."""
         if s not in ART_SIZES:
             raise HTTPException(status_code=400, detail=f"Unsupported art size: {s}")
-        if art_cache_dir is None:
-            raise HTTPException(status_code=404, detail="No art found")
-        art_id = index.wishlist_art_id(tralbum_id, tralbum_type)
-        if art_id is None or not _ART_ID.match(art_id):
-            raise HTTPException(status_code=404, detail="No art found")
-        url = f"https://f4.bcbits.com/img/a{art_id}_{s}.jpg"
-        # Shares the Crate's cache directory: the URL is the key, so an album
-        # that is both a crate pick and wishlisted is cached once.
-        return cached_art_response(url, art_cache_dir / "discovery", _fetch)
+        return wishlist_art_response(
+            index, art_cache_dir, tralbum_id, tralbum_type, size=s, fetch=fetch_bytes
+        )

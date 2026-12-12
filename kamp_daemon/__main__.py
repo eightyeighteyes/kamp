@@ -985,12 +985,8 @@ def _cmd_daemon(
             "diagnostics sampling enabled → %s", _diag_sampler.current_path().parent
         )
 
-    # Restore the last session's queue and position, paused, so the user can
-    # resume with a single press of play rather than hunting for the album again.
-    # If queue state is available, reconstruct the full queue (including tracks
-    # before/after the current one) so playback continues naturally after restart.
-    # A queue that had played to its end comes back finished (KAMP-794).
-    restore_saved_queue(index, queue, engine)
+    # The saved queue is restored further down, once the stream-refresh
+    # callables it resolves through exist (KAMP-809).
 
     # Now Playing (MPNowPlayingInfoCenter) is owned by the Electron
     # now-playing-helper subprocess, which also handles MPRemoteCommandCenter
@@ -1014,7 +1010,11 @@ def _cmd_daemon(
         queue=queue,
         index=index,
         uri_for=lambda t: resolve_playback_uri(
-            t, index, _refresh_stream_url, _check_stream_url
+            t,
+            index,
+            _refresh_stream_url,
+            _check_stream_url,
+            refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
         ),
     )
 
@@ -1026,7 +1026,13 @@ def _cmd_daemon(
         (KAMP-790). preload_next_url() rejects stale results automatically if
         the queue has changed by the time the resolve completes.
         """
-        uri = resolve_lookahead_uri(nxt, index, _refresh_stream_url, _check_stream_url)
+        uri = resolve_lookahead_uri(
+            nxt,
+            index,
+            _refresh_stream_url,
+            _check_stream_url,
+            refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
+        )
         if uri is not None and nxt.id is not None:
             engine.preload_next_url(uri, nxt.id)
 
@@ -1148,7 +1154,9 @@ def _cmd_daemon(
                 queue_writer.tick()
             tick += 1
 
-    threading.Thread(target=_state_saver, daemon=True, name="state-saver").start()
+    # The state-saver thread starts after the restore below: it saves an empty
+    # queue as "clear the saved state", so starting it first could erase the
+    # session it is about to restore.
 
     def _on_library_path_set(path: Path) -> None:
         nonlocal lib_path, lib_watcher
@@ -1588,6 +1596,7 @@ def _cmd_daemon(
         art_cache_dir=_state_dir() / "art_cache",
         refresh_stream_url=_refresh_stream_url,
         check_stream_url=_check_stream_url,
+        refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
         dev_mode=bool(os.environ.get("KAMP_DEV")),
         auth_token=_auth_token,
         main_token=_main_token,
@@ -1845,6 +1854,31 @@ def _cmd_daemon(
             )
 
     engine.on_track_end = _on_track_end_drain
+
+    # Restore the last session's queue and position, paused, so the user can
+    # resume with a single press of play rather than hunting for the album again.
+    # If queue state is available, reconstruct the full queue (including tracks
+    # before/after the current one) so playback continues naturally after restart.
+    # A queue that had played to its end comes back finished (KAMP-794).
+    #
+    # The cued track goes through the resolver (KAMP-809): a stream's cached
+    # link has usually expired while the app was closed, and a wishlist track
+    # can get a new one only this way. No HEAD check here, so an unexpired
+    # link costs startup nothing. Before the server is up, a relayed refresh
+    # fails at once (connection refused) and the stored link is cued, as before.
+    restore_saved_queue(
+        index,
+        queue,
+        engine,
+        resolve=lambda t: resolve_playback_uri(
+            t,
+            index,
+            _refresh_stream_url,
+            None,
+            refresh_wishlist_stream=_wishlist_tracklists.refresh_stream,
+        ),
+    )
+    threading.Thread(target=_state_saver, daemon=True, name="state-saver").start()
 
     # Prime the gapless lookahead for a restored session so the first automatic
     # advance is seamless.  All callbacks are wired by this point.

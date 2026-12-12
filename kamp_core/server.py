@@ -59,7 +59,8 @@ from kamp_core.discovery_api import (
     register_discovery_routes,
 )
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
-from kamp_core.wishlist_api import register_wishlist_routes
+from kamp_core.wishlist_api import register_wishlist_routes, wishlist_art_response
+from kamp_core.wishlist_identity import parse_wishlist_uri
 from kamp_core.proxy_hosts import (
     ALLOWED_PROXY_HOSTS,
     proxy_host_allowed,
@@ -78,8 +79,17 @@ def resolve_playback_uri(
     index: LibraryIndex,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None,
     check_stream_url: Callable[[str], int] | None = None,
+    *,
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
 ) -> str:
     """Return the URL or path string to pass to mpv for *track*.
+
+    A wishlist track (KAMP-809) refreshes through *refresh_wishlist_stream*,
+    the daemon's ``WishlistTracklists.refresh_stream``, never through the
+    collection path: its id is a tralbum id, not a sale id, and its refresh
+    must keep the album page's host policy and cooldown refusal.
 
     For local tracks returns str(track.file_path).  For remote tracks:
     1. Proactively refreshes the cached CDN URL if it is near/past expiry.
@@ -127,11 +137,14 @@ def resolve_playback_uri(
     _canonical_fp: str | None = None
     _album_url: str = ""
     _track_num: int = 0
+    _wishlist = parse_wishlist_uri(_src_uri)
     if len(_after_scheme) == 2:
         _rest = _after_scheme[1].lstrip("/\\").replace("\\", "/")
         _canonical_fp = "bandcamp://" + _rest
         _parts = _rest.split("/", 1)
-        if len(_parts) == 2:
+        # A wishlist URI's first segment is "wishlist", not a sale id: it must
+        # never reach the collection lookup (KAMP-809).
+        if len(_parts) == 2 and _wishlist is None:
             _sale_item_id, _track_num_str = _parts
             try:
                 _track_num = int(_track_num_str)
@@ -140,8 +153,15 @@ def resolve_playback_uri(
             _item = index.get_collection_item(_sale_item_id)
             _album_url = (_item or {}).get("album_url", "")
 
-    def _do_refresh(reason: str) -> str | None:
-        """Fetch a fresh CDN URL and persist it; return the URL or None."""
+    def _fetch_fresh() -> tuple[str, float] | None:
+        """A fresh CDN URL from whichever path owns this track, or None."""
+        if _wishlist is not None:
+            # KAMP-814: the streaming-limit check belongs here, before a wishlist
+            # stream URL is handed out (and, for a refused track, instead of it).
+            if refresh_wishlist_stream is None:
+                return None
+            ttype, tid, position = _wishlist
+            return refresh_wishlist_stream(tid, ttype, position)
         if not _album_url or refresh_stream_url is None or _canonical_fp is None:
             if not _album_url and _canonical_fp:
                 logger.warning(
@@ -150,12 +170,18 @@ def resolve_playback_uri(
                     _canonical_fp,
                 )
             return None
+        return refresh_stream_url(_album_url, _track_num)
+
+    def _do_refresh(reason: str) -> str | None:
+        """Fetch a fresh CDN URL and persist it; return the URL or None."""
+        if _canonical_fp is None:
+            return None
         logger.info(
             "resolve_playback_uri: refreshing stream URL for %s (%s)",
             _canonical_fp,
             reason,
         )
-        result = refresh_stream_url(_album_url, _track_num)
+        result = _fetch_fresh()
         if result is not None:
             new_url, expires_at = result
             # Persist onto the source row when we resolved one, else the legacy
@@ -216,6 +242,10 @@ def resolve_lookahead_uri(
     index: LibraryIndex,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None,
     check_stream_url: Callable[[str], int] | None = None,
+    *,
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
 ) -> str | None:
     """Return what mpv's gapless slot 1 should hold for *track*, or None.
 
@@ -229,7 +259,13 @@ def resolve_lookahead_uri(
     could not be refreshed), which mpv cannot open. That drop is logged, since
     a silent one is what hid KAMP-790.
     """
-    uri = resolve_playback_uri(track, index, refresh_stream_url, check_stream_url)
+    uri = resolve_playback_uri(
+        track,
+        index,
+        refresh_stream_url,
+        check_stream_url,
+        refresh_wishlist_stream=refresh_wishlist_stream,
+    )
     if uri.startswith("bandcamp:"):
         logger.info(
             "lookahead: no playable uri for track %s (%s); "
@@ -1341,6 +1377,11 @@ def create_app(
     dl_queue: _queue.Queue[str] | None = None,
     refresh_stream_url: Callable[[str, int], tuple[str, float] | None] | None = None,
     check_stream_url: Callable[[str], int] | None = None,
+    # (tralbum_id, tralbum_type, position) -> a fresh wishlist stream URL
+    # (KAMP-809): the daemon's WishlistTracklists.refresh_stream.
+    refresh_wishlist_stream: (
+        Callable[[str, str, int], tuple[str, float] | None] | None
+    ) = None,
     art_cache_dir: Path | None = None,
     dev_mode: bool = False,
     auth_token: str | None = None,
@@ -1708,7 +1749,11 @@ def create_app(
             _broadcast({"type": "player.state", **_state_snapshot().model_dump()})
         try:
             return resolve_playback_uri(
-                track, index, refresh_stream_url, check_stream_url
+                track,
+                index,
+                refresh_stream_url,
+                check_stream_url,
+                refresh_wishlist_stream=refresh_wishlist_stream,
             )
         except Exception:
             _state["buffering"] = False
@@ -3475,6 +3520,13 @@ def create_app(
         cache_control = "public, max-age=31536000, immutable" if v else "no-store"
 
         def _remote_art_response(fp: str, _cache_ctrl: str) -> Response:
+            # A wishlist track's art is its wishlist row's, before the sale-id
+            # parse below: "wishlist" is not a sale id (KAMP-809). Needs no
+            # session, since the art CDN is public.
+            wishlist = parse_wishlist_uri(fp)
+            if wishlist is not None:
+                ttype, tid, _position = wishlist
+                return wishlist_art_response(index, art_cache_dir, tid, ttype)
             if art_cache_dir is None or get_bandcamp_session is None:
                 raise HTTPException(status_code=404, detail="No art found")
             # Strip scheme; handle both 'bandcamp://...' and 'bandcamp:/...'

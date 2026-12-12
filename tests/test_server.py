@@ -6368,6 +6368,92 @@ def _stale_remote_snapshot(track_id: int) -> Track:
     )
 
 
+class TestResolveWishlistTrack:
+    """KAMP-809: a materialized wishlist track resolves through its own branch,
+    before the collection parse (which would read "wishlist" as a sale id)."""
+
+    def _setup(self, tmp_path: Path, expires: float) -> tuple[Any, Track]:
+        from kamp_core.library import LibraryIndex
+
+        idx = LibraryIndex(tmp_path / "l.db")
+        (tid,) = idx.materialize_wishlist_tracks(
+            {
+                "tralbum_id": "55",
+                "tralbum_type": "a",
+                "band_name": "B",
+                "item_title": "R",
+            },
+            [
+                {
+                    "position": 1,
+                    "track_num": 1,
+                    "title": "S",
+                    "duration": 10.0,
+                    "status": "playable",
+                    "stream_url": "https://t4.bcbits.com/old?ts=1",
+                    "stream_url_expires_at": expires,
+                }
+            ],
+        )
+        track = idx.get_track_by_id(tid)
+        assert track is not None
+        return idx, track
+
+    def test_a_fresh_cached_url_plays_without_a_refresh(self, tmp_path: Path) -> None:
+        import time
+
+        idx, track = self._setup(tmp_path, time.time() + 7200)
+        refresh_wl = MagicMock()
+        uri = resolve_playback_uri(track, idx, None, refresh_wishlist_stream=refresh_wl)
+        idx.close()
+        assert uri == "https://t4.bcbits.com/old?ts=1"
+        refresh_wl.assert_not_called()
+
+    def test_an_expired_url_refreshes_through_the_wishlist_fetcher(
+        self, tmp_path: Path
+    ) -> None:
+        idx, track = self._setup(tmp_path, 0.0)
+        collection_refresh = MagicMock()
+        refresh_wl = MagicMock(return_value=("https://t4.bcbits.com/new?ts=9", 99.0))
+        uri = resolve_playback_uri(
+            track, idx, collection_refresh, refresh_wishlist_stream=refresh_wl
+        )
+        persisted = idx.preferred_source(track.id)
+        idx.close()
+        assert uri == "https://t4.bcbits.com/new?ts=9"
+        refresh_wl.assert_called_once_with("55", "a", 1)
+        collection_refresh.assert_not_called()  # never the collection path
+        assert persisted is not None
+        assert persisted["stream_url"] == "https://t4.bcbits.com/new?ts=9"
+
+    def test_a_head_4xx_forces_a_wishlist_refresh(self, tmp_path: Path) -> None:
+        import time
+
+        idx, track = self._setup(tmp_path, time.time() + 7200)
+        refresh_wl = MagicMock(return_value=("https://t4.bcbits.com/new?ts=9", 99.0))
+        uri = resolve_playback_uri(
+            track,
+            idx,
+            None,
+            MagicMock(return_value=410),
+            refresh_wishlist_stream=refresh_wl,
+        )
+        idx.close()
+        assert uri == "https://t4.bcbits.com/new?ts=9"
+
+    def test_a_failed_refresh_falls_back_and_never_reads_the_collection(
+        self, tmp_path: Path
+    ) -> None:
+        idx, track = self._setup(tmp_path, 0.0)
+        idx.get_collection_item = MagicMock()  # type: ignore[method-assign]
+        uri = resolve_playback_uri(
+            track, idx, None, refresh_wishlist_stream=MagicMock(return_value=None)
+        )
+        idx.close()
+        assert uri == "https://t4.bcbits.com/old?ts=1"
+        idx.get_collection_item.assert_not_called()
+
+
 class TestResolveLookaheadUri:
     def test_downloaded_track_resolves_to_local_file(self, tmp_path: Path) -> None:
         """The DB's preferred source wins over the snapshot's stale is_remote."""

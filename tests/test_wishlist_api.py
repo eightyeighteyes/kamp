@@ -332,6 +332,50 @@ class TestMaterialize:
         assert self._post(_Harness(index)).json()["status"] == "not_connected"
 
 
+class TestTrackArt:
+    """KAMP-809: Now Playing and the queue ask the library art route for a
+    materialized wishlist track by id. It must answer with the wishlist row's
+    cover, not read "wishlist" out of the URI as a collection sale id."""
+
+    def test_album_art_by_track_id_serves_the_wishlist_cover(
+        self, index: LibraryIndex, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        import kamp_core.wishlist_api as wishlist_api
+        from kamp_core.playback import PlaybackQueue
+        from kamp_core.server import create_app
+
+        _seed(index, _row("55", item_art_id="987"))
+        (tid,) = index.materialize_wishlist_tracks(
+            {"tralbum_id": "55", "tralbum_type": "a", "band_name": "A Band"},
+            [{"position": 1, "track_num": 1, "title": "S", "status": "playable"}],
+        )
+        fetched: list[str] = []
+
+        def _fetch(url: str) -> bytes:
+            fetched.append(url)
+            return b"WISHART"
+
+        monkeypatch.setattr(wishlist_api, "_fetch_art_bytes", _fetch)
+        app = create_app(
+            library_path=None,
+            index=index,
+            engine=MagicMock(),
+            queue=PlaybackQueue(),
+            art_cache_dir=tmp_path / "art",
+            # A session is present, so the collection path would be tried.
+            get_bandcamp_session=lambda: {"cookies": {}},
+        )
+        r = TestClient(app).get(
+            "/api/v1/album-art",
+            params={"album_artist": "", "album": "", "track_id": tid},
+        )
+        assert r.status_code == 200
+        assert r.content == b"WISHART"
+        assert fetched == ["https://f4.bcbits.com/img/a987_10.jpg"]
+
+
 class TestThroughCreateApp:
     def test_the_routes_are_wired_and_authenticated(self, index: LibraryIndex) -> None:
         from unittest.mock import MagicMock

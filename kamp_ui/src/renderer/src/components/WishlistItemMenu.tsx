@@ -2,7 +2,7 @@
  * The context menu for a Wishlist grid card (KAMP-809): the queue actions a
  * library album card has, for a release Kamp streams. Favorite and the
  * download items don't apply: a release has no album row, and it always
- * streams. Removing an item from the wishlist is KAMP-811.
+ * streams. Remove from Wishlist is KAMP-811.
  */
 
 import React from 'react'
@@ -23,12 +23,15 @@ export function WishlistItemMenu({
   x,
   y,
   item,
-  onClose
+  onClose,
+  onRemove
 }: {
   x: number
   y: number
   item: WishlistIdentity
   onClose: () => void
+  // The owner's useWishlistRemove().request: the prompt outlives this menu.
+  onRemove: (item: WishlistIdentity) => void
 }): React.JSX.Element {
   const queueWishlist = useStore((s) => s.queueWishlist)
   const wishlistPlayable = useStore((s) => s.wishlistPlayable)
@@ -82,6 +85,17 @@ export function WishlistItemMenu({
             Add to Queue
           </button>
           {submenu}
+          <div className="track-context-menu-divider" />
+          <button
+            className="track-context-menu-item"
+            data-wishlist-menu="remove"
+            onClick={() => {
+              onClose()
+              onRemove(item)
+            }}
+          >
+            Remove from Wishlist
+          </button>
         </ContextMenu>
       )}
       {modal}

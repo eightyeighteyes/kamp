@@ -423,6 +423,26 @@ export const materializeWishlist = (
 ): Promise<MaterializedWishlist> =>
   post('/api/v1/wishlist/materialize', { tralbum_id: tralbumId, tralbum_type: tralbumType })
 
+// KAMP-811: take a release off the Bandcamp wishlist, then out of Kamp.
+// Rejects with the daemon's machine reason as the message ('rate_limited',
+// 'needs_login', 'not_connected', 'not_found', 'rejected', 'unsupported').
+export const removeWishlist = (tralbumId: string, tralbumType: string): Promise<{ ok: boolean }> =>
+  postWithDetail('/api/v1/wishlist/remove', {
+    tralbum_id: tralbumId,
+    tralbum_type: tralbumType
+  })
+
+// How many of a release's tracks sit in how many playlists, for the prompt
+// before a removal (they stay there, unavailable).
+export const getWishlistReferences = (
+  tralbumId: string,
+  tralbumType: string
+): Promise<{ tracks: number; playlists: number }> =>
+  get(
+    `/api/v1/wishlist/references?tralbum_id=${encodeURIComponent(tralbumId)}` +
+      `&tralbum_type=${encodeURIComponent(tralbumType)}`
+  )
+
 // A track's cover by the shape it has (shared/wishlistTrack): a wishlist
 // release's cover, an untagged track by id, else its canonical album.
 export const trackArtUrl = (track: ArtTrack): string => `${BASE_URL}${trackArtPath(track)}`

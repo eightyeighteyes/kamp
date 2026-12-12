@@ -20,6 +20,7 @@ import {
 import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlistTrack'
 import { WishlistAlbumView } from './WishlistAlbumView'
 import { WishlistItemMenu } from './WishlistItemMenu'
+import { useWishlistRemove } from '../hooks/useWishlistRemove'
 
 // The stale note has to appear on its own while the view stays open, so the
 // clock it compares against ticks each minute.
@@ -66,6 +67,8 @@ function WishlistCard({ item }: { item: WishlistItem }): React.JSX.Element {
   const open = (): void => openWishlistItem(item)
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const identity = { tralbum_id: item.tralbum_id, tralbum_type: item.tralbum_type }
+  // Held here, not in the menu: the menu closes before the prompt opens.
+  const { request: requestRemove, prompt: removePrompt } = useWishlistRemove()
   return (
     <>
       <div
@@ -95,8 +98,15 @@ function WishlistCard({ item }: { item: WishlistItem }): React.JSX.Element {
       {/* Outside the card: the menu portals, but React events still bubble
           through the component tree, and a click there must not open the card. */}
       {menu && (
-        <WishlistItemMenu x={menu.x} y={menu.y} item={identity} onClose={() => setMenu(null)} />
+        <WishlistItemMenu
+          x={menu.x}
+          y={menu.y}
+          item={identity}
+          onClose={() => setMenu(null)}
+          onRemove={requestRemove}
+        />
       )}
+      {removePrompt}
     </>
   )
 }

@@ -21,6 +21,10 @@ from typing import Any, Sequence
 import keyring
 import keyring.errors
 
+# Import-light: wishlist_identity depends only on proxy_hosts (stdlib), so this
+# can't cycle back into library.
+from kamp_core.wishlist_identity import WISHLIST_PROVIDER
+
 if sys.platform == "darwin":
     try:
         from . import macos_keychain as _mac_kc
@@ -1284,6 +1288,42 @@ def _eff_source(alias: str = "t") -> str:
 
 
 _EFFECTIVE_SOURCE_EXPR = _eff_source("t")
+
+
+def _magic_where(criteria: "MagicCriteria") -> tuple[str, list[Any], str]:
+    """A magic playlist's WHERE clause, params and album join, over the view
+    aliased ``tracks``.
+
+    The one place the three magic-playlist queries build their filter, so none
+    can forget the wishlist exclusion (KAMP-810): a smart playlist is drawn
+    from the library, and "source is bandcamp" would otherwise match every
+    streamed wishlist track. ``build_query`` itself stays a pure criteria
+    translation.
+    """
+    from kamp_core.criteria import build_query
+
+    fragment, params, needs_album_join = build_query(criteria)
+    album_join = (
+        "LEFT JOIN albums ON albums.id = tracks.album_id" if needs_album_join else ""
+    )
+    return f"({fragment}) AND tracks.is_wishlist = 0", params, album_join
+
+
+def _wishlist_only(alias: str) -> str:
+    """SQL true when the track at ``<alias>.id`` is a wishlist track (KAMP-810).
+
+    That is: it has a wishlist source and no other. A track that also has an
+    owned source (a purchase landing while it was materialized, KAMP-812) is
+    the user's and stays visible. The one definition every "your library"
+    reader filters on, and what the view's ``is_wishlist`` column is.
+    """
+    return (
+        "(EXISTS (SELECT 1 FROM track_sources w"
+        f" WHERE w.track_id = {alias}.id AND w.provider = '{WISHLIST_PROVIDER}')"
+        " AND NOT EXISTS (SELECT 1 FROM track_sources o"
+        f" WHERE o.track_id = {alias}.id AND o.provider <> '{WISHLIST_PROVIDER}'))"
+    )
+
 
 # Album `source` badge ('local' / 'bandcamp' / 'mixed'), correlated on the outer
 # `albums.id`. Computes each track's effective source once in a derived table,
@@ -3463,7 +3503,14 @@ class LibraryIndex:
             # is availability-ordered and so read-time-unstable; never join on it).
             # COALESCE to '' so a source-less row yields '' not NULL (Path('') is safe).
             "file_path": ("ps.uri", "''"),
-            "sale_item_id": ("ps.provider_item_id", "NULL"),
+            # A purchase id only for a Bandcamp purchase (KAMP-810). A wishlist
+            # source's provider_item_id is '<type><tralbum_id>', which read here
+            # made a wishlist track look bought ('a55').
+            "sale_item_id": (
+                f"CASE WHEN ps.provider = '{WISHLIST_PROVIDER}' THEN NULL"
+                " ELSE ps.provider_item_id END",
+                "NULL",
+            ),
         }
         stats = {
             "favorite": ("ts.favorite", "0"),
@@ -3477,6 +3524,13 @@ class LibraryIndex:
         for name, (expr, default) in derived.items():
             fallback = f"t.{name}" if name in colset else default
             projected.append(f"COALESCE({expr}, {fallback}) AS {name}")
+        # KAMP-810: a flag, not a filter. The queue, the resolver and playlists
+        # must still read wishlist tracks; only "your library" readers skip them.
+        # Older builds rebuild this view without it, so their search, Top Tracks
+        # and stats show the tracks again on a downgrade. No data is touched.
+        projected.append(
+            f"CASE WHEN {_wishlist_only('t')} THEN 1 ELSE 0 END AS is_wishlist"
+        )
         self._conn.executescript(
             "DROP VIEW IF EXISTS tracks_with_stats;\n"
             "CREATE VIEW tracks_with_stats AS SELECT "
@@ -4149,8 +4203,10 @@ class LibraryIndex:
         rows = self._conn.execute(
             "SELECT DISTINCT t.id, t.disc_number, t.track_number"
             " FROM tracks t JOIN track_sources s ON s.track_id = t.id"
-            " WHERE s.provider_item_id = ?",
-            (sale_item_id,),
+            # A sale id names a purchase. Never a wishlist row, whose ids share
+            # no namespace with sale ids by contract only (KAMP-804/810).
+            " WHERE s.provider_item_id = ? AND s.provider <> ?",
+            (sale_item_id, WISHLIST_PROVIDER),
         ).fetchall()
         return {
             (int(r["disc_number"]), int(r["track_number"])): int(r["id"]) for r in rows
@@ -4201,8 +4257,8 @@ class LibraryIndex:
                 for sid in sids
                 if self._conn.execute(
                     "SELECT 1 FROM track_sources WHERE provider_item_id = ?"
-                    "   AND kind = 'file' LIMIT 1",
-                    (sid,),
+                    "   AND provider <> ? AND kind = 'file' LIMIT 1",
+                    (sid, WISHLIST_PROVIDER),
                 ).fetchone()
             ]
             losers = [sid for sid in sids if sets[sid] and sid not in with_files]
@@ -5628,12 +5684,20 @@ class LibraryIndex:
                     "SELECT t.id FROM tracks t"
                     " LEFT JOIN albums a ON a.id = t.album_id"
                     " WHERE (a.sale_item_id = ? OR EXISTS (SELECT 1 FROM track_sources ps"
-                    "     WHERE ps.track_id = t.id AND ps.provider_item_id = ?))"
+                    "     WHERE ps.track_id = t.id AND ps.provider_item_id = ?"
+                    # Purchases only, never a wishlist source (KAMP-810).
+                    "       AND ps.provider <> ?))"
                     "   AND t.track_number = ? AND t.disc_number = ?"
                     "   AND NOT EXISTS (SELECT 1 FROM track_sources s"
                     "     WHERE s.track_id = t.id AND s.kind = 'stream')"
                     " LIMIT 1",
-                    (sale_item_id, sale_item_id, t.track_number, t.disc_number),
+                    (
+                        sale_item_id,
+                        sale_item_id,
+                        WISHLIST_PROVIDER,
+                        t.track_number,
+                        t.disc_number,
+                    ),
                 ).fetchone()
                 if row is None:
                     continue
@@ -8805,9 +8869,13 @@ class LibraryIndex:
         return [_row_to_track(r) for r in rows]
 
     def top_tracks(self, limit: int) -> list[Track]:
-        """Return the top *limit* tracks by play_count descending, excluding unplayed."""
+        """Return the top *limit* tracks by play_count descending, excluding unplayed.
+
+        Owned tracks only (KAMP-810): this is "your top tracks", and a wishlist
+        record you're auditioning isn't yours yet.
+        """
         rows = self._conn.execute(
-            "SELECT * FROM tracks_with_stats WHERE play_count > 0"
+            "SELECT * FROM tracks_with_stats WHERE play_count > 0 AND is_wishlist = 0"
             " ORDER BY play_count DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -8992,7 +9060,11 @@ class LibraryIndex:
     def get_stats(self, top_tracks_limit: int = 3) -> LibraryStats:
         """Return aggregate library and listening statistics."""
         c = self._conn
-        track_count = c.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+        # The library's tracks: wishlist tracks aren't owned (KAMP-810). Their
+        # plays still count in total_plays and artist play time (KAMP-804).
+        track_count = c.execute(
+            f"SELECT COUNT(*) FROM tracks t WHERE NOT {_wishlist_only('t')}"
+        ).fetchone()[0]
         # The albums table contains only real albums; virtual "missing_album" entries
         # are synthesised at query time from tracks with empty album tags — they are
         # not stored here, so no filter is required.
@@ -9781,6 +9853,9 @@ class LibraryIndex:
                 t.title             AS sort_album
             FROM tracks_with_stats t
             WHERE t.album = ''
+              -- KAMP-810: a wishlist release with an empty title has no album
+              -- row either, and must not become a missing-album card.
+              AND t.is_wishlist = 0
             ORDER BY {order_by}
             """).fetchall()  # noqa: S608 — order_by is from a whitelist, not user input
         # Per-album genre union (KAMP-550), resolved once for the whole result.
@@ -10144,6 +10219,10 @@ class LibraryIndex:
             WHERE tracks_fts MATCH ?
               -- KAMP-541: the collapse leaves one canonical row per track, so the
               -- KAMP-529 local-wins de-dup filter is no longer needed.
+              -- KAMP-810: search is over the library. Filtered here, at the one
+              -- FTS reader, not in _rebuild_fts, which also runs in early
+              -- migrations that predate track_sources.
+              AND t.is_wishlist = 0
             ORDER BY (t.favorite OR COALESCE(al.favorite, 0)) DESC, f.rank
             """,
             (fts_expr,),
@@ -10947,17 +11026,10 @@ class LibraryIndex:
         """
         # Lazy import avoids a circular dependency: criteria.py imports the
         # dataclasses (MagicCriteria etc.) defined in this module.
-        from kamp_core.criteria import build_query
-
         criteria = self.get_magic_playlist_criteria(playlist_id)
         if criteria is None:
             return []
-        where_fragment, params, needs_album_join = build_query(criteria)
-        album_join = (
-            "LEFT JOIN albums ON albums.id = tracks.album_id"
-            if needs_album_join
-            else ""
-        )
+        where_fragment, params, album_join = _magic_where(criteria)
         sql = (
             f"SELECT tracks.id FROM tracks_with_stats AS tracks {album_join}"
             f" WHERE {where_fragment} ORDER BY tracks.id"
@@ -10973,17 +11045,10 @@ class LibraryIndex:
         not stored in ``playlist_tracks``.  Returns an empty list when the
         playlist has no criteria row.
         """
-        from kamp_core.criteria import build_query
-
         criteria = self.get_magic_playlist_criteria(playlist_id)
         if criteria is None:
             return []
-        where_fragment, params, needs_album_join = build_query(criteria)
-        album_join = (
-            "LEFT JOIN albums ON albums.id = tracks.album_id"
-            if needs_album_join
-            else ""
-        )
+        where_fragment, params, album_join = _magic_where(criteria)
         sql = f"""
             SELECT NULL AS playlist_track_id, 0 AS position,
                    tracks.id, tracks.file_path, tracks.title, tracks.artist,
@@ -11200,14 +11265,7 @@ class LibraryIndex:
 
     def count_magic_criteria(self, criteria: "MagicCriteria") -> int:
         """Return the number of tracks that match *criteria* without fetching them."""
-        from kamp_core.criteria import build_query
-
-        where_fragment, params, needs_album_join = build_query(criteria)
-        album_join = (
-            "LEFT JOIN albums ON albums.id = tracks.album_id"
-            if needs_album_join
-            else ""
-        )
+        where_fragment, params, album_join = _magic_where(criteria)
         sql = f"SELECT COUNT(*) FROM tracks_with_stats AS tracks {album_join} WHERE {where_fragment}"
         row = self._conn.execute(sql, params).fetchone()
         return int(row[0])

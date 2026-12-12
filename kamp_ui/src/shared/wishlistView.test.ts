@@ -5,11 +5,13 @@ import {
   formatWishlistAge,
   retrySecondsLeft,
   trackStatusLabel,
+  streamingNudge,
   isWishlistStale,
   sameWishlistItem,
   wishlistKey,
   wishlistPaneState
 } from './wishlistView.ts'
+import type { StreamingLimit } from './wishlistView.ts'
 
 const item = (
   tralbum_id: string,
@@ -64,8 +66,26 @@ test('a playable track has no label; the two unplayable kinds read differently',
   assert.equal(trackStatusLabel('playable'), null)
   assert.equal(trackStatusLabel('unreleased'), 'Not released yet')
   assert.equal(trackStatusLabel('not_streamable'), 'Not streamable')
+  assert.match(trackStatusLabel('capped') ?? '', /buy/)
   // An unknown status from a newer daemon reads as unplayable, not playable.
   assert.equal(trackStatusLabel('something_new'), 'Not streamable')
+})
+
+test('the nudge comes on the play that reaches the limit, not before (KAMP-814)', () => {
+  const s = (plays: number, limit = 3, capped = false): StreamingLimit => ({
+    limit,
+    plays,
+    capped,
+    tralbum_id: '1',
+    tralbum_type: 'a'
+  })
+  assert.equal(streamingNudge(s(0)), null)
+  assert.equal(streamingNudge(s(1)), null)
+  assert.equal(streamingNudge(s(2)), 'last') // starting play 3 of 3
+  assert.equal(streamingNudge(s(3, 3, true)), 'capped')
+  assert.equal(streamingNudge(s(0, 1)), 'last') // a limit of one: the first play
+  assert.equal(streamingNudge(null), null)
+  assert.equal(streamingNudge(s(9, 0)), null) // limits off
 })
 
 test('the retry countdown runs from when the refusal arrived, never below zero', () => {

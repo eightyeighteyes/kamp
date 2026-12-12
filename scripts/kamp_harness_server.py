@@ -134,11 +134,21 @@ CUSTOM_WALKED = ("1900001", "https://music.harness-custom.com/album/walked")
 CUSTOM_UNWALKED = ("1900002", "https://music.harness-unwalked.com/album/x")
 
 
-def _tralbum_html(tracks: list[dict[str, Any]], item_type: str = "album") -> str:
+def _tralbum_html(
+    tracks: list[dict[str, Any]],
+    item_type: str = "album",
+    play_cap: int | None = None,
+) -> str:
     import html as html_lib
     import json as json_lib
 
-    blob = {"item_type": item_type, "trackinfo": tracks}
+    blob: dict[str, Any] = {"item_type": item_type, "trackinfo": tracks}
+    if play_cap is not None:
+        # Bandcamp's own shape (KAMP-805).
+        blob["play_cap_data"] = {
+            "streaming_limits_enabled": True,
+            "streaming_limit": play_cap,
+        }
     return f'<div data-tralbum="{html_lib.escape(json_lib.dumps(blob), quote=True)}">'
 
 
@@ -286,7 +296,12 @@ PLAY_ALBUMS: dict[str, tuple[str, list[str]]] = {
     "1950004": ("Harness Play Restart", ["ok", "ok"]),
     # "unreleased" has no stream at all: a pre-order track.
     "1950005": ("Harness Play Preorder", ["ok", "unreleased"]),
+    # KAMP-814: its page sets a streaming limit (PLAY_CAPS).
+    "1950006": ("Harness Play Capped", ["ok", "ok"]),
 }
+
+#: tralbum_id -> the page's streaming limit (play_cap_data), KAMP-814.
+PLAY_CAPS: dict[str, int] = {"1950006": 1}
 
 
 def play_album_url(tid: str) -> str:
@@ -344,7 +359,7 @@ def _register_play_pages(bc: FakeBandcamp, audio: Any) -> None:
                         "mp3-128": audio.url(name, now, f"f{fetches[tid]}")
                     }
                 tracks.append(track)
-            return _tralbum_html(tracks)
+            return _tralbum_html(tracks, play_cap=PLAY_CAPS.get(tid))
 
         return build
 

@@ -167,6 +167,12 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **A heal that has to survive a downgrade and re-upgrade runs on every open, not behind a version.** `heal_forked_wishlist_purchases` costs one SELECT when there's nothing to do. A version-gated migration runs once, and the next older-build fork would stay forked.
 - **Point the spike probe at the shipped code** (`hasattr` fallback to the prototype), so its real-library section measures what ships. Here it also confirmed the date fix the prototype lacked.
 
+## Enforcing Bandcamp's streaming limit — KAMP-814
+- **Make a new "can't play" reason read as `is_available = 0` in the view, and every existing filter enforces it.** The album and single-track queue endpoints, play-files, the renderer's dimming and the queue's skip all key on availability. A capped wishlist track gets no code of its own on those paths. Only two places bypass them, so they get backstops that re-read the DB: auto-advance (`_playable` in `track_end.py`) and the gapless lookahead. Without the lookahead check, mpv plays slot 1 past every queue-side check.
+- **A view expression that reads a new column must be guarded on the column existing.** `tracks_with_stats` is also built inside early migrations, before v66 adds `play_cap`/`free_download`.
+- **A pure-render component isn't worth a CDP phase if its rule is a tested pure function and its data comes from a harnessed API.** `streamingNudge` is node-tested, and the player state's `streaming_limit` is asserted by the real-engine harness. How the nudge looks goes to the user's visual pass.
+- **`play-files` with nothing playable leaves the queue as it was, and `queue/clear` keeps the current track.** A harness that asserts "nothing was queued" has to look for the refused id, not for an empty queue.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

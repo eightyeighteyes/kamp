@@ -290,7 +290,7 @@ def _credential_backend_id() -> str:
 
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a", ".flac", ".ogg"})
 
-_SCHEMA_VERSION = 65
+_SCHEMA_VERSION = 66
 
 #: Settings key holding the time of the last *complete* wishlist walk
 #: (KAMP-666). Owned here rather than by the daemon so clear_wishlist() can
@@ -456,7 +456,9 @@ CREATE TABLE IF NOT EXISTS track_sources (
     file_mtime            REAL,
     is_available          INTEGER NOT NULL DEFAULT 1,
     stream_url            TEXT,
-    stream_url_expires_at REAL
+    stream_url_expires_at REAL,
+    -- KAMP-814: a free-download track is never capped by a streaming limit.
+    free_download         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS track_sources_track_idx    ON track_sources(track_id);
 CREATE INDEX IF NOT EXISTS track_sources_provider_idx ON track_sources(provider, provider_item_id);
@@ -708,6 +710,9 @@ CREATE TABLE IF NOT EXISTS bandcamp_wishlist (
     band_id      TEXT NOT NULL DEFAULT '',
     added        TEXT NOT NULL DEFAULT '',
     walked_at    REAL,
+    -- KAMP-814: Bandcamp's streaming limit for the release, from its album
+    -- page: NULL unknown, 0 limits off, n complete plays before it's capped.
+    play_cap     INTEGER,
     PRIMARY KEY (tralbum_id, tralbum_type)
 );
 
@@ -3272,7 +3277,32 @@ class LibraryIndex:
                 )
             self._conn.execute("UPDATE schema_version SET version = 65")
             self._conn.commit()
-            version = 65  # noqa: F841
+            version = 65
+
+        if version == 65:
+            # v65 -> v66 (KAMP-814): Bandcamp's streaming limit. play_cap on the
+            # wishlist row (NULL unknown, 0 off, n plays), free_download on a
+            # source (a free-download track is never capped). Additive,
+            # unconstrained, no backfill: the next album-page fetch writes both.
+            # An older build ignores them, so a downgrade simply stops capping.
+            wl_cols = {
+                r[1] for r in self._conn.execute("PRAGMA table_info(bandcamp_wishlist)")
+            }
+            if "play_cap" not in wl_cols:
+                self._conn.execute(
+                    "ALTER TABLE bandcamp_wishlist ADD COLUMN play_cap INTEGER"
+                )
+            src_cols = {
+                r[1] for r in self._conn.execute("PRAGMA table_info(track_sources)")
+            }
+            if "free_download" not in src_cols:
+                self._conn.execute(
+                    "ALTER TABLE track_sources"
+                    " ADD COLUMN free_download INTEGER NOT NULL DEFAULT 0"
+                )
+            self._conn.execute("UPDATE schema_version SET version = 66")
+            self._conn.commit()
+            version = 66  # noqa: F841
 
     def _create_artist_name_nocase_index(self) -> None:
         """Enforce case-insensitive uniqueness on artists.name (KAMP-545).
@@ -3525,6 +3555,30 @@ class LibraryIndex:
             "play_count": ("ts.play_count", "0"),
             "last_played": ("ts.last_played", "NULL"),
         }
+        # KAMP-814: a wishlist track at its streaming limit reads as unavailable,
+        # so every availability filter (the album and single-track queue
+        # endpoints, play-files, the lookahead, the renderer's dimming) refuses
+        # it with no code of its own. Bandcamp's rule: limits on, not a free
+        # download, and complete plays >= the limit. Only once both columns
+        # exist: this view is also built inside early migrations.
+        src_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(track_sources)")
+        }
+        wl_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(bandcamp_wishlist)")
+        }
+        capped = (
+            f"(ps.provider = '{WISHLIST_PROVIDER}' AND ps.free_download = 0"
+            " AND EXISTS (SELECT 1 FROM bandcamp_wishlist w"
+            "   WHERE w.tralbum_type || w.tralbum_id = ps.provider_item_id"
+            "     AND w.play_cap > 0 AND COALESCE(ts.play_count, 0) >= w.play_cap))"
+            if "free_download" in src_cols and "play_cap" in wl_cols
+            else "0"
+        )
+        per_source["is_available"] = (
+            f"CASE WHEN {capped} THEN 0 ELSE ps.is_available END",
+            "1",
+        )
         derived = {**per_source, **stats}
         # Identity/catalog passthrough columns keep their base-table order.
         cols = [r[1] for r in self._conn.execute("PRAGMA table_info(tracks)")]
@@ -3539,6 +3593,8 @@ class LibraryIndex:
         projected.append(
             f"CASE WHEN {_wishlist_only('t')} THEN 1 ELSE 0 END AS is_wishlist"
         )
+        # Why it's unavailable, for the renderer's "buy to keep listening".
+        projected.append(f"CASE WHEN {capped} THEN 1 ELSE 0 END AS is_capped")
         self._conn.executescript(
             "DROP VIEW IF EXISTS tracks_with_stats;\n"
             "CREATE VIEW tracks_with_stats AS SELECT "
@@ -6067,8 +6123,8 @@ class LibraryIndex:
                 self._conn.execute(
                     "INSERT INTO track_sources (track_id, kind, provider,"
                     " provider_item_id, uri, ext, duration, is_available,"
-                    " stream_url, stream_url_expires_at)"
-                    " VALUES (?, 'stream', ?, ?, ?, 'mp3', ?, ?, ?, ?)",
+                    " stream_url, stream_url_expires_at, free_download)"
+                    " VALUES (?, 'stream', ?, ?, ?, 'mp3', ?, ?, ?, ?, ?)",
                     (
                         track_id,
                         WISHLIST_PROVIDER,
@@ -6078,6 +6134,7 @@ class LibraryIndex:
                         available,
                         t.get("stream_url"),
                         t.get("stream_url_expires_at"),
+                        1 if t.get("free_download") else 0,
                     ),
                 )
             else:
@@ -6097,13 +6154,15 @@ class LibraryIndex:
                 self._conn.execute(
                     "UPDATE track_sources SET duration = ?, is_available = ?,"
                     " stream_url = COALESCE(?, stream_url),"
-                    " stream_url_expires_at = COALESCE(?, stream_url_expires_at)"
+                    " stream_url_expires_at = COALESCE(?, stream_url_expires_at),"
+                    " free_download = ?"
                     " WHERE uri = ?",
                     (
                         float(t.get("duration") or 0.0),
                         available,
                         t.get("stream_url"),
                         t.get("stream_url_expires_at"),
+                        1 if t.get("free_download") else 0,
                         uri,
                     ),
                 )
@@ -6272,6 +6331,73 @@ class LibraryIndex:
             len(stale) - len(doomed),
         )
         return len(doomed)
+
+    def set_wishlist_play_cap(
+        self, tralbum_id: str, tralbum_type: str, play_cap: int
+    ) -> None:
+        """Record a release's streaming limit from its album page (KAMP-814).
+
+        ``0`` is limits off, ``n`` complete plays. Written on every page fetch,
+        so an artist raising the limit or turning it off is picked up next time
+        the page is read. A walk's upsert doesn't touch the column.
+        """
+        self._conn.execute(
+            "UPDATE bandcamp_wishlist SET play_cap = ?"
+            " WHERE tralbum_id = ? AND tralbum_type = ?",
+            (int(play_cap), tralbum_id, tralbum_type),
+        )
+        self._conn.commit()
+
+    def wishlist_capped_positions(self, tralbum_id: str, tralbum_type: str) -> set[int]:
+        """Page positions of a release's tracks that are at their limit (KAMP-814).
+
+        The album page's track list comes from Bandcamp's page, which says
+        every track is playable. This is the overlay that says which ones
+        Kamp will no longer stream.
+        """
+        from kamp_core.wishlist_identity import parse_wishlist_uri, provider_item_id
+
+        out: set[int] = set()
+        for r in self._conn.execute(
+            "SELECT s.uri FROM track_sources s"
+            " JOIN tracks_with_stats t ON t.id = s.track_id"
+            " WHERE s.provider = ? AND s.provider_item_id = ? AND t.is_capped = 1",
+            (WISHLIST_PROVIDER, provider_item_id(tralbum_type, tralbum_id)),
+        ):
+            ref = parse_wishlist_uri(str(r[0]))
+            if ref is not None:
+                out.add(ref[2])
+        return out
+
+    def wishlist_play_state(self, track_id: int) -> dict[str, Any] | None:
+        """A wishlist track's streaming-limit state, or None if none applies.
+
+        ``{"limit", "plays", "capped", "tralbum_id", "tralbum_type"}`` for a
+        track whose release has limits on and that isn't a free download.
+        The renderer nudges on the play that reaches the limit, as Bandcamp's
+        player does (``play_count + 1 >= limit``), and shows a capped track as
+        one to buy.
+        """
+        row = self._conn.execute(
+            "SELECT w.play_cap, w.tralbum_id, w.tralbum_type,"
+            " COALESCE(ts.play_count, 0) AS plays"
+            " FROM track_sources s"
+            " JOIN bandcamp_wishlist w"
+            "   ON w.tralbum_type || w.tralbum_id = s.provider_item_id"
+            " LEFT JOIN track_stats ts ON ts.track_id = s.track_id"
+            " WHERE s.track_id = ? AND s.provider = ? AND s.free_download = 0"
+            "   AND w.play_cap > 0",
+            (track_id, WISHLIST_PROVIDER),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "limit": int(row["play_cap"]),
+            "plays": int(row["plays"]),
+            "capped": int(row["plays"]) >= int(row["play_cap"]),
+            "tralbum_id": str(row["tralbum_id"]),
+            "tralbum_type": str(row["tralbum_type"]),
+        }
 
     def promote_wishlist_tracks(
         self,

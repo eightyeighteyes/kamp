@@ -22,6 +22,7 @@ import { OnboardingScreen } from './components/OnboardingScreen'
 import { SplashScreen } from './components/SplashScreen'
 import { TransportBar } from './components/TransportBar'
 import { SandboxedExtensionLoader } from './components/SandboxedExtensionLoader'
+import { StreamingLimitNudge } from './components/StreamingLimitNudge'
 import { ExtensionPermissionPrompt } from './components/ExtensionPermissionPrompt'
 import { UpdateBanner } from './components/UpdateBanner'
 import { KeyboardShortcutsOverlay } from './components/KeyboardShortcutsOverlay'
@@ -1052,6 +1053,7 @@ export default function App(): React.JSX.Element {
       )}
       {/* Phase 2 iframes live here in a hidden holding area until their panel tab is activated */}
       <SandboxedExtensionLoader extensions={phase2Extensions} />
+      <StreamingLimitNudge />
       {flashToast && (
         <div
           className={`flash-toast${flashToastTone === 'error' ? ' flash-toast--error' : ''}`}

@@ -167,6 +167,15 @@ def register_wishlist_routes(
         if result.get("status") == "not_found":
             raise HTTPException(status_code=404, detail="Not on the wishlist")
         url = str(result.get("item_url") or "")
+        # KAMP-814: Bandcamp's page calls every streamable track playable; Kamp
+        # stops at the limit, so a track at it reads 'capped' here.
+        capped = index.wishlist_capped_positions(tralbum_id, tralbum_type)
+
+        def _status(t: dict[str, Any]) -> Any:
+            if t.get("status") == "playable" and t.get("position") in capped:
+                return "capped"
+            return t.get("status")
+
         return {
             "status": result.get("status", "unavailable"),
             "retry_after": float(result.get("retry_after") or 0.0),
@@ -176,8 +185,11 @@ def register_wishlist_routes(
             # track later must be chosen to reach the renderer.
             "tracks": [
                 {
-                    k: t.get(k)
-                    for k in ("position", "track_num", "title", "duration", "status")
+                    **{
+                        k: t.get(k)
+                        for k in ("position", "track_num", "title", "duration")
+                    },
+                    "status": _status(t),
                 }
                 for t in result.get("tracks") or []
             ],

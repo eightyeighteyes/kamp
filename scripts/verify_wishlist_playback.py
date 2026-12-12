@@ -23,6 +23,9 @@ Checks:
   8  played wishlist tracks stay out of search (after an FTS rebuild) and
      Top Tracks (KAMP-810)
   9  a pre-order track handed to play-files never reaches the queue
+  10 a streaming limit of 1: the player state carries it on the first play,
+     one clean end caps the track, the album page says capped, and play-files
+     refuses it (KAMP-814)
 
 Mutation controls: break the code under test, run the named check, and it
 must FAIL. Then `git checkout` the file.
@@ -52,6 +55,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 P_ONE, P_FAIL, P_REFRESH, P_RESTART = "1950001", "1950002", "1950003", "1950004"
 P_PREORDER = "1950005"
+P_CAPPED = "1950006"
 
 
 def album_url(tid: str) -> str:
@@ -112,6 +116,14 @@ class Harness:
         with urllib.request.urlopen(req, timeout=30) as resp:
             out: bytes = resp.read()
             return out
+
+    def _req_status(self, path: str, body: Any) -> int:
+        """POST and return the HTTP status, error or not."""
+        try:
+            self._req("POST", path, body)
+            return 200
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
 
     def post(self, path: str, body: Any = None) -> Any:
         return json.loads(self._req("POST", path, body if body is not None else {}))
@@ -324,6 +336,33 @@ def check_9_unavailable_never_queues(h: Harness) -> str:
     return "the pre-order track never reached the queue"
 
 
+def check_10_streaming_limit(h: Harness) -> str:
+    """KAMP-814: the page's limit of 1 nudges on the first play, caps after
+    a clean end, and the capped track never plays again."""
+    ids = h.materialize(P_CAPPED)  # the page fetch stores the limit
+    h.post("/api/v1/player/play-files", {"ids": ids, "start_index": 0})
+    wait_until(lambda: _path_is(h, P_CAPPED, 1), 10, "mpv to load track 1")
+    limit = h.get("/api/v1/player/state").get("streaming_limit") or {}
+    assert limit.get("limit") == 1 and limit.get("plays") == 0, limit
+    # Track 1 plays to its end: one complete play, the limit.
+    wait_until(lambda: h.queue()["position"] >= 1, 25, "track 1 to end")
+    assert h.stats(ids)["play_counts"][ids[0]] == 1
+    h.stop_playback()
+    page = h.get(f"/api/v1/wishlist/tracks?tralbum_id={P_CAPPED}&tralbum_type=a")
+    statuses = [t["status"] for t in page["tracks"]]
+    assert statuses == ["capped", "playable"], statuses
+    # Asked to play it anyway, the daemon queues nothing. (play-files leaves
+    # the queue as it was when nothing is playable, and queue/clear keeps the
+    # current track, so check only that the capped one never appears.)
+    h.post("/api/v1/player/queue/clear")
+    h.post("/api/v1/player/play-files", {"ids": [ids[0]], "start_index": 0})
+    queued = [t["id"] for t in h.queue()["tracks"]]
+    assert ids[0] not in queued, queued
+    single = h._req_status("/api/v1/player/queue/add", {"id": ids[0]})
+    assert single == 409, f"queue/add answered {single}"
+    return "nudge on the first play, capped after one clean end, then refused"
+
+
 def check_1_materialize(h: Harness) -> str:
     first = h.materialize(P_ONE)
     before = h.stats(first)
@@ -343,6 +382,7 @@ CHECKS: list[tuple[int, Callable[[Harness], str]]] = [
     (7, check_7_art),
     (8, check_8_library_surfaces),
     (9, check_9_unavailable_never_queues),
+    (10, check_10_streaming_limit),
     (1, check_1_materialize),  # after 3, so there are play counts to keep
     (6, check_6_restart),  # last: it restarts the server
 ]

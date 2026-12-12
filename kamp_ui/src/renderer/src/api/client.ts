@@ -7,6 +7,7 @@
  */
 
 import { trackArtPath } from '../../../shared/wishlistTrack'
+import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
 
 // One way to obtain a track's bytes (KAMP-537). A track has one row per
@@ -123,6 +124,8 @@ export type PlayerState = {
   current_track: Track | null
   next_track: Track | null
   buffering: boolean
+  // KAMP-814: the current wishlist track's streaming limit, when one applies.
+  streaming_limit?: StreamingLimit | null
 }
 
 export type ScanResult = {

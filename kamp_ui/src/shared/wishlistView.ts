@@ -46,7 +46,27 @@ export const isWishlistStale = (walkedAt: number | null, now: number): boolean =
 export function trackStatusLabel(status: string): string | null {
   if (status === 'playable') return null
   if (status === 'unreleased') return 'Not released yet'
+  // KAMP-814: the free plays Bandcamp allows are used up.
+  if (status === 'capped') return 'Free plays used — buy to keep listening'
   return 'Not streamable'
+}
+
+// KAMP-814: the current track's streaming limit, from the player state.
+export type StreamingLimit = {
+  limit: number
+  plays: number
+  capped: boolean
+  tralbum_id: string
+  tralbum_type: string
+}
+
+// Bandcamp's own rule (KAMP-805): nudge when STARTING the play that reaches
+// the limit (plays + 1 >= limit), and let it play. 'capped' only shows for a
+// track already past it, which the daemon refuses to start.
+export function streamingNudge(s: StreamingLimit | null | undefined): 'last' | 'capped' | null {
+  if (!s || s.limit <= 0) return null
+  if (s.capped) return 'capped'
+  return s.plays + 1 >= s.limit ? 'last' : null
 }
 
 // Seconds until a rate-limited album page may be asked again. Measured from

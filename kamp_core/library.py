@@ -6164,6 +6164,8 @@ class LibraryIndex:
             "DELETE FROM bandcamp_wishlist WHERE tralbum_id = ? AND tralbum_type = ?",
             (tralbum_id, tralbum_type),
         )
+        # Its played or queued tracks retire like a walk's prune (KAMP-810).
+        self._retire_unlisted_wishlist_tracks()
         self._conn.commit()
 
     def wishlist_album_ids(self) -> set[str]:
@@ -6203,8 +6205,83 @@ class LibraryIndex:
                WHERE walked_at IS NOT NULL AND walked_at < ?""",
             (before,),
         )
+        self._retire_unlisted_wishlist_tracks()
         self._conn.commit()
         return cur.rowcount
+
+    def _retire_unlisted_wishlist_tracks(self) -> int:
+        """Retire the materialized tracks of releases no longer on the wishlist.
+
+        "Keep, dim" (the KAMP-804 review). A retired release's wishlist sources
+        become unavailable, so nothing plays or lists them as playable. Tracks
+        something still points at stay, so the reference keeps resolving and a
+        re-wishlist revives the same ids (``materialize_wishlist_tracks`` keys on
+        the URI). Those are: the saved queue, the saved current track, a
+        playlist, a play, or a favorite. The rest are deleted (their sources
+        cascade).
+
+        A release whose tralbum_id is now in the collection is skipped: it was
+        bought, and the purchase handoff (KAMP-812) owns what happens to it.
+
+        Runs after a complete walk's prune and after an un-wishlist in Kamp.
+        The daemon writes the queue every few seconds, so a track queued in the
+        last moment before a walk could be missed. A walk is rare and the cost
+        is a reference that no longer resolves, so that window is accepted.
+        Caller commits. Returns the number of tracks deleted.
+        """
+        stale = [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT DISTINCT s.track_id FROM track_sources s"
+                " WHERE s.provider = ?"
+                "   AND NOT EXISTS (SELECT 1 FROM bandcamp_wishlist w"
+                "     WHERE w.tralbum_type || w.tralbum_id = s.provider_item_id)"
+                "   AND NOT EXISTS (SELECT 1 FROM bandcamp_collection c"
+                "     WHERE c.tralbum_id <> ''"
+                "       AND c.tralbum_id = substr(s.provider_item_id, 2))",
+                (WISHLIST_PROVIDER,),
+            )
+        ]
+        if not stale:
+            return 0
+        marks = ",".join("?" * len(stale))
+        self._conn.execute(
+            f"UPDATE track_sources SET is_available = 0"
+            f" WHERE provider = ? AND track_id IN ({marks})",
+            (WISHLIST_PROVIDER, *stale),
+        )
+        kept = self._referenced_track_ids(stale)
+        doomed = [t for t in stale if t not in kept]
+        if doomed:
+            marks = ",".join("?" * len(doomed))
+            self._conn.execute(f"DELETE FROM tracks WHERE id IN ({marks})", doomed)
+        logger.info(
+            "wishlist: retired %d track(s) of unlisted releases, kept %d referenced",
+            len(doomed),
+            len(stale) - len(doomed),
+        )
+        return len(doomed)
+
+    def _referenced_track_ids(self, candidates: "Sequence[int]") -> set[int]:
+        """The *candidates* something still points at: the saved queue, the
+        saved current track, a playlist, or stats worth keeping."""
+        marks = ",".join("?" * len(candidates))
+        kept = {
+            int(r[0])
+            for r in self._conn.execute(
+                f"SELECT track_id FROM playlist_tracks WHERE track_id IN ({marks})"
+                f" UNION SELECT track_id FROM track_stats WHERE track_id IN ({marks})"
+                "   AND (play_count > 0 OR favorite = 1 OR last_played IS NOT NULL)",
+                (*candidates, *candidates),
+            )
+        }
+        queue = self.load_queue_state()
+        if queue is not None:
+            kept.update(e for e in queue[0] if isinstance(e, int))
+        player = self.load_player_state()
+        if player is not None and player[0].lstrip("-").isdigit():
+            kept.add(int(player[0]))
+        return kept & set(candidates)
 
     def wishlist_walked_at(self) -> float | None:
         """When the last *complete* walk ran, or None if there has never been one.

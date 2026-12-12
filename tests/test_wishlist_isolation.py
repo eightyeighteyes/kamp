@@ -148,6 +148,115 @@ def test_purchase_matchers_ignore_a_wishlist_source_with_the_same_id(
     assert index._tracks_by_sale_item("9001") == {}
 
 
+class TestRetireOnPrune:
+    """A release that leaves the wishlist: "keep, dim" (the KAMP-804 review).
+
+    Its tracks stop being playable. Any that something still points at (the
+    queue, a playlist, a play or a favorite) stay, dimmed, so the reference
+    keeps resolving and a re-wishlist revives the same ids. The rest go.
+    """
+
+    def _release(self, index: LibraryIndex, tid: str, n: int = 3) -> list[int]:
+        index.upsert_wishlist_items(
+            [
+                {
+                    "tralbum_id": tid,
+                    "tralbum_type": "a",
+                    "band_name": "B",
+                    "item_title": f"R{tid}",
+                    "item_url": f"https://b.bandcamp.com/album/{tid}",
+                }
+            ],
+            walked_at=100.0,
+        )
+        item = index.wishlist_item(tid, "a")
+        assert item is not None
+        return index.materialize_wishlist_tracks(
+            item,
+            [
+                {
+                    "position": p,
+                    "track_num": p,
+                    "title": f"T{p}",
+                    "status": "playable",
+                    "stream_url": f"https://t4.bcbits.com/s/{p}?ts=1",
+                }
+                for p in range(1, n + 1)
+            ],
+        )
+
+    def _available(self, index: LibraryIndex, track_id: int) -> bool | None:
+        row = index._conn.execute(
+            "SELECT is_available FROM tracks_with_stats WHERE id = ?", (track_id,)
+        ).fetchone()
+        return None if row is None else bool(row[0])
+
+    def test_unreferenced_tracks_go_and_referenced_ones_stay_dimmed(
+        self, index: LibraryIndex
+    ) -> None:
+        played, listed, loose = self._release(index, "70")
+        track = index.get_track_by_id(played)
+        assert track is not None
+        index.record_played(track.file_path)
+        pl = index.create_playlist("Keep")["id"]
+        listed_track = index.get_track_by_id(listed)
+        assert listed_track is not None
+        index.add_track_to_playlist(pl, str(listed_track.file_path))
+
+        # A complete walk that no longer sees release 70.
+        assert index.prune_wishlist(before=200.0) == 1
+
+        assert self._available(index, loose) is None  # deleted
+        assert self._available(index, played) is False  # kept, dimmed
+        assert self._available(index, listed) is False
+
+    def test_a_queued_track_stays(self, index: LibraryIndex) -> None:
+        queued, _, _ = self._release(index, "71")
+        index.save_queue_state([queued], [0], 0, False, "off")
+        index.prune_wishlist(before=200.0)
+        assert self._available(index, queued) is False
+
+    def test_a_release_still_listed_is_untouched(self, index: LibraryIndex) -> None:
+        ids = self._release(index, "72")
+        index.upsert_wishlist_items(
+            [
+                {
+                    "tralbum_id": "72",
+                    "tralbum_type": "a",
+                    "item_url": "https://b.bandcamp.com/album/72",
+                }
+            ],
+            walked_at=300.0,
+        )
+        index.prune_wishlist(before=200.0)
+        assert all(self._available(index, i) for i in ids)
+
+    def test_a_bought_release_is_left_for_the_purchase_handoff(
+        self, index: LibraryIndex
+    ) -> None:
+        ids = self._release(index, "73")
+        index.upsert_collection_item("9073", mode="remote", tralbum_id="73")
+        index.prune_wishlist(before=200.0)
+        # KAMP-812 promotes these; retiring them here would strand the queue.
+        assert all(self._available(index, i) for i in ids)
+
+    def test_rewishlisting_revives_the_kept_ids(self, index: LibraryIndex) -> None:
+        played, _, _ = self._release(index, "74")
+        track = index.get_track_by_id(played)
+        assert track is not None
+        index.record_played(track.file_path)
+        index.prune_wishlist(before=200.0)
+        assert self._available(index, played) is False
+        again = self._release(index, "74")
+        assert again[0] == played
+        assert self._available(index, played) is True
+
+    def test_an_unwishlist_in_kamp_retires_too(self, index: LibraryIndex) -> None:
+        _, _, loose = self._release(index, "75")
+        index.remove_wishlist_item("75", "a")
+        assert self._available(index, loose) is None
+
+
 def test_smart_playlists_never_match_wishlist_tracks(
     index: LibraryIndex, ids: dict[str, int]
 ) -> None:

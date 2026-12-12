@@ -2930,6 +2930,68 @@ class TestUnfetchablePrivateRelease:
             (sale_item_id,),
         ).fetchone()
 
+    def test_a_wishlisted_purchase_syncs_onto_its_wishlist_tracks(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-812 through the real sync: the wishlist tracks the user played
+        become the owned album's tracks, with the same ids, over two syncs."""
+        from kamp_core.library import LibraryIndex, Track
+
+        index = LibraryIndex(tmp_path / "lib.db")
+        wish_ids = index.materialize_wishlist_tracks(
+            {"tralbum_id": "88", "tralbum_type": "a", "item_title": "The Record"},
+            [
+                {"position": p, "track_num": p, "title": f"W{p}", "status": "playable"}
+                for p in (1, 2)
+            ],
+        )
+
+        def owned(*_a: Any, **_k: Any) -> list[Any]:
+            return [
+                Track(
+                    file_path=Path(f"bandcamp://9088/{n}"),
+                    title=f"Owned {n}",
+                    artist="The Band",
+                    album_artist="The Band",
+                    album="The Record",
+                    release_date="2024",
+                    track_number=n,
+                    disc_number=1,
+                    ext="mp3",
+                    embedded_art=False,
+                    mb_release_id="",
+                    mb_recording_id="",
+                    source="bandcamp",
+                    is_available=True,
+                )
+                for n in (1, 2)
+            ]
+
+        items = [_item(9088, "The Band", "The Record", tralbum_id=88)]
+        for _sync in range(2):
+            with (
+                patch(
+                    "kamp_daemon.bandcamp._ensure_session",
+                    return_value=_make_session_data(),
+                ),
+                patch(
+                    "kamp_daemon.bandcamp._make_requests_session",
+                    return_value=_make_requests_mock(items),
+                ),
+                patch("kamp_daemon.bandcamp.fetch_album_tracks", side_effect=owned),
+            ):
+                sync_collection_stream(
+                    _bc_config(tmp_path),
+                    tmp_path / "watch",
+                    index,
+                    sleep=lambda _seconds: None,
+                )
+        ids = [r[0] for r in index._conn.execute("SELECT id FROM tracks ORDER BY id")]
+        album = self._album_row(index, "9088")
+        index.close()
+        assert ids == wish_ids
+        assert album is not None
+
     def test_unfetchable_album_still_gets_an_albums_row(self, tmp_path: Path) -> None:
         from kamp_core.library import LibraryIndex
 

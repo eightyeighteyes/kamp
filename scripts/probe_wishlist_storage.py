@@ -470,8 +470,13 @@ def section_promote(snapshot: Path, work: Path) -> bool:
     con.close()
     _buy(idx, sid, tralbum_id, artist, title, url)
     idx.close()
-    moved = promote_before_upsert(db, sid, tralbum_id)
     idx = LibraryIndex(db)
+    # KAMP-812 shipped the step: run the real method when this checkout has
+    # it, else the prototype (so the probe still measures an older build).
+    if hasattr(idx, "promote_wishlist_tracks"):
+        moved = idx.promote_wishlist_tracks(sid, tralbum_id, "a", purchased)
+    else:
+        moved = promote_before_upsert(db, sid, tralbum_id)
     # The real sync order (sync_collection_stream): date correction for the
     # sale item's existing tracks, THEN the page fetch + upsert.
     for _sync in range(2):

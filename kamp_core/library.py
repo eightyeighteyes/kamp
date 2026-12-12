@@ -1493,6 +1493,14 @@ class LibraryIndex:
             db_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self._migrate()
         self._create_tracks_with_stats_view()
+        # KAMP-812: on every open, not once by version. A fork can come back
+        # after a downgrade and re-upgrade. One SELECT when there's nothing to
+        # do, which is almost always.
+        try:
+            self.heal_forked_wishlist_purchases()
+        except Exception:  # pragma: no cover - defensive
+            # A failed heal must never make the DB unopenable.
+            logger.warning("KAMP-812 heal failed", exc_info=True)
 
     def _make_conn(self) -> sqlite3.Connection:
         """Open a new SQLite connection configured for use in this index."""
@@ -6264,6 +6272,132 @@ class LibraryIndex:
             len(stale) - len(doomed),
         )
         return len(doomed)
+
+    def promote_wishlist_tracks(
+        self,
+        sale_item_id: str,
+        tralbum_id: str,
+        tralbum_type: str,
+        purchased_at: float | None,
+    ) -> int:
+        """Hand a bought release's wishlist tracks to the purchase (KAMP-812).
+
+        Called by the stream sync just before it upserts the owned album's
+        tracks. Each wishlist source is rewritten in place onto the URI the
+        upsert will use, ``bandcamp://<sale_item_id>/<track_number>``, with
+        provider ``bandcamp`` and its cached link cleared. ``upsert_many`` then
+        resolves those URIs to the existing track ids and **updates** them: the
+        same ids, one album, and their plays, favorites and playlist entries
+        carried over. Without this step the upsert inserts a twin of every
+        track (the KAMP-804 probe's fork).
+
+        The match is tralbum_id plus track number, never title (numbering
+        agreed on 15 of 15 real wishlisted-then-bought pairs; titles differed
+        once in 156). *tralbum_type* keeps an album and a single track that
+        share a number apart (KAMP-666).
+
+        ``date_added`` becomes the purchase date. The sync's own date fix is
+        MIN-wins and can't move it later, so without this the album would sort
+        by the day its first track was played.
+
+        A source whose owned URI already exists (the album was partly synced
+        some other way) is left as it is rather than collide; the heal below
+        merges any such pair. Commits. Returns the number of tracks promoted.
+        """
+        from kamp_core.wishlist_identity import provider_item_id
+
+        rows = self._conn.execute(
+            "SELECT s.id AS src_id, s.track_id, t.track_number FROM track_sources s"
+            " JOIN tracks t ON t.id = s.track_id"
+            " WHERE s.provider = ? AND s.provider_item_id = ?",
+            (WISHLIST_PROVIDER, provider_item_id(tralbum_type, tralbum_id)),
+        ).fetchall()
+        promoted = 0
+        for r in rows:
+            uri = f"bandcamp://{sale_item_id}/{int(r['track_number'])}"
+            if self._conn.execute(
+                "SELECT 1 FROM track_sources WHERE uri = ?", (uri,)
+            ).fetchone():
+                continue
+            self._conn.execute(
+                "UPDATE track_sources SET provider = 'bandcamp',"
+                " provider_item_id = ?, uri = ?, stream_url = NULL,"
+                " stream_url_expires_at = NULL WHERE id = ?",
+                (str(sale_item_id), uri, int(r["src_id"])),
+            )
+            if purchased_at is not None:
+                self._conn.execute(
+                    "UPDATE tracks SET date_added = ? WHERE id = ?",
+                    (purchased_at, int(r["track_id"])),
+                )
+            promoted += 1
+        self._conn.commit()
+        if promoted:
+            logger.info(
+                "wishlist: promoted %d track(s) of %s%s onto purchase %s",
+                promoted,
+                tralbum_type,
+                tralbum_id,
+                sale_item_id,
+            )
+        return promoted
+
+    def heal_forked_wishlist_purchases(self) -> int:
+        """Merge purchases an older build forked from their wishlist tracks.
+
+        A build without :meth:`promote_wishlist_tracks` syncs a bought release
+        as new owned tracks beside the materialized wishlist ones, and nothing
+        else pairs them: the wishlist tracks have no album and no sale id. Each
+        pair (same tralbum_id via the collection, same track number) is merged
+        onto the **wishlist** track's id, which is what the queue and playlists
+        point at, after it takes the owned track's catalogue fields and album.
+        The owned source then serves it, and its wishlist source goes.
+
+        Idempotent and cheap when there's nothing to do, so it runs on every
+        open: a fork can come back after a downgrade and re-upgrade, which a
+        one-off migration wouldn't catch. Backs up only when it finds a pair.
+        Returns the number of tracks merged.
+        """
+        pairs = [
+            (int(r["wish_id"]), int(r["own_id"]), int(r["src_id"]))
+            for r in self._conn.execute(
+                "SELECT ws.track_id AS wish_id, ws.id AS src_id, os.track_id AS own_id"
+                " FROM track_sources ws"
+                " JOIN tracks wt ON wt.id = ws.track_id"
+                " JOIN bandcamp_collection c"
+                "   ON c.tralbum_id <> '' AND c.tralbum_id = substr(ws.provider_item_id, 2)"
+                " JOIN track_sources os"
+                "   ON os.uri = 'bandcamp://' || c.sale_item_id || '/' || wt.track_number"
+                " WHERE ws.provider = ? AND os.track_id <> ws.track_id",
+                (WISHLIST_PROVIDER,),
+            )
+        ]
+        if not pairs:
+            return 0
+        if not self._backup_db("kamp812-heal"):
+            logger.warning("KAMP-812 heal: no backup, leaving %d fork(s)", len(pairs))
+            return 0
+        merged = 0
+        for wish_id, own_id, src_id in pairs:
+            if self.get_track_by_id(own_id) is None:
+                continue  # already merged through another pair
+            # The owned page's catalogue wins, as it would have on a promotion.
+            self._conn.execute(
+                "UPDATE tracks SET (title, artist, album_artist, album, album_id,"
+                " release_date, track_number, disc_number, date_added) ="
+                " (SELECT title, artist, album_artist, album, album_id,"
+                "  release_date, track_number, disc_number, date_added"
+                "  FROM tracks WHERE id = ?) WHERE id = ?",
+                (own_id, wish_id),
+            )
+            self._conn.execute("DELETE FROM track_sources WHERE id = ?", (src_id,))
+            self._merge_track_into(wish_id, own_id)
+            merged += 1
+        self._conn.commit()
+        logger.info(
+            "KAMP-812 heal: merged %d forked wishlist purchase track(s)", merged
+        )
+        return merged
 
     def wishlist_playlist_references(
         self, tralbum_id: str, tralbum_type: str

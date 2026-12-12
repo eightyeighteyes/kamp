@@ -161,6 +161,12 @@ Wishlist tracks are real `tracks` rows with `album_id` NULL but real album tags 
 - **Single-track queue endpoints didn't check availability**, only the album ones did. `_queueable_track` refuses an unavailable track with a 409, for all three.
 - **A new item in a menu or a page breaks every harness check that lists the items exactly.** Update those checks in the same change, and count rows the new phase removes (`removed`) wherever a later phase expects a total.
 
+## Handing a wishlist album to its purchase — KAMP-812
+- **Promote only after the album page answered, just before `upsert_many`.** Promoting moves the wishlist sources onto `bandcamp://<sid>/<n>`, so `has_remote_album_tracks(sid)` turns true. Promote before a fetch that then fails, and the next sync no longer sees the album as new: it never fetches again, and the promoted tracks stay unlinked (no `album_id`) and invisible. A sync flag computed from track presence must be read before any step that creates that presence.
+- **Set `date_added` in the promotion itself.** `update_remote_track_date_added` is MIN-wins, so the materialization date (weeks earlier) survives it, and the album sorts as if bought the day it was first played.
+- **A heal that has to survive a downgrade and re-upgrade runs on every open, not behind a version.** `heal_forked_wishlist_purchases` costs one SELECT when there's nothing to do. A version-gated migration runs once, and the next older-build fork would stay forked.
+- **Point the spike probe at the shipped code** (`hasattr` fallback to the prototype), so its real-library section measures what ships. Here it also confirmed the date fix the prototype lacked.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

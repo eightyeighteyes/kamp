@@ -940,6 +940,21 @@ def sync_collection_stream(
                     if not apply_bandcamp_genres or not is_new_album:
                         for _t in tracks:
                             _t.genres = []
+                    # KAMP-812: a release played from the wishlist before it
+                    # was bought already has track rows. Move them onto the
+                    # owned URIs first, so the upsert updates them (same ids,
+                    # plays and playlist entries) instead of forking a twin.
+                    # Only here, once the page answered: promoted tracks with
+                    # no album to join would stop is_new_album firing again.
+                    if is_new_album:
+                        index.promote_wishlist_tracks(
+                            str(sid),
+                            str(item.get("tralbum_id", "")),
+                            # The collection API's items share the wishlist's
+                            # shape; an album unless it says otherwise.
+                            str(item.get("tralbum_type") or "a"),
+                            purchased_ts,
+                        )
                     index.upsert_many(tracks)
                     track_count += len(tracks)
                     if is_new_album:

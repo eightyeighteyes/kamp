@@ -1531,6 +1531,65 @@ class TestAlbumQueueEndpoints:
         mock_engine.preload_next.assert_not_called()
 
 
+class TestAlbumQueueByIds:
+    """KAMP-809: a wishlist album is queued by its materialized ids, through
+    the same three album endpoints (one shared resolver, KAMP-554)."""
+
+    def _ids_index(self, mock_index: MagicMock) -> dict[int, Any]:
+        tracks = {i: _track(i, album="Wish") for i in (21, 22, 23)}
+        tracks[22].is_available = False  # not streamable: never queued
+        mock_index.get_track_by_id.side_effect = lambda i: tracks.get(i)
+        return tracks
+
+    @pytest.mark.parametrize(
+        "endpoint, method, extra",
+        [
+            ("/api/v1/player/queue/add-album", "add_album_to_queue", {}),
+            ("/api/v1/player/queue/play-album-next", "play_album_next", {}),
+            ("/api/v1/player/queue/insert-album", "insert_album_at", {"index": 1}),
+        ],
+    )
+    def test_ids_are_queued_in_order_without_unavailable_tracks(
+        self,
+        client: TestClient,
+        mock_index: MagicMock,
+        mock_queue: MagicMock,
+        endpoint: str,
+        method: str,
+        extra: dict[str, int],
+    ) -> None:
+        tracks = self._ids_index(mock_index)
+        resp = client.post(endpoint, json={"ids": [23, 22, 21], **extra})
+        assert resp.status_code == 200
+        args = getattr(mock_queue, method).call_args.args
+        assert args[0] == [tracks[23], tracks[21]]
+        mock_index.tracks_for_album.assert_not_called()
+
+    def test_unknown_ids_only_is_a_404(
+        self, client: TestClient, mock_index: MagicMock
+    ) -> None:
+        mock_index.get_track_by_id.side_effect = lambda i: None
+        resp = client.post("/api/v1/player/queue/add-album", json={"ids": [404]})
+        assert resp.status_code == 404
+
+    def test_id_and_ids_together_are_rejected(
+        self, client: TestClient, mock_index: MagicMock
+    ) -> None:
+        resp = client.post(
+            "/api/v1/player/queue/add-album", json={"ids": [21], "id": 21}
+        )
+        assert resp.status_code == 422
+
+    def test_play_files_never_loads_an_unavailable_track(
+        self, client: TestClient, mock_index: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        tracks = self._ids_index(mock_index)
+        mock_queue.current.return_value = None
+        resp = client.post("/api/v1/player/play-files", json={"ids": [21, 22, 23]})
+        assert resp.status_code == 200
+        mock_queue.load.assert_called_once_with([tracks[21], tracks[23]], start_index=0)
+
+
 class TestPlayerWebSocket:
     def test_websocket_sends_initial_state(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock

@@ -641,18 +641,18 @@ class InsertQueueRequest(BaseModel):
 
 
 class AlbumQueueRequest(BaseModel):
-    album_artist: str
-    album: str
-    # KAMP-554: missing-album track id; real albums leave id=None.
+    # One of three identities, resolved by _album_request_tracks: an album key
+    # (album_artist + album), a missing-album track (id, KAMP-554), or explicit
+    # ids in order (KAMP-809: a wishlist album's materialized tracks, which have
+    # no albums row to key on).
+    album_artist: str = ""
+    album: str = ""
     id: int | None = None
+    ids: list[int] | None = None
 
 
-class InsertAlbumQueueRequest(BaseModel):
-    album_artist: str
-    album: str
+class InsertAlbumQueueRequest(AlbumQueueRequest):
     index: int
-    # KAMP-554: missing-album track id; real albums leave id=None.
-    id: int | None = None
 
 
 class RemoveFromQueueRequest(BaseModel):
@@ -4462,7 +4462,13 @@ def create_app(
         Used when the client holds an ordered list (e.g. a sorted playlist
         view) that differs from the stored playlist order. KAMP-552: id-native.
         """
-        tracks = [t for i in req.ids if (t := index.get_track_by_id(i)) is not None]
+        # Unavailable tracks (pre-orders, KAMP-809's not-streamable wishlist
+        # tracks) never load, the rule the album endpoints already apply.
+        tracks = [
+            t
+            for i in req.ids
+            if (t := index.get_track_by_id(i)) is not None and t.is_available
+        ]
         if not tracks:
             return {"ok": True}
         old_current = queue.current()
@@ -4729,9 +4735,20 @@ def create_app(
         _play_if_was_stopped(was_stopped)
         return {"ok": True}
 
-    @app.post("/api/v1/player/queue/add-album")
-    def queue_add_album(req: AlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
+    def _album_request_tracks(req: AlbumQueueRequest) -> list[Track]:
+        """The tracks an album-queue request names, or a 404/422.
+
+        One resolver for add-album, play-album-next and insert-album, so the
+        three can't drift apart again (KAMP-554 found one missing a branch).
+        Unavailable tracks are filtered here on every path -- the server's rule,
+        not something a client is trusted to have done.
+        """
+        if req.ids is not None:
+            if req.id is not None:
+                raise HTTPException(status_code=422, detail="Give id or ids, not both")
+            found = [index.get_track_by_id(i) for i in req.ids]
+            tracks = [t for t in found if t is not None and t.is_available]
+        elif req.id is not None:  # KAMP-554: missing-album track addressed by id
             track = index.get_track_by_id(req.id)
             tracks = [track] if track else []
         else:
@@ -4742,6 +4759,11 @@ def create_app(
             ]
         if not tracks:
             raise HTTPException(status_code=404, detail="Album not found")
+        return tracks
+
+    @app.post("/api/v1/player/queue/add-album")
+    def queue_add_album(req: AlbumQueueRequest) -> dict[str, Any]:
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.add_album_to_queue(tracks)
         _play_if_was_stopped(was_stopped)
@@ -4749,17 +4771,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/play-album-next")
     def queue_play_album_next(req: AlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
-            track = index.get_track_by_id(req.id)
-            tracks = [track] if track else []
-        else:
-            tracks = [
-                t
-                for t in index.tracks_for_album(req.album_artist, req.album)
-                if t.is_available
-            ]
-        if not tracks:
-            raise HTTPException(status_code=404, detail="Album not found")
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.play_album_next(tracks)
         _play_if_was_stopped(was_stopped)
@@ -4767,17 +4779,7 @@ def create_app(
 
     @app.post("/api/v1/player/queue/insert-album")
     def queue_insert_album(req: InsertAlbumQueueRequest) -> dict[str, Any]:
-        if req.id is not None:  # KAMP-554: missing-album track addressed by id
-            track = index.get_track_by_id(req.id)
-            tracks = [track] if track else []
-        else:
-            tracks = [
-                t
-                for t in index.tracks_for_album(req.album_artist, req.album)
-                if t.is_available
-            ]
-        if not tracks:
-            raise HTTPException(status_code=404, detail="Album not found")
+        tracks = _album_request_tracks(req)
         was_stopped = queue.current() is None
         queue.insert_album_at(tracks, req.index)
         _play_if_was_stopped(was_stopped)

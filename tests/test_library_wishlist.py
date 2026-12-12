@@ -19,6 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from kamp_core.library import LibraryIndex
+from kamp_core.wishlist_identity import parse_wishlist_uri
 
 
 def _seed(
@@ -487,7 +488,9 @@ class TestMaterialize:
             "The Band",
             "The Record",
         )
-        assert str(first.file_path).endswith("wishlist/a77/1")
+        # Through the parser: Path() turns the URI's slashes into backslashes
+        # on Windows, which every reader of the URI already tolerates.
+        assert parse_wishlist_uri(str(first.file_path)) == ("a", "77", 1)
         assert first.stream_url == "https://t4.bcbits.com/s/1?ts=1000"
         assert first.is_available
         index.close()

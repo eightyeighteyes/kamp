@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.29.2](https://github.com/eightyeighteyes/kamp/compare/v1.29.1...v1.29.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **KAMP-832:** sign mpv's bundled DLLs so Smart App Control lets mpv start ([#924](https://github.com/eightyeighteyes/kamp/issues/924)) ([c90aa4d](https://github.com/eightyeighteyes/kamp/commit/c90aa4d75acdc64d9e3c18aae2314f1f8595a2db))
+
 ## [1.29.1](https://github.com/eightyeighteyes/kamp/compare/v1.29.0...v1.29.1) (2026-12-13)
 
 

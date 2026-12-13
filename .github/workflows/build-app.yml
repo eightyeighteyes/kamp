@@ -862,6 +862,44 @@ jobs:
           $pkg | ConvertTo-Json -Depth 10 | Set-Content kamp_ui\package.json
           Write-Host "-> Version: $($pkg.version)"
 
+      - name: Sign mpv's runtime DLLs
+        # KAMP-832: the ~120 MSYS2 DLLs beside mpv.exe used to ship unsigned.
+        # Smart App Control passed them on cloud reputation until an MSYS2
+        # update brought in a DLL with none (libcurl-4.dll, KAMP-830), and mpv
+        # could no longer start. Sign them here, before electron-builder copies
+        # them. Not `signExts: .dll`: that is app-wide and would replace the
+        # Microsoft/PSF signatures on the PyInstaller bundle's DLLs, and the
+        # Electron runtime's DLLs. electron-builder leaves .dll alone by default,
+        # so these signatures reach the installer untouched.
+        # The account settings come from electron-builder.yml so they live in
+        # one place; js-yaml is electron-builder's own dependency.
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $opts = node -e "console.log(JSON.stringify(require('js-yaml').load(require('fs').readFileSync('electron-builder.yml','utf8')).win.azureSignOptions))" | ConvertFrom-Json
+          if (-not $opts.endpoint) { throw 'win.azureSignOptions not found in electron-builder.yml' }
+          $mpvDir = Resolve-Path 'resources\mpv'
+          $dlls = @(Get-ChildItem $mpvDir -File -Filter *.dll)
+          if ($dlls.Count -eq 0) { throw "no DLLs found in $mpvDir" }
+          Install-Module -Name TrustedSigning -MinimumVersion 0.5.0 -Force -Repository PSGallery -Scope CurrentUser
+          # Same timestamp/digest defaults electron-builder passes. One batched
+          # call signs the whole folder.
+          Invoke-TrustedSigning `
+            -Endpoint $opts.endpoint `
+            -CodeSigningAccountName $opts.codeSigningAccountName `
+            -CertificateProfileName $opts.certificateProfileName `
+            -FilesFolder $mpvDir.Path `
+            -FilesFolderFilter dll `
+            -FileDigest SHA256 `
+            -TimestampRfc3161 'http://timestamp.acs.microsoft.com' `
+            -TimestampDigest SHA256
+          Write-Host "-> Signed $($dlls.Count) DLLs in resources\mpv"
+        working-directory: kamp_ui
+
       - name: Build NSIS installer
         # Azure Trusted Signing — AZURE_TENANT_ID/CLIENT_ID/CLIENT_SECRET are read
         # by DefaultAzureCredential; the remaining four configure the account and
@@ -879,20 +917,24 @@ jobs:
         # binary (single-file extraResources are never signed), and Smart App
         # Control then blocks that binary on a clean install. Prove every
         # shipped executable is Valid AND signed by us. node.exe keeps the
-        # OpenJS upstream signature, which SAC accepts. DLLs: KAMP-788.
+        # OpenJS upstream signature, which SAC accepts. KAMP-832: mpv's DLLs
+        # are checked too, since nothing upstream signs them. The PyInstaller
+        # and Electron DLLs keep their own (Microsoft/PSF) signatures or ship
+        # as Electron publishes them, so they stay out of this check.
         shell: pwsh
         run: |
           $unpacked = Resolve-Path 'kamp_ui\dist\win-unpacked'
           $publisher = 'CN=Theodore Terry'
           $foreignSigned = @('resources\node.exe')
           $files = @(Get-ChildItem $unpacked -Recurse -File -Include *.exe, *.com)
+          $files += @(Get-ChildItem (Join-Path $unpacked 'resources\mpv') -File -Filter *.dll)
           $files += @(Get-ChildItem 'kamp_ui\dist' -File -Filter *.exe)
           $rel = $files | ForEach-Object {
             if ($_.FullName.StartsWith($unpacked.Path)) { $_.FullName.Substring($unpacked.Path.Length + 1) } else { $_.Name }
           }
           # Positive controls: an empty or wrong glob must not pass.
           $problems = @()
-          foreach ($must in @('kamp.exe', 'resources\now-playing-helper.exe', 'resources\kamp\kamp.exe', 'resources\mpv\mpv.exe')) {
+          foreach ($must in @('kamp.exe', 'resources\now-playing-helper.exe', 'resources\kamp\kamp.exe', 'resources\mpv\mpv.exe', 'resources\mpv\lua51.dll')) {
             if ($rel -notcontains $must) { $problems += "missing expected binary: $must" }
           }
           if ($rel -contains 'resources\mpv\mpv.com') { $problems += 'mpv.com must not ship (unsigned, build-time only)' }
@@ -911,7 +953,7 @@ jobs:
             Write-Error "Authenticode verification failed:`n  $($problems -join "`n  ")"
             exit 1
           }
-          Write-Host "OK: $($files.Count) executables are Valid and signed by the expected publisher"
+          Write-Host "OK: $($files.Count) executables and mpv DLLs are Valid and signed by the expected publisher"
 
       - name: Verify installer artifact
         run: |

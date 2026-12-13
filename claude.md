@@ -233,6 +233,13 @@ The v1.29.0 Windows build failed with no change in the repo: after an MSYS2 upda
 - **A release run builds from its tag, so a fix on main can't repair it.** Ship it as a patch release, and verify it first with `gh workflow run build-app.yml --ref <branch>`.
 - **PowerShell 5.1's `Out-File -Encoding utf8` writes a BOM, and `git commit -F` keeps it in the subject.** A BOM'd `fix(...)` subject fails the conventional-commit check, and release-please skips it. Write message files with `[IO.File]::WriteAllText($p, $s, (New-Object Text.UTF8Encoding $false))`.
 
+## Unsigned DLLs pass Smart App Control only on reputation — KAMP-832
+1.29.1 wouldn't launch under Smart App Control: CodeIntegrity 3033/3077 named `resources\mpv\libcurl-4.dll`, the DLL KAMP-830 added. All ~120 MSYS2 DLLs beside mpv.exe had always shipped unsigned. SAC passed the others on cloud reputation, and a freshly built libcurl had none. Every MSYS2 update that changes a DLL's bytes can repeat this, so a green build and a launch on one machine prove nothing about the next release.
+- **`package-windows` signs `resources\mpv\*.dll` before electron-builder runs**, with one batched `Invoke-TrustedSigning -FilesFolder` call. It reads the account settings from `electron-builder.yml` so they live in one place.
+- **Not `win.signExts: [.dll]`.** It applies to the whole app: it would replace the Microsoft and PSF signatures on the PyInstaller bundle's 49 DLLs, and sign Electron's runtime DLLs too. electron-builder leaves `.dll` alone by default, so pre-signed DLLs reach the installer untouched.
+- **The Authenticode step now checks mpv's DLLs too, with `lua51.dll` as its positive control.** Any new unsigned third-party DLL folder needs the same treatment.
+- **Check where a DLL's signature came from before deciding what to sign.** `Get-AuthenticodeSignature … | Group-Object` by signer showed the PyInstaller DLLs were all upstream-signed, and mpv's were the only unsigned third-party code in the app.
+
 ## Mutagen
 - **Never use `mutagen.File(path)` for MP3s** — use `mutagen.id3.ID3(str(path))` directly. `mutagen.File` parses the full MPEG audio stream and raises on files with minimal/fake audio data (common in tests).
 - `ID3NoHeaderError` and frame classes (`TPE1`, `TALB`, etc.) exist at runtime but not in type stubs — use `except Exception:` not `except id3.ID3NoHeaderError:`.

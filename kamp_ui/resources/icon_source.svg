@@ -3,10 +3,13 @@
   Kamp app icon source — static render of the vinyl record from SplashScreen.tsx.
   viewBox 200×200: record centered at (100,100) r=86, ~12px margin on each side.
   macOS clips to a squircle automatically; the dark background fills the corners.
-  Generate icon.icns:
-    brew install librsvg
-    rsvg-convert -w 1024 -h 1024 icon_source.svg -o icon_1024.png
-    bash scripts/make_icns.sh icon_1024.png
+  Generate icon.icns (KAMP-831: no Homebrew librsvg). First run `npm ci`
+  in scripts/svg-render, then from the repository root:
+    node scripts/svg-render/render.mjs kamp_ui/resources/icon_source.svg 1024 1024 kamp_ui/resources/icon_1024.png
+    bash scripts/make_icns.sh kamp_ui/resources/icon_1024.png
+  The lettering names Verdana: it is what librsvg's fontconfig chose for
+  sans-serif on macOS, so naming it keeps the icon independent of how a
+  renderer resolves a generic family.
 -->
 <svg
   viewBox="0 0 200 200"
@@ -41,7 +44,7 @@
     font-size="9"
     font-weight="700"
     letter-spacing="2.5"
-    font-family="sans-serif"
+    font-family="Verdana, sans-serif"
   >KAMP</text>
   <text
     x="100"
@@ -50,7 +53,7 @@
     fill="#1c1a16"
     font-size="4.8"
     letter-spacing="1.5"
-    font-family="sans-serif"
+    font-family="Verdana, sans-serif"
   >HI · FI</text>
 
   <!-- Centre spindle hole -->

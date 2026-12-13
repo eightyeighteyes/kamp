@@ -1,0 +1,9 @@
+# Build tools for scripts/build_mpv_macos.sh (KAMP-831). Installed with pip,
+# not Homebrew: Homebrew has no Intel bottles since September 2026, so a brew
+# install on the macos-15-intel runner compiles Python, cmake and OpenSSL first.
+meson==1.12.0
+ninja==1.13.2
+# pkg-config, so the build doesn't depend on the runner image's Homebrew one.
+pkgconf==3.0.7.post0
+# libplacebo's GLSL preprocessor (tools/glsl_preproc) imports it at build time.
+jinja2==3.1.6

@@ -31,6 +31,9 @@ htmlcov/
 # Claude
 .claude/
 
+# SVG renderer's install (KAMP-831); the lockfile beside it is committed.
+scripts/svg-render/node_modules/
+
 # App bundle build artifacts (generated; not committed)
 kamp_ui/resources/kamp/
 kamp_ui/resources/mpv

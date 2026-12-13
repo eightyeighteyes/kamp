@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.29.1](https://github.com/eightyeighteyes/kamp/compare/v1.29.0...v1.29.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **KAMP-830:** bundle UCRT64 libcurl with the Windows mpv build ([#921](https://github.com/eightyeighteyes/kamp/issues/921)) ([df37584](https://github.com/eightyeighteyes/kamp/commit/df3758464c5f3177c5afa6d918a4966ebb128da8))
+
 ## [1.29.0](https://github.com/eightyeighteyes/kamp/compare/v1.28.0...v1.29.0) (2026-12-12)
 
 

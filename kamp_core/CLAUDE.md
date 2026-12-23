@@ -136,6 +136,8 @@ Picard renamed an imported album, the genre enrich wrote to the stale DB paths, 
 - **A folder never overrides a disc tag.** A contradicting tag refuses with `disc_assignment_unknown`; guessing which one is wrong merges or splits discs.
 - **`_disc_layout` must read the patched view** (`self.tracks`), not the files as read. Otherwise pass one refuses (no discs yet) and pass two, seeing the disc patches, numbers the tracks: not a fixed point.
 - **`disc_number` is now a patch field; the writer must write it with `disc_total` as one pair.** Writing the total alone still comes back `unsatisfiable` when the disc stays unknown (KAMP-836's "never invent the other half").
+- **Rule 1b strips a disc marker from the album title** ("Druqs [CD1]" -> "Druqs", the user's call), using the folder rule's own marker grammar (`_DISC_MARK`), so the two rules can't drift apart. The marker becomes the disc of an untagged track, and a contradiction (with a tag or a folder disc) refuses the whole rule. The album rule's older "titles differ by a disc marker" refusal stays as the fallback. A rule that rewrites the album must run before the layout and album rules, or pass one refuses and pass two merges.
+- **A new damage kind belongs in the fuzz generator too.** The 200-seed fuzz gained two marker titles, and a throwaway 20,000-seed loop stayed a fixed point.
 - Junk `__MACOSX` tracks still make `_disc_layout` refuse, so a Mac-zipped multi-disc album gets discs but no derived numbers. Follow-up, not fixed here.
 
 ## Memory optimization

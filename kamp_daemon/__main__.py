@@ -1988,8 +1988,24 @@ def _cmd_daemon(
                 lib_watcher.suppress_paths({old_p, new_p})
             lib_watcher.scan_now()
 
+    def _on_tags_rewritten(paths: "list[Path]") -> None:
+        """KAMP-838: Re-check rewrote tags in place; exactly one scan.
+
+        An in-place save fires only a file-modified event, which the library
+        watcher ignores, so without this scan the DB would keep the old tags.
+        Suppressing the paths keeps a late event from scheduling a second one.
+        """
+        if lib_watcher is not None:
+            lib_watcher.suppress_paths(set(paths))
+            lib_watcher.scan_now()
+        else:
+            threading.Thread(
+                target=_on_library_change, daemon=True, name="recheck-scan"
+            ).start()
+
     app.state.on_track_file_moved = _on_track_file_moved
     app.state.on_album_tracks_moved = _on_album_tracks_moved
+    app.state.on_tags_rewritten = _on_tags_rewritten
 
     def _is_locked(track_id: int) -> bool:
         c = queue.current()

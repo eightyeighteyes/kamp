@@ -1,0 +1,9 @@
+{
+  "catalogue": {
+    "file": "catalogue.json",
+    "synthetic": true,
+    "source_url": null,
+    "licence": "Hand-written for this repository; no MusicBrainz data (so no CC0/CC BY-NC-SA terms apply).",
+    "note": "Invented releases shaped like MusicBrainz /ws/2 data. scripts/harness/tagcompare/standin.py renders them as MusicBrainz XML. Covers a clean single-disc album with a longer edition, a two-disc set whose track numbers restart per disc, a Various Artists compilation with per-track credits, and an EP whose files carry no track numbers. Built for KAMP-834 without any request to musicbrainz.org; real responses may be recorded later from a user-run baseline."
+  }
+}

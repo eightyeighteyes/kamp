@@ -344,6 +344,71 @@ class TestEnrichAlbumGenres:
         assert applied == ["Shoegaze"]
         assert "Shoegaze" in genre  # DB merge happened despite the file failure
 
+    def test_stale_path_warns_and_creates_no_file(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # KAMP-789: Picard renamed the file after import, so the DB path is stale.
+        index, mp3 = self._seed_local(tmp_path, ["Jazz"])
+        tid = index.all_tracks()[0].id
+        mp3.rename(tmp_path / "renamed.mp3")
+        monkeypatch.setattr(
+            gs, "enabled_sources", lambda cfg: [_StubSource(["Shoegaze"])]
+        )
+
+        with caplog.at_level("WARNING", logger=gs.logger.name):
+            applied = gs.enrich_album_genres(index, [tid], self._config())
+        index.close()
+
+        assert applied == ["Shoegaze"]
+        assert not mp3.exists()  # no tag-only stub at the old path
+        assert str(mp3) in caplog.text
+
+    def test_rename_then_enrich_then_rescan_adds_no_ghost_tracks(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # KAMP-789 end to end: import an album, rename its files (Picard), enrich
+        # with the pre-rename ids, rescan. Before the fix the enrich minted a
+        # stub at each old path that the rescan indexed as a blank-album track.
+        import mutagen.id3 as id3
+
+        from kamp_core.library import LibraryIndex, LibraryScanner
+
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        for n in range(1, 4):
+            tags = id3.ID3()
+            tags["TIT2"] = id3.TIT2(encoding=3, text=f"Song {n}")
+            tags["TPE1"] = id3.TPE1(encoding=3, text="Slowdive")
+            tags["TPE2"] = id3.TPE2(encoding=3, text="Slowdive")
+            tags["TALB"] = id3.TALB(encoding=3, text="Souvlaki")
+            tags["TRCK"] = id3.TRCK(encoding=3, text=str(n))
+            path = lib / f"{n}.mp3"
+            path.write_bytes(b"\xff\xfb" * 64)
+            tags.save(str(path))
+        index = LibraryIndex(tmp_path / "library.db")
+        LibraryScanner(index).scan(lib)
+        ids = [t.id for t in index.all_tracks()]
+        old_paths = sorted(lib.glob("*.mp3"))
+        for p in old_paths:
+            p.rename(lib / f"0{p.stem} Slowdive - Song.mp3")
+        monkeypatch.setattr(gs, "enabled_sources", lambda cfg: [])
+
+        gs.enrich_album_genres(index, ids, self._config(), extra_genres=["Hip-Hop"])
+        LibraryScanner(index).scan(lib)
+
+        remaining = sorted(p.name for p in lib.glob("*.mp3"))
+        blank = [t for t in index.all_tracks() if not t.album]
+        indexed = index.all_tracks()
+        index.close()
+        assert not any(p.exists() for p in old_paths)
+        assert len(remaining) == 3
+        assert blank == []
+        assert len(indexed) == 3  # the renamed files, nothing extra
+        assert all(t.file_path.exists() for t in indexed)
+
     def test_disabled_config_is_noop(
         self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:

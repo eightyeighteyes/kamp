@@ -354,7 +354,7 @@ A run, in order:
    stay inside their album) twice: `original/` (never written) and
    `run/watch/` (the working copy). `.DS_Store`/`Thumbs.db` are skipped.
    The source is hashed again at the end; any change fails the run.
-3. **Controls.** Six synthetic albums, tagged as the reference would, five
+3. **Controls.** Seven synthetic albums, tagged as the reference would, six
    damaged (see "Controls" below), join the real albums.
 4. **Original state** from `original/`; then each working copy is stamped
    with `KAMP_HARNESS_ID`, which is how moved files are traced back.
@@ -369,7 +369,8 @@ A run, in order:
    daemon, no spawn), scan the library into a second scratch DB.
 7. **Kamp state** is read from the library and `watch/errors`, mapped back by
    stamp; a file whose stamp never comes back is reported lost (Kamp's mover
-   overwrites on a path collision).
+   replaces a file already in the library on a path collision; since
+   KAMP-837 two files of one import get " (2)" names instead).
 8. **Diff and classify** every compared field of every album; check the
    controls, the source manifest and the production identity files.
 
@@ -419,6 +420,7 @@ and requests against `bandcamp.com` and a probe port the parent listens on
 | artist | album artist changed on half the tracks (a 2:2 tie) | `album_artist` | `album_artist`, a player split: a tie is not guessed |
 | unnumbered | track numbers stripped, names unnumbered | `track_number`, `track_total` | the same, every track missing a number: no number or total invented |
 | bandcamp | the year damage plus a `KAMP_SALE_ITEM_ID` stamp | `date` | `date`, more than one year: Bandcamp albums are never normalised |
+| disc-folders | a two-disc release in `Disc 1/` and `Disc 2/`, every disc tag stripped | `disc_number`, `disc_total` (one TPOS frame) | no field: Kamp takes both from the folders (KAMP-837) |
 
 Each control is checked twice: the damage must show in the original files
 (the diff can see it), and exactly the listed fields must still differ after
@@ -434,7 +436,8 @@ A positive control for Kamp's repair: run against a tree from before
 KAMP-836 (`--code-dir` at a `controls.worktree` of an older commit). The
 `no-numbers` and `year` controls must fail there, and only those. The child
 must import nothing from a newer `kamp_core` for this to work, which is why
-it parses the repair from the log line.
+it parses the repair from the log line. On a tree from after KAMP-836 but
+before KAMP-837, `disc-folders` must be the only control that fails.
 
 ### Limits
 

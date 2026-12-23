@@ -268,12 +268,38 @@ class MusicBrainzCache:
             return status, ctype, body
 
 
+@dataclass(frozen=True)
+class CacheRequest:
+    """One request a client made to the cache server (KAMP-854)."""
+
+    path: str
+    user_agent: str
+
+    @property
+    def fmt(self) -> str:
+        """The ``fmt`` argument: ``json`` for beets, "" for musicbrainzngs."""
+        return dict(parse_qsl(urlsplit(self.path).query)).get("fmt", "")
+
+
 class CacheServer:
-    """:class:`MusicBrainzCache` behind a loopback HTTP server."""
+    """:class:`MusicBrainzCache` behind a loopback HTTP server.
+
+    ``requests`` logs every request, hit or miss, with the client's
+    User-Agent (which never goes upstream). ``CacheStats`` is run-wide and
+    only one cache can hold a directory, so a stage that must prove what
+    *it* asked for (a beets pass) takes ``len(requests)`` before it starts
+    and reads :meth:`requests_since` after.
+    """
 
     def __init__(self, cache: MusicBrainzCache) -> None:
         self.cache = cache
+        self.requests: list[CacheRequest] = []
+        self._log_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
+
+    def requests_since(self, mark: int) -> list[CacheRequest]:
+        with self._log_lock:
+            return list(self.requests[mark:])
 
     @property
     def port(self) -> int:
@@ -282,9 +308,14 @@ class CacheServer:
 
     def __enter__(self) -> "CacheServer":
         cache = self.cache
+        outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - http.server API
+                with outer._log_lock:
+                    outer.requests.append(
+                        CacheRequest(self.path, self.headers.get("User-Agent", ""))
+                    )
                 if not self.path.startswith("/ws/2/"):
                     status, ctype, body = 400, "text/plain", b"not a /ws/2 path"
                 else:

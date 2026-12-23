@@ -49,6 +49,9 @@ import mutagen.oggvorbis
 
 from .proxy_hosts import strict_https_host
 
+# KAMP-838: recheck imports only the normaliser/reader/writer, never library.
+from .recheck import LibraryTrackRow
+
 # KAMP-836: one copy of the KAMP-789 guards, shared with the import repair's
 # writer. tag_writer imports only album_tags/album_normalizer/tag_reader, so
 # this can't cycle back into library.
@@ -8789,6 +8792,45 @@ class LibraryIndex:
             (track_id,),
         ).fetchall()
         return [_row_to_deferred_op(r) for r in rows]
+
+    def recheck_rows(self) -> list[LibraryTrackRow]:
+        """Every local file source, as Re-check groups them (KAMP-838).
+
+        ``bandcamp`` is any provenance sign the DB holds: a Bandcamp file
+        source, an album ``sale_item_id`` (which also covers pre-KAMP-523
+        downloads linked by name), or a stream source on the same track
+        (a collapsed download). ``deferred`` is a pending deferred tag op.
+        Either keeps the unit untouched, so they are read here, in one query.
+        """
+        rows = self._conn.execute("""
+            SELECT t.id AS track_id, t.album_id, s.uri,
+                   COALESCE(a.album_artist, t.album_artist) AS album_artist,
+                   COALESCE(a.album, t.album) AS album,
+                   (s.provider != '' OR s.provider_item_id IS NOT NULL
+                    OR a.sale_item_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM track_sources s2
+                               WHERE s2.track_id = t.id AND s2.kind = 'stream'))
+                       AS bandcamp,
+                   EXISTS (SELECT 1 FROM deferred_ops d WHERE d.track_id = t.id)
+                       AS deferred
+            FROM track_sources s
+            JOIN tracks t ON t.id = s.track_id
+            LEFT JOIN albums a ON a.id = t.album_id
+            WHERE s.kind = 'file'
+            ORDER BY s.uri
+            """).fetchall()
+        return [
+            LibraryTrackRow(
+                track_id=r["track_id"],
+                album_id=r["album_id"],
+                album_artist=r["album_artist"],
+                album=r["album"],
+                path=r["uri"],
+                bandcamp=bool(r["bandcamp"]),
+                deferred=bool(r["deferred"]),
+            )
+            for r in rows
+        ]
 
     def all_pending_deferred_ops(self) -> list[DeferredOp]:
         """Return all pending ops ordered by creation time.

@@ -17,6 +17,7 @@ export const TOOLTIPS = {
   // Library / track list actions
   LIBRARY_FETCH_MB: 'Fetch tags from MusicBrainz',
   LIBRARY_FETCH_ART: 'Fetch album art',
+  LIBRARY_RECHECK: "Tidy this album's tags from its own files",
   LIBRARY_ADD_TO_QUEUE: 'Add to queue',
   LIBRARY_PLAY_NEXT: 'Play next',
 

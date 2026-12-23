@@ -252,6 +252,11 @@
   top: 80px; /* MusicBrainz pill top:46px + ~27px height + 7px gap */
 }
 
+/* Fourth slot (KAMP-838 Re-check tags) — stacked below Fetch Album Art */
+.mb-pill--third {
+  top: 114px; /* Fetch Album Art pill top:80px + ~27px height + 7px gap */
+}
+
 .mb-pill--loading {
   opacity: 0.85;
   cursor: default;

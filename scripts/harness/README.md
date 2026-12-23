@@ -508,6 +508,45 @@ field and basis; second-pass changes; the 20 most-changed album folders),
 and new) and `run.json`. Album keys are `NNN - <album folder>`, as in a
 full run.
 
+### Re-check on a library that is already damaged: `--recheck` (KAMP-838)
+
+```bash
+git worktree add /tmp/kamp-pre836 <a commit before KAMP-836>
+.venv/bin/python -m scripts.harness.tagcompare run --offline \
+    --recheck --import-code-dir /tmp/kamp-pre836 \
+    --production-library ~/Music/Kamp --production-watch ~/Music/Incoming
+```
+
+`--recheck` builds the libraries Re-check is for. The import child runs the
+old pipeline from `--import-code-dir` (required with `--recheck`, else exit
+2), so the imported library carries the old damage. An `inplace` copy of
+the drops is the second library. Then a second guarded child, with no
+network port allowed at all, runs Re-check from `--code-dir` over both:
+plan, apply, scan, mtime bump, scan, plan again. `--recheck-preview` plans
+without applying.
+
+The parent fails the run if any file is lost (the imported library counts
+the watch folder too, where quarantined albums stay), if a second Re-check
+proposes anything (skipped for a preview), if an mtime bump changes the DB,
+if a zero-track album appears, if `musicbrainzngs` was loaded, or if a
+preview changed a byte. The controls are checked twice. The import stage
+must reproduce the pre-836 damage, and after Re-check each control must
+read:
+
+| control | after Re-check | why |
+|---|---|---|
+| untouched | no change | |
+| no-numbers | numbers still missing | the old mover named the files `00 - Title`, so the names hold no number to restore |
+| year | fixed | |
+| artist | still wrong | a 2:2 tie filed under two artist folders: two DB albums, two units, not merged |
+| unnumbered | numbers still missing | as no-numbers |
+| bandcamp | untouched | exempt |
+| disc-folders | still wrong | the old import flattened both discs into one folder (numbers 1,2,1,2), which Re-check refuses rather than inventing a disc |
+| disc-titles | only `disc_total` left | the "(Disc N)" album titles are joined and their disc numbers set |
+
+Output: `report/recheck.json` and `recheck.md`, the before/after metrics
+per library, the units by outcome, and what Re-check would not guess.
+
 ### Picard spike (user, GUI session)
 
 Never unattended: Picard is a GUI app, and `-e` commands can drive an

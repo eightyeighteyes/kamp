@@ -147,6 +147,15 @@ Retagging one side of a split album (two album-artist spellings) moves its track
 - **Prune only the albums this upsert emptied, inside its transaction** (`_prune_albums_emptied_by_move`), not with a library-wide sweep on every updated scan. Keep the `sale_item_id IS NULL` guard. The album's `favorite` is the only user data on a local album row (track favorites and play counts stay on the moved track rows): it moves to the one album that took all the tracks; with two or more targets the emptied row is kept, because picking one would be a guess.
 - **An idle scan must not execute a single statement against `albums`.** The test checks that with `set_trace_callback`, which is stricter than comparing rows before and after.
 
+## Re-checking albums already in the library — KAMP-838
+`recheck.py` runs the import normaliser over files that are already in the library. Several things differ from an import:
+- **A unit is files, not a DB album.** `build_units` joins DB albums that share a directory with the directories each album spans (union-find), and folds a "Disc N" folder into its parent. One album split across `{year}` folders becomes one unit, and so do two "(Disc N)" albums in one folder. Folder names are compared after NFC and normcase, because macOS hands out NFD names. `._*` and `__MACOSX` are skipped.
+- **A unit over more than one folder needs the split guard first.** Two folders that hold the same (disc, track) position are two releases with the same name, not one album: refuse the unit with "Looks like more than one album". The normaliser can't see this, because a folder without a disc tag is not a disc.
+- **Bandcamp provenance comes from the DB, not only the tags.** A `track_sources` provider or item id, an album `sale_item_id`, or a stream source all count. Skip the unit before reading a single file.
+- **Duplicate track numbers or audio copies drop the date patches.** On a library album those usually mean two releases, and unifying their years would be a guess.
+- **The token covers the files and the plan.** It is a sha256 over (rel, size, mtime_ns) plus the patches, and Apply re-plans and compares first. A file that changed between the preview and Apply gives `stale`, never a write from an old plan.
+- **The old mover named numberless files `00 - Title`.** Re-check can't restore those numbers. Only MusicBrainz can (KAMP-842).
+
 ## Memory optimization
 When the goal is a runtime property (memory released, latency reduced), write a test that measures that property *before* implementing the mechanism. Mechanism tests (e.g. "modules removed from sys.modules") can pass while the property test fails — this is exactly what happened with the `sys.modules` eviction approach, which passed all tests but left pymalloc-held pages resident. A property test (measuring process RSS before and after) would have caught this immediately and driven the correct approach (subprocess isolation) from the start.
 

@@ -245,6 +245,27 @@ Chromium's frame cadence rather than the app's demand and kept the compositor
 awake while doing it. Captures predating the rename carry `rafTicks` and are not
 comparable.
 
+## Re-checking tags from the command line
+
+`kamp recheck` runs the same local tag repair as the album page's
+**Re-check tags** pill (no MusicBrainz lookup). Without `--apply` it only
+prints what it would change.
+
+```bash
+kamp recheck --album-artist "Artist" --album "Album"           # preview one album
+kamp recheck --album-artist "Artist" --album "Album" --apply   # write it
+kamp recheck --all                                             # preview the library
+kamp recheck --all --apply
+```
+
+`--apply` hands the writes to the running daemon, so its library watcher
+rescans once. With no daemon it writes in process and scans itself. Every
+apply writes the old values to `recheck-journal/recheck-<time>.json` in the
+state directory, so a change can be put back by hand. Bandcamp purchases,
+albums with a tag edit still pending, and folders that look like more than
+one album are left alone. Exit codes: 0 done, 1 something failed or changed
+since the preview, 2 album not found.
+
 ## Tests and linting
 
 ```bash

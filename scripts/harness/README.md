@@ -5,7 +5,9 @@ real kamp daemon and mpv on scratch state, drive it over the HTTP API, record
 WebSocket events, read daemon.log and mpv's own properties, and run the same
 scenarios against an older ref or a one-line mutant as a positive control.
 Renderer behaviour is driven over CDP against real Electron (KAMP-817; see
-the Electron section).
+the Electron section). Kamp's tagging is compared with a Picard-rule
+reference by `python -m scripts.harness.tagcompare` (KAMP-834; see the Tag
+compare section).
 
 ## Quick start
 
@@ -312,6 +314,141 @@ real credential, and the harness refuses.
 - **macOS and Windows end-to-end runs are user items** (with Kamp closed);
   CI runs Linux. The unit tests run on all three (`npm test` in `ui` and
   `ui-windows`, pytest everywhere).
+
+## Tag compare: Kamp's tagging vs a Picard-rule reference (KAMP-834)
+
+`python -m scripts.harness.tagcompare run` copies a read-only fixture (by
+default `~/Soulseek Downloads/__kamp-tag-test`) into a scratch dir, runs
+Kamp's real import pipeline on the copy, works out what Picard's rules
+would tag each album as, and writes a per-field comparison. It is the
+measurement for the tag-normalisation epic (KAMP-833): KAMP-835 reruns it
+after its change.
+
+```bash
+# Online, first run: fills the MusicBrainz cache. --user-agent is required
+# and is what MusicBrainz sees; there is no default identity.
+.venv/bin/python -m scripts.harness.tagcompare run \
+    --user-agent 'kamp-tagcompare/1 ( you@example.com )'
+
+# Offline: answers only from the cache; a miss fails the run. Compare with
+# the first run's scratch dir: the report must be byte-identical.
+.venv/bin/python -m scripts.harness.tagcompare run --offline \
+    --compare-with /tmp/kamp-tagcompare-<first run>
+
+# Dev loop: a few albums (fnmatch on the album folder name) or the first N.
+.venv/bin/python -m scripts.harness.tagcompare run --offline --albums 'Druqs*'
+```
+
+A run, in order:
+
+1. **Guard** (exit 3, nothing created). Every path the run writes (scratch,
+   cache) is refused if it is, sits inside, or contains the production state
+   dir, library or **watch folder**: the user's running daemon would ingest a
+   scratch dir under its watch folder. Paths are compared as realpaths,
+   case-folded on macOS and Windows. The library and watch folder come from
+   `--production-library`/`--production-watch` (both given: the production
+   database is not read at all), or from the `settings` rows of a byte copy
+   of `library.db` that is deleted straight after. The source must not
+   overlap the scratch dir or sit in the library.
+2. **Copy and hash** each album folder (uploader/album, so disc subfolders
+   stay inside their album) twice: `original/` (never written) and
+   `run/watch/` (the working copy). `.DS_Store`/`Thumbs.db` are skipped.
+   The source is hashed again at the end; any change fails the run.
+3. **Controls.** Four synthetic albums, tagged as the reference would, three
+   damaged (see "Controls" below), join the real albums.
+4. **Original state** from `original/`; then each working copy is stamped
+   with `KAMP_HARNESS_ID`, which is how moved files are traced back.
+   Stamping only the working copy matters: a mutagen save reorders frames
+   and gives an ID3v1-only file a v2 tag (v2.3 stays v2.3).
+5. **Reference** in the parent: cluster each folder (album, album artist,
+   file count), search, score candidates, look up the best above 0.7 and
+   map files to tracks (`kamp_core/release_match.py`). Unmatched albums are
+   counted and listed with a reason, never dropped.
+6. **Kamp** in one guarded child (`child.py`): scan the watch tree into a
+   scratch DB, `pipeline_impl.run` on every item in order (in process, no
+   daemon, no spawn), scan the library into a second scratch DB.
+7. **Kamp state** is read from the library and `watch/errors`, mapped back by
+   stamp; a file whose stamp never comes back is reported lost (Kamp's mover
+   overwrites on a path collision).
+8. **Diff and classify** every compared field of every album; check the
+   controls, the source manifest and the production identity files.
+
+Output in `<scratch>/report/`: `albums.csv` (one row per album and field:
+`original`, `kamp_scan` (how Kamp's index reads the original files),
+`kamp`, `reference`, class, rule, score, reason), `tracks.csv` (every
+disagreeing track field), `controls.csv`, `summary.json`/`summary.md`
+(per-state metrics: player splits, missing track numbers and how many the
+reference can derive, albums with more than one year, Kamp key merges, Kamp
+outcomes, reference matched/unmatched) and `run.json` (cache counters and
+identity, tree SHA, durations, failed checks). Everything except `run.json`
+is deterministic: no timestamps, no paths, sorted rows. Album keys are
+`NNN - <album folder>`; uploader folder names never reach the report.
+
+**Classes**, tried in order: `agree`; `both_defensible` (a divergence rule
+explains it: credit style, Various Artists spelling, release vs original
+date, date precision, punctuation; the rule is recorded); `reference_differs`
+(reference unmatched, empty, or a release with a different track count);
+`needs_a_look` (different release MBIDs, or Kamp lost the file);
+`kamp_differs` (the reference is confident and Kamp disagrees).
+
+**MusicBrainz.** Every request, the reference's and Kamp's, goes through one
+loopback cache server in the parent: per-URL JSON entries under
+`~/.cache/kamp-tagcompare/musicbrainz`, upstream only on a miss, one at a
+time and 1.1 s apart, under an exclusive lock on the cache dir (a second run
+is refused). 200 and 404 are cached; 5xx is retried and never cached.
+`--offline` answers a miss with 400 and stops the run.
+
+**The Kamp child is narrower than `sitecustomize`.** It allows the socket
+connect to the cache port only (musicbrainzngs uses urllib, so a requests
+patch alone constrains nothing, and the user's Kamp is on loopback 47483),
+and refuses `requests` with a `ConnectionError` subclass, so the Cover Art
+Archive fails the non-fatal way. Before any Kamp code it self-tests urllib
+and requests against `bandcamp.com` and a probe port the parent listens on
+(never 47483), and exits 70 if either gets through.
+
+### Controls
+
+| control | damage | must report |
+|---|---|---|
+| untouched | none | no field |
+| no-numbers | track numbers stripped | `track_number`, `track_total` (one TRCK frame), all tracks missing numbers |
+| year | one track's date set to 1987 (neither the release nor the original year) | `date`, more than one year |
+| artist | album artist changed on half the tracks | `album_artist`, a player split |
+
+Every damaged field must be `kamp_differs`, no control file may be lost, and
+the reference must match each control. The controls carry release MBIDs, so
+Kamp skips them as already tagged: they test the harness, not Kamp. The test
+suite also breaks the diff (everything agrees) and the stamp mapping and
+shows both fail the run.
+
+### Limits
+
+- **The reference is "Picard's approach", not Picard.** Weights and
+  thresholds are from memory and marked `UNVERIFIED` in `release_match.py`:
+  Picard 3.0.5's source was not readable offline. The Picard spike below is
+  the check.
+- **Committed MusicBrainz data is synthetic** (`tests/fixtures/musicbrainz`).
+  The real baseline lives in the user's cache.
+- Kamp outcomes are read from log text (`child.py` `_OUTCOMES`); a reworded
+  log line shows up as `unknown`.
+- `kamp_scan` comes from Kamp's index, which keeps no totals: those columns
+  are empty there by design.
+- Not on Windows yet: the child e2e tests skip there.
+- Deferred: a `--transform` hook for KAMP-835, the release-score histogram for
+  KAMP-76, and recording real responses into the fixture.
+
+### Picard spike (user, GUI session)
+
+Never unattended: Picard is a GUI app, and `-e` commands can drive an
+instance that is already running with the user's real settings.
+
+1. Quit Picard. Copy a run's damaged controls and a few real albums out of
+   `<scratch>/original/` into a new folder, e.g. `/tmp/picard-spike/in`.
+2. In a fresh config (`picard-run -c /tmp/picard-spike/picard.ini`), turn off
+   "Rename files" and "Move files", turn off cover art saving, and save.
+3. Load the folder, Cluster, Lookup, check the matches, Save.
+4. Read the saved copies with `scripts.harness.tagcompare.reader.read_tags`
+   and compare them with the run's `reference` column for those albums.
 
 ## Proposed text for the work-jira and estimate-jira commands
 

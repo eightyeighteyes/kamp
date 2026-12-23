@@ -1,0 +1,201 @@
+"""Write a tag-compare run's report (KAMP-834).
+
+``<scratch>/report/`` holds ``albums.csv``, ``tracks.csv``, ``summary.json``
+and ``summary.md`` (schema version 1: sorted rows, no timestamps, no scratch
+paths, album keys without uploader names), so two runs over the same inputs
+and cache produce byte-identical files. ``run.json`` holds what legitimately
+differs between runs (paths, durations, cache counters) and is left out of
+that comparison.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from kamp_core.album_tags import (
+    TrackTags,
+    distinct_years,
+    folder_merges,
+    missing_track_numbers,
+    player_split_groups,
+)
+from kamp_core.tag_compare import (
+    CLASSES,
+    AlbumRow,
+    ReferenceInfo,
+    rows_to_csv,
+    summarize,
+    track_rows_to_csv,
+)
+
+SCHEMA_VERSION = 1
+
+#: Columns of albums.csv / tracks.csv, in order.
+STATES: tuple[str, ...] = ("original", "kamp_scan", "kamp", "reference")
+
+#: The files two runs must agree on byte for byte.
+DETERMINISTIC_FILES = ("albums.csv", "tracks.csv", "summary.json", "summary.md")
+
+
+@dataclass
+class AlbumResult:
+    """Everything measured for one album folder."""
+
+    key: str
+    states: dict[str, list[TrackTags]]
+    reference: ReferenceInfo
+    outcome: str
+    rows: list[AlbumRow] = field(default_factory=list)
+    lost: list[str] = field(default_factory=list)
+    control: str = ""
+
+
+def _state_metrics(albums: Sequence[AlbumResult], state: str) -> dict[str, Any]:
+    per = {a.key: a.states.get(state, []) for a in albums}
+    split = {k: player_split_groups(t) for k, t in per.items()}
+    missing = {k: missing_track_numbers(t) for k, t in per.items()}
+    years = {k: len(distinct_years(t)) for k, t in per.items()}
+    merges = folder_merges(per)
+    return {
+        "albums": len(per),
+        "albums_split_by_a_player": sum(1 for v in split.values() if v),
+        "extra_player_groups": sum(split.values()),
+        "albums_missing_track_numbers": sum(1 for v in missing.values() if v),
+        "tracks_missing_track_numbers": sum(missing.values()),
+        "albums_with_more_than_one_year": sum(1 for v in years.values() if v > 1),
+        "kamp_key_merges": [
+            {"key": f"{k[0]} / {k[1]}", "folders": v} for k, v in merges.items()
+        ],
+        "unreadable_tracks": sum(1 for t in per.values() for x in t if not x.read_ok),
+    }
+
+
+def build_summary(
+    albums: Sequence[AlbumResult], kamp_index_albums: int
+) -> dict[str, Any]:
+    """The run's metrics; controls are listed but excluded from the counts."""
+    real = [a for a in albums if not a.control]
+    derivable = sum(
+        1
+        for a in real
+        if missing_track_numbers(a.states.get("original", []))
+        and a.reference.matched
+        and not missing_track_numbers(a.states.get("reference", []))
+    )
+    unmatched = sorted(
+        (a.key, a.reference.reason) for a in real if not a.reference.matched
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "albums": len(real),
+        "states": {
+            s: _state_metrics(real, s) for s in ("original", "kamp", "reference")
+        },
+        "kamp_index": {
+            "albums_after_import": kamp_index_albums,
+            "album_folders": len(real),
+        },
+        "missing_numbers_reference_can_derive": derivable,
+        "field_classes": summarize(r for a in real for r in a.rows),
+        "kamp_outcomes": dict(sorted(Counter(a.outcome for a in real).items())),
+        "reference": {
+            "matched": sum(1 for a in real if a.reference.matched),
+            "unmatched": len(unmatched),
+            "unmatched_albums": [{"album": k, "reason": r} for k, r in unmatched],
+        },
+        "files_lost_after_kamp": sorted(f"{a.key}: {x}" for a in real for x in a.lost),
+        "controls": sorted(a.key for a in albums if a.control),
+    }
+
+
+def summary_markdown(summary: Mapping[str, Any]) -> str:
+    lines = [
+        "# Tag compare summary",
+        "",
+        f"Albums: {summary['albums']} (controls excluded).",
+        "",
+        "| metric | original | kamp | reference |",
+        "|---|---|---|---|",
+    ]
+    states = summary["states"]
+    for metric in (
+        "albums_split_by_a_player",
+        "extra_player_groups",
+        "albums_missing_track_numbers",
+        "tracks_missing_track_numbers",
+        "albums_with_more_than_one_year",
+        "unreadable_tracks",
+    ):
+        lines.append(
+            f"| {metric} | "
+            + " | ".join(
+                str(states[s][metric]) for s in ("original", "kamp", "reference")
+            )
+            + " |"
+        )
+    merges = len(states["kamp"]["kamp_key_merges"])
+    lines += [
+        "",
+        f"Kamp index: {summary['kamp_index']['albums_after_import']} albums from"
+        f" {summary['kamp_index']['album_folders']} folders; {merges} Kamp keys"
+        " shared by more than one folder.",
+        f"Missing track numbers the reference can derive: "
+        f"{summary['missing_numbers_reference_can_derive']}.",
+        f"Reference: {summary['reference']['matched']} matched,"
+        f" {summary['reference']['unmatched']} unmatched.",
+        f"Files lost after Kamp: {len(summary['files_lost_after_kamp'])}.",
+        "",
+        "Kamp outcomes: "
+        + ", ".join(f"{k} {v}" for k, v in summary["kamp_outcomes"].items()),
+        "",
+        "| field | " + " | ".join(CLASSES) + " |",
+        "|---|" + "---|" * len(CLASSES),
+    ]
+    for name, counts in summary["field_classes"].items():
+        lines.append(
+            f"| {name} | " + " | ".join(str(counts[c]) for c in CLASSES) + " |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_report(
+    out: Path,
+    albums: Sequence[AlbumResult],
+    kamp_index_albums: int,
+    run_info: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Write every report file into *out*; return the summary."""
+    out.mkdir(parents=True, exist_ok=True)
+    real_rows = [r for a in albums if not a.control for r in a.rows]
+    (out / "albums.csv").write_text(rows_to_csv(real_rows, STATES), encoding="utf-8")
+    (out / "tracks.csv").write_text(
+        track_rows_to_csv(real_rows, STATES), encoding="utf-8"
+    )
+    control_rows = [r for a in albums if a.control for r in a.rows]
+    (out / "controls.csv").write_text(
+        rows_to_csv(control_rows, STATES), encoding="utf-8"
+    )
+    summary = build_summary(albums, kamp_index_albums)
+    (out / "summary.json").write_text(
+        json.dumps(summary, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (out / "summary.md").write_text(summary_markdown(summary), encoding="utf-8")
+    (out / "run.json").write_text(
+        json.dumps(run_info, indent=1, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    return summary
+
+
+def compare_reports(a: Path, b: Path) -> list[str]:
+    """Deterministic files that differ between two report dirs."""
+    diffs = []
+    for name in DETERMINISTIC_FILES:
+        pa, pb = a / name, b / name
+        if not pa.exists() or not pb.exists() or pa.read_bytes() != pb.read_bytes():
+            diffs.append(name)
+    return diffs

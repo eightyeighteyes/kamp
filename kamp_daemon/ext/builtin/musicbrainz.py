@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 from kamp_daemon.ext.abc import BaseTagger
 from kamp_daemon.ext.context import KampGround
@@ -23,7 +23,7 @@ from kamp_daemon.ext.types import TrackMetadata
 if TYPE_CHECKING:
     # Only imported for type-checking; at runtime we use lazy imports inside
     # methods so the extension probe does not fire on musicbrainzngs side-effects.
-    from kamp_daemon.tagger import ReleaseInfo
+    from kamp_daemon.tagger import ReleaseInfo, TrackInfo
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,11 @@ class KampMusicBrainzTagger(BaseTagger):
         results = self.tag_release([track])
         return results[0]
 
-    def tag_release(self, tracks: list[TrackMetadata]) -> list[TrackMetadata]:
+    def tag_release(
+        self,
+        tracks: list[TrackMetadata],
+        copy_keys: Sequence[str] | None = None,
+    ) -> list[TrackMetadata]:
         """Resolve metadata for all tracks in a release via MusicBrainz.
 
         Uses lazy imports so module-level import does not trigger the extension
@@ -51,41 +55,106 @@ class KampMusicBrainzTagger(BaseTagger):
 
         Args:
             tracks: All tracks belonging to the same release, in track-number
-                order. title/artist/album fields are used as search hints.
+                order. title/artist/album fields are used as search hints;
+                disc_number/track_number place each track on the release.
+            copy_keys: Optional, one per track: tracks sharing a key are
+                copies of one track in other formats (the host passes the
+                path without its extension). See :func:`match_release_tracks`.
 
         Returns:
             Updated TrackMetadata objects with title, artist, album, album_artist,
-            year, mbid (recording MBID), and release_mbid populated from
-            MusicBrainz.  Raises TaggingError on lookup failure (propagated to host).
+            year, mbid (recording MBID), release_mbid, disc, totals and original
+            date populated from MusicBrainz.  Raises TaggingError on lookup
+            failure (propagated to host).
         """
         # Lazy imports: probe runs at module import time; keep module-level clean.
         from kamp_daemon.tagger import lookup_release_from_tracks
 
+        # Only (artist, title, album) go into the query: what MusicBrainz is
+        # asked is unchanged by KAMP-837 (KAMP-76 owns that).
         track_data = [(t.artist, t.title, t.album) for t in tracks]
 
         # Let TaggingError propagate — the host (pipeline_impl.py) is responsible
         # for deciding whether to quarantine on lookup failure.
         release = lookup_release_from_tracks(track_data)
-        return [_apply_release(t, release) for t in tracks]
+        matches = match_release_tracks(tracks, release, copy_keys)
+        return [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
 
 
-def _apply_release(original: TrackMetadata, release: ReleaseInfo) -> TrackMetadata:
+def match_release_tracks(
+    tracks: Sequence[TrackMetadata],
+    release: ReleaseInfo,
+    copy_keys: Sequence[str] | None = None,
+) -> list[TrackInfo | None]:
+    """Each track's place on *release*, or None when it can't be told (KAMP-837).
+
+    Pure. A wrong match writes another track's title and recording id, which
+    is worse than none, so every rule has a None path:
+
+    - A single-medium release: track n is the medium's track n, whatever disc
+      the file says (an odd disc tag on a one-disc album still matches).
+    - A multi-medium release and a file that names its disc: exactly
+      ``{disc}-{n}``, never a track of another disc.
+    - No file names a disc and the numbers don't repeat: the old disc-1
+      mapping (a single-disc rip matched to a 2CD edition).
+    - Otherwise a file with no disc: the release's only track numbered n.
+    - Two different tracks landing on one release track: both None (a
+      duplicate number, or two albums in one drop). Tracks sharing a
+      *copy_keys* entry are one track in two formats and are exempt.
+    - Track number 0: None (title-only matching is deferred).
+    """
+    if copy_keys is not None and len(copy_keys) != len(tracks):
+        raise ValueError("copy_keys must have one entry per track")
+    identity: list[object] = (
+        list(copy_keys) if copy_keys is not None else list(range(len(tracks)))
+    )
+    single_medium = len({info.disc for info in release.tracks.values()}) <= 1
+    by_number: dict[int, list[TrackInfo]] = {}
+    for info in release.tracks.values():
+        by_number.setdefault(info.number, []).append(info)
+    # Numbers per distinct track (copies count once).
+    numbers = {(identity[i], t.track_number) for i, t in enumerate(tracks)}
+    numbered = [n for _, n in numbers if n]
+    old_mapping = not any(t.disc_number for t in tracks) and len(numbered) == len(
+        set(numbered)
+    )
+
+    def place(t: TrackMetadata) -> TrackInfo | None:
+        n = t.track_number
+        if not n:
+            return None
+        if single_medium or old_mapping:
+            found = release.tracks.get(f"1-{n}")
+            return found or next(iter(by_number.get(n, [])), None)
+        if t.disc_number:
+            return release.tracks.get(f"{t.disc_number}-{n}")
+        candidates = by_number.get(n, [])
+        return candidates[0] if len(candidates) == 1 else None
+
+    matches = [place(t) for t in tracks]
+    claimed: dict[tuple[int, int], set[object]] = {}
+    for i, m in enumerate(matches):
+        if m is not None:
+            claimed.setdefault((m.disc, m.number), set()).add(identity[i])
+    return [
+        m if m is not None and len(claimed[(m.disc, m.number)]) == 1 else None
+        for m in matches
+    ]
+
+
+def _apply_release(
+    original: TrackMetadata, release: ReleaseInfo, track_info: TrackInfo | None
+) -> TrackMetadata:
     """Map a ReleaseInfo onto a TrackMetadata, preserving unmatched fields.
 
-    ReleaseInfo.tracks is keyed by "{disc}-{track_number}".  We try disc 1
-    first; if not found we scan all keys for a matching track number so single-
-    disc releases with a non-standard disc tag still match.
+    *track_info* is the track's place on the release (or None, from
+    :func:`match_release_tracks`). The album-level names are the release's
+    on every track, matched or not, exactly as before KAMP-837: the host's
+    conflict gate reads them, and MusicBrainz precedence is a user-owned
+    policy. An unmatched track keeps its own disc, and its totals are 0
+    (unknown), so the host leaves the file's totals alone.
     """
-    # Locate the per-track entry by track number.
-    disc_key = f"1-{original.track_number}"
-    track_info = release.tracks.get(disc_key)
-    if track_info is None:
-        # Fallback: any disc, matching track number
-        for info in release.tracks.values():
-            if info.number == original.track_number:
-                track_info = info
-                break
-
+    disc = track_info.disc if track_info else original.disc_number
     return dataclasses.replace(
         original,
         title=track_info.title if track_info and track_info.title else original.title,
@@ -97,4 +166,10 @@ def _apply_release(original: TrackMetadata, release: ReleaseInfo) -> TrackMetada
         mbid=track_info.recording_mbid if track_info else "",
         release_mbid=release.mbid,
         release_group_mbid=release.release_group_mbid,
+        disc_number=disc,
+        # A disc total only beside a disc number it covers (never "?/2" or
+        # "3/2"; an unmatched bonus disc keeps the file's own total).
+        total_discs=release.total_discs if 0 < disc <= release.total_discs else 0,
+        total_tracks=track_info.total_tracks if track_info else 0,
+        original_date=release.original_date,
     )

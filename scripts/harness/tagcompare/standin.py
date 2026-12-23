@@ -199,18 +199,28 @@ def _lucene_terms(query: str) -> dict[str, str]:
     special characters, including the parentheses that end a value.
     """
     terms: dict[str, str] = {}
+    # A linear scan, not a regex: ``([a-z]+):\(`` retried from every start
+    # position is quadratic on a long run of letters, and the query arrives
+    # over HTTP. The key scan is bounded by ``i`` so no character is read
+    # backwards twice.
     i = 0
     while i < len(query):
-        m = re.compile(r"([a-z]+):\(").search(query, i)
-        if m is None:
+        k = query.find(":(", i)
+        if k == -1:
             break
-        j, value = m.end(), []
+        s = k
+        while s > i and "a" <= query[s - 1] <= "z":
+            s -= 1
+        if s == k:  # empty key: not a term, keep looking after this ":("
+            i = k + 1
+            continue
+        j, value = k + 2, []
         while j < len(query) and query[j] != ")":
             if query[j] == "\\" and j + 1 < len(query):
                 j += 1
             value.append(query[j])
             j += 1
-        terms[m.group(1)] = "".join(value)
+        terms[query[s:k]] = "".join(value)
         i = j + 1
     return terms
 

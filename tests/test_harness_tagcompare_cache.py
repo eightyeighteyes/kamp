@@ -7,6 +7,8 @@ and the ~2,200-request baseline is the user's to run.
 
 from __future__ import annotations
 
+import re
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -19,7 +21,11 @@ from scripts.harness.tagcompare.mbcache import (
     MusicBrainzCache,
     cache_key,
 )
-from scripts.harness.tagcompare.standin import Catalogue, StandInMusicBrainz
+from scripts.harness.tagcompare.standin import (
+    Catalogue,
+    StandInMusicBrainz,
+    _lucene_terms,
+)
 
 CLEAN = "00000000-0000-4000-8000-000000000101"
 LOOKUP = f"/ws/2/release/{CLEAN}?inc=recordings"
@@ -174,6 +180,52 @@ def test_identity_changes_with_the_cached_entries(
         one = cache.identity()
     assert empty["entries"] == 0 and one["entries"] == 1
     assert empty["sha256"] != one["sha256"]
+
+
+def _regex_lucene_terms(query: str) -> dict[str, str]:
+    """The original regex implementation, kept as the equivalence oracle."""
+    terms: dict[str, str] = {}
+    i = 0
+    while i < len(query):
+        m = re.compile(r"([a-z]+):\(").search(query, i)
+        if m is None:
+            break
+        j, value = m.end(), []
+        while j < len(query) and query[j] != ")":
+            if query[j] == "\\" and j + 1 < len(query):
+                j += 1
+            value.append(query[j])
+            j += 1
+        terms[m.group(1)] = "".join(value)
+        i = j + 1
+    return terms
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "no terms here",
+        "release:(abbey road) AND artist:(the beatles)",
+        r"release:(a\(b\)c) AND artist:(x\\y)",
+        "Release:(upper) AND a1:(digit) AND ok:(fine)",
+        ":(empty key) AND x:(y)",
+        "recording:(unterminated",
+        "recording:(trailing backslash\\",
+        "a:(b):(c) d:(e)",
+        "x::(y) AND ab:cd:(z)",
+    ],
+)
+def test_lucene_terms_matches_the_regex_it_replaced(query: str) -> None:
+    assert _lucene_terms(query) == _regex_lucene_terms(query)
+
+
+def test_lucene_terms_is_linear_on_adversarial_input() -> None:
+    start = time.monotonic()
+    assert _lucene_terms("a" * 20000) == {}
+    assert _lucene_terms("a" * 20000 + ":(" + "a" * 20000) == {"a" * 20000: "a" * 20000}
+    assert _lucene_terms(":(" * 20000) == {}
+    assert time.monotonic() - start < 2.0
 
 
 def test_musicbrainzngs_reads_through_the_cache_server(

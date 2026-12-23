@@ -757,7 +757,8 @@ export async function withKamp(fn, opts = {}) {
     await fn(app)
   } catch (e) {
     code = e instanceof HarnessRefused ? EXIT.refused : EXIT.error
-    log(`${e instanceof HarnessRefused ? 'REFUSED' : 'HARNESS ERROR'}: ${e.stack ?? e.message}`)
+    // A refusal is a decision, not a bug: its message is the whole story.
+    log(e instanceof HarnessRefused ? `REFUSED: ${e.message}` : `HARNESS ERROR: ${e.stack ?? e.message}`)
   } finally {
     try {
       await app?.close()

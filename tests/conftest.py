@@ -13,6 +13,24 @@ import keyring.errors
 import pytest
 from keyring.backend import KeyringBackend
 
+import sqlite3
+from typing import Any
+
+# KAMP-829 throwaway measurement only: drop the fsync from every SQLite commit.
+_real_connect = sqlite3.connect
+
+
+def _fast_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+    con = _real_connect(*args, **kwargs)
+    try:
+        con.execute("PRAGMA synchronous=OFF")
+    except sqlite3.Error:
+        pass
+    return con
+
+
+sqlite3.connect = _fast_connect  # type: ignore[assignment]
+
 
 class MemoryKeyring(KeyringBackend):
     """A keyring backend that round-trips, held in a dict for one test.

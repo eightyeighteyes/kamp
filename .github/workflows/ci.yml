@@ -124,6 +124,11 @@ jobs:
       - name: IO and CPU probe
         run: poetry run python scripts/probe_829.py
 
+      # Measurement only (commit 6): the suite with every SQLite commit's
+      # fsync removed by a throwaway conftest patch.
+      - name: Run tests (no-cov, synchronous=OFF)
+        run: poetry run pytest --no-cov --durations=300 --durations-min=0.5
+
   sandbox-macos:
     runs-on: macos-latest
 

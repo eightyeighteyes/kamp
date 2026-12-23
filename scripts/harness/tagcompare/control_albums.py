@@ -1,7 +1,7 @@
 """Positive-control albums that travel the real path of every run (KAMP-834/836).
 
-Seven synthetic albums are tagged exactly as the reference would tag them,
-then six are damaged in one known way. They go through the same copy,
+Eight synthetic albums are tagged exactly as the reference would tag them,
+then seven are damaged in one known way. They go through the same copy,
 stamp, Kamp child, scans, reader and diff as the real albums. Each carries
 a release MBID, so Kamp skips MusicBrainz ("already tagged"), and since
 KAMP-836 it first repairs what it can locally. Each control says two
@@ -24,6 +24,11 @@ must still differ from the reference after *Kamp*:
   and ``Disc 2/`` with every disc tag stripped: ``disc_number`` and
   ``disc_total`` differ in the original; Kamp takes them from the folders,
   so none after. Before KAMP-837 both still differ (the control fails).
+- ``disc-titles`` (KAMP-837): the same two discs in one folder, with the
+  disc only in the album title ("... (Disc 2)") and no disc tags:
+  ``album``, ``disc_number`` and ``disc_total`` differ in the original;
+  Kamp strips the marker and takes the disc from it, so none after (and
+  no player split).
 
 Every field still differing after Kamp must come out ``kamp_differs``. A
 broken library -> harness-id mapping, a broken reader on moved files, a
@@ -93,10 +98,16 @@ CONTROLS: tuple[ControlSpec, ...] = (
     ControlSpec(
         "disc-folders", 7, frozenset({"disc_number", "disc_total"}), frozenset()
     ),
+    ControlSpec(
+        "disc-titles",
+        8,
+        frozenset({"album", "disc_number", "disc_total"}),
+        frozenset(),
+    ),
 )
 
-#: Controls laid out as two discs of two tracks, in "Disc N" folders.
-_TWO_DISCS = frozenset({"disc-folders"})
+#: Controls laid out as two discs of two tracks.
+_TWO_DISCS = frozenset({"disc-folders", "disc-titles"})
 
 
 def _disc_of(spec: ControlSpec, i: int) -> tuple[int, int]:
@@ -168,8 +179,13 @@ def build_controls(dest: Path) -> list[ControlSpec]:
             name = f"{t.track_number:02d} - {t.title}.mp3"
             if spec.variant in _TWO_DISCS:
                 # TPOS holds "d/D", so stripping the disc takes its total.
-                name = f"Disc {t.disc_number}/{name}"
                 drop = ("disc_number",)
+            if spec.variant == "disc-folders":
+                name = f"Disc {t.disc_number}/{name}"
+            if spec.variant == "disc-titles":
+                # One folder: the disc is only in the album title.
+                name = f"{t.disc_number}-{name}"
+                t = replace(t, album=f"{t.album} (Disc {t.disc_number})")
             if spec.variant in ("no-numbers", "unnumbered"):
                 drop = ("track_number",)
             if spec.variant == "unnumbered":

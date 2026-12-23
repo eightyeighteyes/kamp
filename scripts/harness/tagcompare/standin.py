@@ -44,6 +44,9 @@ _NS = (
 )
 
 
+_DISC_SUFFIX = re.compile(r" (?:disc|disk|cd) ?\d{1,2}$")
+
+
 def _norm(value: str) -> str:
     text = unicodedata.normalize("NFC", value).casefold()
     return " ".join(re.sub(r"[^\w\s]", " ", text).split())
@@ -79,9 +82,12 @@ class Catalogue:
         terms = _lucene_terms(query)
         want_title = _norm(terms.get("release", ""))
         want_artist = _norm(terms.get("artist", ""))
+        # MusicBrainz's search ignores an extra "(Disc 1)" in the query; so
+        # does the stand-in, for the disc-titles control (KAMP-837).
+        bare_title = _DISC_SUFFIX.sub("", want_title)
         hits: list[tuple[int, str]] = []
         for mbid, rel in self.releases.items():
-            if not want_title or _norm(rel["title"]) != want_title:
+            if not want_title or _norm(rel["title"]) not in (want_title, bare_title):
                 continue
             credit = _norm(_credit_phrase(rel["artist_credit"]))
             score = 100 if not want_artist or credit == want_artist else 80

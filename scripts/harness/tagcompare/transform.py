@@ -59,6 +59,7 @@ PATCHED_FIELDS: tuple[str, ...] = (
     "date",
     "track_number",
     "track_total",
+    "disc_number",  # KAMP-837: discs from "Disc N" folders
     "disc_total",
     "compilation",
 )

@@ -20,6 +20,12 @@ sees what an earlier one decided:
    ``pending_ingest`` ZIP is stamped later; pre-KAMP-523 downloads are
    linked by name). Unreadable tracks (``read_ok=False``) are never counted
    or patched.
+1a. **Disc folders** (KAMP-837): a track with no disc tag takes its disc
+   from its folder ("Disc 2", "CD1", "Disk One"), only when every track's
+   folder (leaf name; ``__MACOSX`` and dot paths ignored) names a distinct
+   disc and none sits at the item root. A disc tag that contradicts its
+   folder refuses the whole rule. The disc total is the folder count only
+   when the folders are exactly 1..N (N >= 2) and no track carries one.
 2. **Track numbers** from file names, only where the tag is missing (0 is
    missing), and only when every missing track on the disc yields a number,
    nothing collides, every number fits the disc, and every track that has
@@ -43,8 +49,9 @@ sees what an earlier one decided:
    the dominant carried value only.
 7. **Compilation** flag on a "Various Artists" album, where absent.
 
-Release and release-group MBIDs are not reconciled (deferred), and the
-original date is KAMP-837's.
+Release and release-group MBIDs are not reconciled (deferred). The
+original date is written by the MusicBrainz step only (KAMP-837): there is
+no local evidence for it.
 """
 
 from __future__ import annotations
@@ -63,6 +70,7 @@ PatchField = Literal[
     "date",
     "track_number",
     "track_total",
+    "disc_number",
     "disc_total",
     "compilation",
 ]
@@ -73,6 +81,7 @@ PATCH_FIELDS: tuple[PatchField, ...] = (
     "date",
     "track_number",
     "track_total",
+    "disc_number",
     "disc_total",
     "compilation",
 )
@@ -279,6 +288,38 @@ def _folder(rel_path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
+_NUMBER_WORDS = {
+    w: i
+    for i, w in enumerate(
+        ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+        start=1,
+    )
+}
+# "Disc 2", "CD1", "cd 01", "Disk One", "Disc 2 - Live". Not "CD1&2",
+# "CD 1-2" or "Disc 1 + 2" (one folder holding two discs), not bare "1".
+_DISC_FOLDER = re.compile(
+    r"^\s*(?:cd|dis[ck])[\s._-]*(\d{1,2}|" + "|".join(_NUMBER_WORDS) + r")\b"
+    r"(?!\s*(?:[&+,/]|-\s*\d|and\b))",
+    re.IGNORECASE,
+)
+
+
+def _folder_disc(folder: str) -> int | None:
+    """The disc a folder's own (leaf) name gives, or None."""
+    match = _DISC_FOLDER.match(folder.rsplit("/", 1)[-1])
+    if not match:
+        return None
+    token = match.group(1).lower()
+    disc = _NUMBER_WORDS[token] if token in _NUMBER_WORDS else int(token)
+    return disc or None
+
+
+def _junk_path(rel_path: str) -> bool:
+    """macOS zip debris (``__MACOSX/``, ``._01.mp3``) and hidden folders."""
+    parts = rel_path.replace("\\", "/").split("/")
+    return any(p == "__MACOSX" or p.startswith(".") for p in parts)
+
+
 def copy_key(rel_path: str) -> str:
     """The path without its extension: FLAC and MP3 copies share it.
 
@@ -316,7 +357,8 @@ class _Pass:
         self.unknown = unknown
         self.rules: dict[tuple[str, PatchField], tuple[str, Basis]] = {}
         self.undecidable: dict[tuple[str, str], Undecidable] = {}
-        self.discs = self._disc_layout()
+        # Set by layout(), after the disc-folder rule has patched the view.
+        self.discs: dict[str, int] | None = None
 
     # -------------------------------------------------- bookkeeping
 
@@ -345,14 +387,50 @@ class _Pass:
 
     # -------------------------------------------------- discs and positions
 
+    def disc_folders(self) -> None:
+        """Rule 1a: discs from "Disc N" folders, for untagged tracks only."""
+        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        folders = {_folder(t.rel_path) for t in census}
+        if not census or "" in folders:
+            return  # audio at the item root: not a disc-folder layout
+        discs = {f: _folder_disc(f) for f in folders}
+        numbers = set(discs.values())
+        if None in numbers or len(numbers) != len(folders):
+            return  # "Bonus", "Part A", two "CD1" folders: no guess
+        if any(
+            t.disc_number and t.disc_number != discs[_folder(t.rel_path)]
+            for t in census
+        ):
+            self.refuse(DISC_ASSIGNMENT_UNKNOWN, "disc_number", "folder contradicts")
+            return
+        count = len(numbers)
+        # {1, 3} could be a set missing disc 2; only 1..N says "N discs".
+        total = (
+            count
+            if count >= 2
+            and numbers == set(range(1, count + 1))
+            and not any(t.disc_total for t in census)
+            else None
+        )
+        for t in census:
+            disc = discs[_folder(t.rel_path)]
+            assert disc is not None
+            if not t.disc_number:
+                self.set(t.rel_path, "disc_number", disc, "disc.folder", "heuristic")
+            if total:
+                self.set(t.rel_path, "disc_total", total, "disc.folder", "heuristic")
+
+    def layout(self) -> None:
+        self.discs = self._disc_layout()
+
     def _disc_layout(self) -> dict[str, int] | None:
         """Each track's disc, or None when it can't be told.
 
         A track without a disc number is on disc 1 only when no track says
-        disc 2+ and the files are not spread over several folders (disc
-        subfolders without disc tags are KAMP-837's).
+        disc 2+ and the files are not spread over several folders. Reads the
+        patched view, so discs from the disc-folder rule count (KAMP-837).
         """
-        tracks = list(self.original.values())
+        tracks = self.tracks
         untagged = [t for t in tracks if not t.disc_number]
         if untagged and (
             any((t.disc_number or 0) > 1 for t in tracks)
@@ -709,6 +787,8 @@ def assess_album(
             exempt=reason, field_stats=stats, filename_numbering=numbering
         )
     p = _Pass(known, unknown)
+    p.disc_folders()
+    p.layout()
     p.track_numbers()
     p.dominant_text("album")
     # A folder that holds two albums gets no common album artist either.

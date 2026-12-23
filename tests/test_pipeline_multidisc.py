@@ -116,6 +116,45 @@ def test_a_two_disc_album_keeps_every_file_and_its_own_disc(
     assert {(t.track_total, t.original_date) for t in tracks} == {(3, "1999-04-01")}
 
 
+def test_disc_folders_without_disc_tags_import_the_same_way(
+    config: Config, mb: Any  # noqa: F811
+) -> None:
+    # Red on main. The local repair takes each disc from its folder, then
+    # the matcher places the files by (disc, track).
+    assert config.paths.watch_folder is not None
+    item = config.paths.watch_folder / "Two Disc Set"
+    _two_disc_item(item, tpos=False)
+    run(item, config)
+    tracks = _library(config)
+    assert len(tracks) == 6
+    assert [t.disc_number for t in tracks] == [1, 1, 1, 2, 2, 2]
+    assert [t.title for t in tracks] == [t for titles in DISC_TITLES for t in titles]
+
+
+def test_disc_folders_are_repaired_when_musicbrainz_is_skipped(
+    config: Config,  # noqa: F811
+) -> None:
+    # Red on main: every file carries a release MBID, so MusicBrainz is
+    # skipped and nothing told the discs apart.
+    assert config.paths.watch_folder is not None
+    item = config.paths.watch_folder / "Two Disc Set"
+    for d in (1, 2):
+        for n in (1, 2):
+            _mp3(
+                item / f"CD{d}" / f"{n:02d} - Song {d}-{n}.mp3",
+                album="Two Disc Set",
+                artist="Duo Example",
+                title=f"Song {d}-{n}",
+                trck=str(n),
+                mbid="rel-2cd",
+            )
+    run(item, config)
+    tracks = _library(config)
+    assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 2)] * 2 + [
+        (2, 2)
+    ] * 2
+
+
 def test_discs_read_back_into_one_album_across_a_double_scan(
     tmp_path: Path, config: Config, mb: Any  # noqa: F811
 ) -> None:

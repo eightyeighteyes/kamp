@@ -14,6 +14,7 @@ from scripts.harness.tagcompare.reader import (
     read_tags,
     write_fake_mp3,
     write_mp3_tags,
+    write_silent_mp3,
 )
 from scripts.harness.tagcompare.stamp import read_stamp, write_stamp
 
@@ -161,3 +162,39 @@ def test_an_unstamped_or_unreadable_file_has_no_stamp(tmp_path: Path) -> None:
     assert read_stamp(tmp_path / "missing.mp3") == ""
     with pytest.raises(ValueError):
         write_stamp(tmp_path / "a.wav", "x")
+
+
+# ------------------------------------------------- silent MP3 (KAMP-854)
+
+
+@pytest.mark.parametrize("ms", [2_000, 3_500])
+def test_a_silent_mp3_has_real_frames_of_the_asked_length(
+    tmp_path: Path, ms: int
+) -> None:
+    # beets reads files through mediafile/mutagen.File, which parses the
+    # MPEG stream and refuses the fake MP3s; this one has real frames.
+    import mutagen.mp3
+
+    path = tmp_path / "s.mp3"
+    write_silent_mp3(path, ms)
+    audio = mutagen.mp3.MP3(str(path))
+    # Frame-quantised (1152 samples = 26 ms), far inside beets' 10 s grace.
+    assert abs(audio.info.length * 1000 - ms) < 60
+    assert audio.info.bitrate == 32000 and audio.info.sample_rate == 44100
+    # And the harness can still tag, stamp and read it.
+    write_mp3_tags(path, TrackTags(rel_path="", title="Quiet"))
+    write_stamp(path, "C1-001")
+    assert read_tags(path, "s.mp3").title == "Quiet"
+    assert read_stamp(path) == "C1-001"
+
+
+def test_mutagen_refuses_the_fake_mp3_the_silent_one_replaces(
+    tmp_path: Path,
+) -> None:
+    # Positive control: why beets controls need write_silent_mp3.
+    import mutagen.mp3
+
+    path = tmp_path / "f.mp3"
+    write_fake_mp3(path)
+    with pytest.raises(Exception):
+        mutagen.mp3.MP3(str(path))

@@ -12,11 +12,13 @@ import mutagen.id3 as _id3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from kamp_core.album_tags import TrackTags, normalize_text
 from kamp_core.path_utils import (
     make_path_vars,
     render_destination,
     sanitize_path_component as _sanitize,
 )
+from kamp_core.tag_reader import read_track_tags
 
 logger = logging.getLogger(__name__)
 
@@ -71,29 +73,75 @@ def _path_key(path: Path) -> str:
     return unicodedata.normalize("NFC", str(path)).casefold()
 
 
+#: Two reads of one recording: encoders and padding differ by well under this.
+SAME_SONG_SECONDS = 2.0
+
+
+def _same_song(existing: TrackTags, incoming: TrackTags) -> bool:
+    """Whether *incoming* may replace *existing* at one library path (KAMP-837).
+
+    Narrow on purpose, because a wrong "yes" deletes a song. The same
+    recording MBID when both carry one. Otherwise the same artist and
+    title (case, spacing and NFC aside), and lengths within
+    :data:`SAME_SONG_SECONDS`, or both unreadable. An unreadable file or a
+    blank title is never the same song.
+    """
+    if not (existing.read_ok and incoming.read_ok):
+        return False
+    if existing.recording_mbid and incoming.recording_mbid:
+        return existing.recording_mbid.lower() == incoming.recording_mbid.lower()
+    title = normalize_text(incoming.title)
+    if not title or title != normalize_text(existing.title):
+        return False
+    if normalize_text(existing.artist or existing.album_artist) != normalize_text(
+        incoming.artist or incoming.album_artist
+    ):
+        return False
+    if existing.duration is None or incoming.duration is None:
+        return existing.duration is None and incoming.duration is None
+    return abs(existing.duration - incoming.duration) <= SAME_SONG_SECONDS
+
+
 def _unique_within_batch(
     planned: list[tuple[Path, Path]],
 ) -> list[tuple[Path, Path]]:
-    """Give later sources a " (2)", " (3)" name when one batch shares a path.
+    """Give a source a " (2)", " (3)" name instead of overwriting another song.
 
     KAMP-837: the default template has no ``{disc}``, so "01 - Intro" on
     disc 1 and disc 2 rendered to one path and the second move overwrote
-    the first. Only collisions inside the batch are renamed; a file already
-    in the library is still replaced, as a re-import has always done.
-    Sources keep their order, so the names are deterministic.
+    the first. Two files of one batch never share a path. A file already in
+    the library is replaced only when it is the same song
+    (:func:`_same_song`, the user's rule: a re-import overwrites as it
+    always has); a different or unreadable one is kept and the newcomer
+    takes the next free suffix. Re-importing a suffixed song lands on its
+    own earlier copy, so a repeat import adds nothing. Sources keep their
+    order, so the names are deterministic.
     """
     seen: set[str] = set()
     out = []
     for src, dest in planned:
         final, n = dest, 1
-        while _path_key(final) in seen:
+        incoming: TrackTags | None = None
+        while True:
+            if _path_key(final) not in seen:
+                if not final.exists():
+                    break
+                if incoming is None:
+                    incoming = read_track_tags(src)
+                if _same_song(read_track_tags(final), incoming):
+                    break
             n += 1
             final = dest.with_name(_sanitize(f"{dest.stem} ({n})") + dest.suffix)
         if final != dest:
             logger.warning(
-                "%s renders to the same library path as an earlier file of this"
-                " import (%s); moving it to %s instead",
+                "%s renders to the same library path as %s (%s); moving it to %s"
+                " instead",
                 src,
+                (
+                    "an earlier file of this import"
+                    if _path_key(dest) in seen
+                    else "a different song already in the library"
+                ),
                 dest.name,
                 final.name,
             )

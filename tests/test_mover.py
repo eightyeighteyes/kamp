@@ -8,10 +8,12 @@ import mutagen.id3 as id3
 import mutagen.mp4
 import pytest
 
+from kamp_core.album_tags import TrackTags
 from kamp_daemon.mover import (
     MoveError,
     _cleanup_watch_folder,
     _destination,
+    _same_song,
     move_to_library,
 )
 
@@ -31,6 +33,15 @@ def _make_mp3(path: Path, **tags: str) -> None:
         t["TRCK"] = id3.TRCK(encoding=3, text=tags["track"])
     if "title" in tags:
         t["TIT2"] = id3.TIT2(encoding=3, text=tags["title"])
+    if "artist" in tags:
+        t["TPE1"] = id3.TPE1(encoding=3, text=tags["artist"])
+    if "recording" in tags:
+        t.add(
+            id3.TXXX(
+                encoding=3, desc="MusicBrainz Recording Id", text=tags["recording"]
+            )
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"\xff\xfb" * 64)
     t.save(str(path))
 
@@ -78,6 +89,42 @@ class TestDestination:
         rendered = result.relative_to(library)
         assert ":" not in str(rendered)
         assert "?" not in str(rendered)
+
+
+def _song(**kw: object) -> TrackTags:
+    base: dict[str, object] = {"rel_path": "x.mp3", "artist": "Band", "title": "Intro"}
+    base.update(kw)
+    return TrackTags(**base)  # type: ignore[arg-type]
+
+
+class TestSameSong:
+    """KAMP-837: the user's rule. Same song overwrites, else a suffix."""
+
+    @pytest.mark.parametrize(
+        ("a", "b", "same"),
+        [
+            ({"recording_mbid": "r1"}, {"recording_mbid": "R1"}, True),
+            # MBIDs decide when both have one, even over equal names.
+            ({"recording_mbid": "r1"}, {"recording_mbid": "r2"}, False),
+            ({"duration": 100.0}, {"duration": 101.9}, True),
+            ({"duration": 100.0}, {"duration": 102.5}, False),
+            ({"duration": 100.0}, {}, False),  # one length unknown
+            ({}, {}, True),  # both unknown, names equal
+            ({"title": "Intro"}, {"title": "intro "}, True),
+            ({"title": "Intro"}, {"title": "Outro"}, False),
+            ({"artist": "Band"}, {"artist": "Other"}, False),
+            ({"artist": "", "album_artist": "Band"}, {}, True),
+            ({"title": ""}, {"title": ""}, False),  # nothing to compare
+            ({"read_ok": False}, {}, False),
+            # One MBID only: fall back to the names.
+            ({"recording_mbid": "r1"}, {}, True),
+        ],
+    )
+    def test_same_song(
+        self, a: dict[str, object], b: dict[str, object], same: bool
+    ) -> None:
+        assert _same_song(_song(**a), _song(**b)) is same
+        assert _same_song(_song(**b), _song(**a)) is same
 
 
 class TestCleanup:
@@ -456,6 +503,114 @@ class TestMoveToLibrary:
         library = tmp_path / "library"
         dests = move_to_library(files, tmp_path / "item", library, TEMPLATE)
         assert [d.name for d in dests] == ["01 - Intro.mp3", "01 - Outro.mp3"]
+
+    # ------------------------------------------- a file already in the library
+
+    def _collide(
+        self, tmp_path: Path, existing: dict[str, str], incoming: dict[str, str]
+    ) -> tuple[Path, Path, bytes, bytes]:
+        """An existing library file and an incoming one on the same path."""
+        common = dict(
+            album_artist="Artist", album="Album", release_date="2021", track="1"
+        )
+        library = tmp_path / "library"
+        dest = library / "Artist" / "2021 - Album" / "01 - Intro.mp3"
+        _make_mp3(dest, **{**common, "title": "Intro", **existing})
+        src = tmp_path / "item" / "01.mp3"
+        _make_mp3(src, **{**common, "title": "Intro", **incoming})
+        # Mark the incoming bytes so an overwrite is visible.
+        with open(src, "ab") as fh:
+            fh.write(b"incoming")
+        return src, dest, dest.read_bytes(), src.read_bytes()
+
+    def test_the_same_recording_overwrites_the_library_copy(
+        self, tmp_path: Path
+    ) -> None:
+        # Guard (passes before the change): a re-import still replaces.
+        src, dest, _, new = self._collide(
+            tmp_path, {"recording": "rec-1"}, {"recording": "REC-1"}
+        )
+        dests = move_to_library(
+            [src], tmp_path / "item", tmp_path / "library", TEMPLATE
+        )
+        assert dests == [dest]
+        assert dest.read_bytes() == new
+        assert sorted(p.name for p in dest.parent.iterdir()) == ["01 - Intro.mp3"]
+
+    def test_the_same_artist_and_title_overwrites_the_library_copy(
+        self, tmp_path: Path
+    ) -> None:
+        # Guard. Fake audio: neither length is readable, so both are unknown.
+        src, dest, _, new = self._collide(
+            tmp_path, {"artist": "Band"}, {"artist": " band "}
+        )
+        dests = move_to_library(
+            [src], tmp_path / "item", tmp_path / "library", TEMPLATE
+        )
+        assert dests == [dest]
+        assert dest.read_bytes() == new
+
+    @pytest.mark.parametrize(
+        ("existing", "incoming"),
+        [
+            ({"recording": "rec-1"}, {"recording": "rec-2"}),
+            ({"artist": "Band"}, {"artist": "Other Band"}),
+        ],
+        ids=["other-recording", "other-artist"],
+    )
+    def test_a_different_song_gets_a_suffix_and_the_library_copy_stays(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        existing: dict[str, str],
+        incoming: dict[str, str],
+    ) -> None:
+        # Red before the change: the library copy was replaced (lost).
+        src, dest, old, new = self._collide(tmp_path, existing, incoming)
+        with caplog.at_level("WARNING", logger="kamp_daemon.mover"):
+            dests = move_to_library(
+                [src], tmp_path / "item", tmp_path / "library", TEMPLATE
+            )
+        assert [d.name for d in dests] == ["01 - Intro (2).mp3"]
+        assert dest.read_bytes() == old
+        assert dests[0].read_bytes() == new
+        assert "a different song already in the library" in caplog.text
+
+    def test_an_unreadable_library_file_is_never_replaced(self, tmp_path: Path) -> None:
+        # Red before the change.
+        src, dest, _, new = self._collide(tmp_path, {}, {})
+        dest.write_bytes(b"")  # 0 bytes: unreadable
+        dests = move_to_library(
+            [src], tmp_path / "item", tmp_path / "library", TEMPLATE
+        )
+        assert [d.name for d in dests] == ["01 - Intro (2).mp3"]
+        assert dest.exists() and dest.read_bytes() == b""
+        assert dests[0].read_bytes() == new
+
+    def test_a_repeat_import_lands_on_its_own_suffixed_copy(
+        self, tmp_path: Path
+    ) -> None:
+        # Red before the change. The first import was suffixed past a
+        # different song; importing it again replaces that copy, not a (3).
+        src, dest, old, new = self._collide(
+            tmp_path, {"recording": "rec-1"}, {"recording": "rec-2"}
+        )
+        earlier = dest.with_name("01 - Intro (2).mp3")
+        _make_mp3(
+            earlier,
+            album_artist="Artist",
+            album="Album",
+            release_date="2021",
+            track="1",
+            title="Intro",
+            recording="rec-2",
+        )
+        dests = move_to_library(
+            [src], tmp_path / "item", tmp_path / "library", TEMPLATE
+        )
+        assert dests == [earlier]
+        assert earlier.read_bytes() == new and dest.read_bytes() == old
+        assert len(list(dest.parent.iterdir())) == 2
 
     def test_template_error_raises_move_error(self, tmp_path: Path) -> None:
         """_destination raises MoveError when the template references a missing key."""

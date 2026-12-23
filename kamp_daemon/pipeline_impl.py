@@ -18,6 +18,14 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from kamp_core.library import DownloadOverrides, LibraryIndex, PendingIngest
 
+from kamp_core.album_normalizer import (
+    assess_album,
+    effective_release_date,
+    patches_for_import,
+)
+from kamp_core.tag_reader import read_album_tags
+from kamp_core.tag_writer import apply_patches_to_files
+
 from .artwork import ArtworkError, _detect_mime, _embed, find_local_artwork
 from .config import Config
 from .ext.builtin.coverart import KampCoverArtArchive
@@ -191,62 +199,52 @@ def run(
         ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
 
         # --- 2. Tag -----------------------------------------------------------
-        # Skip the MusicBrainz lookup (and tag writes) when every file already has
-        # an MBID — the most expensive operation in the pipeline.  If even one file
-        # is untagged, run the full pass for the whole directory to stay consistent.
+        # Skip the MusicBrainz lookup (and its tag writes) when every file already
+        # has an MBID — the most expensive operation in the pipeline.  If even one
+        # file is untagged, run the full pass for the whole directory to stay
+        # consistent. KAMP-836: neither the skip nor a conflict skips the local
+        # repair, which runs first on every non-Bandcamp import.
         emit("Tagging")
         if provenance is not None:
             # KAMP-523: we already own this release's identity and metadata.
             # Keep the file's Bandcamp tags, overlay the user's display edits,
             # stamp the provenance tag, and record an MBID best-effort — never
             # let MusicBrainz rewrite the names (that divergence is the bug).
-            # This branch wins over the is_tagged skip below by design.
+            # This branch wins over the is_tagged skip below by design, and the
+            # local repair never runs on it.
             mbid, rg_mbid, title = _tag_known_bandcamp(
                 audio_files, provenance, overrides, ctx
             )
-        elif all(is_tagged(f) for f in audio_files):
-            logger.info("All files already tagged — skipping MusicBrainz lookup")
-            mbid, rg_mbid = read_release_mbids(audio_files[0])
-            title = "(already tagged)"
         else:
             try:
+                # Before any write, so `kamp test-notify --type tagging`
+                # quarantines the item exactly as dropped.
                 if _TEST_INJECT["tagging"] in directory.name:
                     raise TaggingError("Injected by test-notify --type tagging")
-                # Build TrackMetadata from existing file tags, invoke the tagger
-                # extension in-process, then write enriched metadata back to files.
-                tracks = [read_track_metadata_from_file(f) for f in audio_files]
-                tagger = KampMusicBrainzTagger(ctx)
-                enriched = tagger.tag_release(tracks)
-                if _mb_tags_conflict(tracks, enriched):
-                    # MB returned different artist/album than the existing file
-                    # tags — likely a mis-match for a release not yet in the DB.
-                    # Keep the existing ID3 tags but still use the MB MBID for
-                    # artwork: the MBID is valid even if the name strings differ.
-                    # KAMP-589 removed the trust-MB override, so this is always
-                    # the conflict path.
-                    first = tracks[0] if tracks else None
-                    logger.warning(
-                        "MusicBrainz tags conflict with existing file tags "
-                        "(existing: %r / %r, MB: %r / %r) — skipping ID3 write",
-                        first.artist if first else "",
-                        first.album if first else "",
-                        enriched[0].artist if enriched else "",
-                        enriched[0].album if enriched else "",
+                all_tagged = all(is_tagged(f) for f in audio_files)
+                # MusicBrainz gets the hints as dropped, read BEFORE the local
+                # repair: its queries (and so release choice, the rate-limit
+                # footprint and the harness's offline cache) stay exactly as
+                # they were. Changing what MB is asked is KAMP-76's decision.
+                tracks = (
+                    []
+                    if all_tagged
+                    else [read_track_metadata_from_file(f) for f in audio_files]
+                )
+                _repair_locally(directory, audio_files)
+                if all_tagged:
+                    logger.info(
+                        "All files already tagged — skipping MusicBrainz lookup"
                     )
-                    mbid = enriched[0].release_mbid if enriched else ""
-                    rg_mbid = enriched[0].release_group_mbid if enriched else ""
-                    title = first.album if first else directory.name
+                    mbid, rg_mbid = read_release_mbids(audio_files[0])
+                    title = "(already tagged)"
                 else:
-                    total = len(audio_files)
-                    for audio_file, track in zip(audio_files, enriched):
-                        write_tags_from_track_metadata(
-                            audio_file, track, total_tracks=total
-                        )
-                    # Use the first enriched track to carry release-level IDs forward.
-                    mbid = enriched[0].release_mbid if enriched else ""
-                    rg_mbid = enriched[0].release_group_mbid if enriched else ""
-                    title = enriched[0].album if enriched else directory.name
+                    mbid, rg_mbid, title = _tag_with_musicbrainz(
+                        ctx, audio_files, tracks, directory
+                    )
             except TaggingError as exc:
+                # Local repairs already written stay on the quarantined files
+                # (KAMP-836 open question 3); the quarantine itself is unchanged.
                 logger.error("Tagging failed: %s", exc)
                 _notify(notify_callback, "Tagging failed", path.name)
                 _quarantine(directory, watch_folder)
@@ -337,6 +335,84 @@ def run(
                 index.close()
 
 
+def _repair_locally(directory: Path, audio_files: list[Path]) -> None:
+    """Make one watch item's album-level tags agree, in the files (KAMP-836).
+
+    Runs KAMP-835's normaliser over the item and writes its patches field by
+    field, before MusicBrainz, so the repair lands even when the lookup is
+    skipped (every file carries a release MBID), conflicts, or finds nothing.
+    Never raises: a repair that fails must not stop the import, and the
+    files are then imported as dropped, as before KAMP-836.
+
+    Loop guard: the normaliser is a fixed point and the writer never rewrites
+    a satisfied field, so a second pass over the output writes nothing.
+    """
+    try:
+        result = assess_album(read_album_tags(directory, audio_files))
+        if result.exempt:
+            logger.info("Local repair: skipped (%s)", result.exempt)
+            return
+        patches = patches_for_import(result, file_count=len(audio_files))
+        report = apply_patches_to_files(directory, patches)
+    except Exception:
+        logger.warning("Local repair failed (non-fatal)", exc_info=True)
+        return
+    codes = sorted(
+        {f"{u.code}:{u.field}" if u.field else u.code for u in result.undecidable}
+    )
+    logger.info(
+        "Local repair: %d change(s) to %d file(s)%s%s",
+        report.changes,
+        report.files_written,
+        f"; {len(report.failed)} file(s) skipped" if report.failed else "",
+        f"; not guessed: {', '.join(codes)}" if codes else "",
+    )
+
+
+def _tag_with_musicbrainz(
+    ctx: KampGround,
+    audio_files: list[Path],
+    tracks: list[TrackMetadata],
+    directory: Path,
+) -> tuple[str, str, str]:
+    """Look the release up and write it unless it conflicts.
+
+    Unchanged by KAMP-836 (moved out of ``run``): a non-conflicting match
+    still overwrites the core fields, local repairs included, with a track
+    total of the file count and disc 1 (KAMP-837/839 own that). Raises
+    ``TaggingError`` when no release is found. Returns (release MBID,
+    release-group MBID, title for the log).
+    """
+    tagger = KampMusicBrainzTagger(ctx)
+    enriched = tagger.tag_release(tracks)
+    if _mb_tags_conflict(tracks, enriched):
+        # MB returned different artist/album than the existing file
+        # tags — likely a mis-match for a release not yet in the DB.
+        # Keep the existing ID3 tags but still use the MB MBID for
+        # artwork: the MBID is valid even if the name strings differ.
+        # KAMP-589 removed the trust-MB override, so this is always
+        # the conflict path.
+        first = tracks[0] if tracks else None
+        logger.warning(
+            "MusicBrainz tags conflict with existing file tags "
+            "(existing: %r / %r, MB: %r / %r) — skipping ID3 write",
+            first.artist if first else "",
+            first.album if first else "",
+            enriched[0].artist if enriched else "",
+            enriched[0].album if enriched else "",
+        )
+        mbid = enriched[0].release_mbid if enriched else ""
+        rg_mbid = enriched[0].release_group_mbid if enriched else ""
+        return mbid, rg_mbid, first.album if first else directory.name
+    total = len(audio_files)
+    for audio_file, track in zip(audio_files, enriched):
+        write_tags_from_track_metadata(audio_file, track, total_tracks=total)
+    # Use the first enriched track to carry release-level IDs forward.
+    mbid = enriched[0].release_mbid if enriched else ""
+    rg_mbid = enriched[0].release_group_mbid if enriched else ""
+    return mbid, rg_mbid, enriched[0].album if enriched else directory.name
+
+
 def _effective_release_date(file_date: str, known_date: str) -> str:
     """Pick the release date to write onto a Bandcamp download (KAMP-759).
 
@@ -345,19 +421,18 @@ def _effective_release_date(file_date: str, known_date: str) -> str:
     Kamp already knows wins, including a user edit with a different year. There
     is no "edited" flag to tell an edit from a synced value. The file's date is
     kept only when nothing is known, or when it extends the known date (it is
-    the same date at a finer precision).
+    the same date at a finer precision). The rule itself lives in
+    ``kamp_core.album_normalizer.effective_release_date`` (KAMP-836).
     """
-    if not known_date:
-        return file_date
-    if file_date.startswith(known_date) and len(file_date) > len(known_date):
-        return file_date
+    chosen = effective_release_date(file_date, known_date)
     if file_date and file_date != known_date and not known_date.startswith(file_date):
-        logger.debug(
-            "Download release date %r disagrees with known %r; using known",
-            file_date,
-            known_date,
-        )
-    return known_date
+        if chosen == known_date:
+            logger.debug(
+                "Download release date %r disagrees with known %r; using known",
+                file_date,
+                known_date,
+            )
+    return chosen
 
 
 def _tag_known_bandcamp(

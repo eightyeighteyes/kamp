@@ -233,6 +233,23 @@ def date_refines(fine: str, coarse: str) -> bool:
     return bool(f and c) and f.startswith(c)
 
 
+def effective_release_date(file_date: str, known_date: str) -> str:
+    """The release date to keep when a file's date meets a known one (KAMP-759).
+
+    The known date wins, including a user edit with a different year (there
+    is no "edited" flag to tell an edit from a synced value). The file's
+    date is kept only when nothing is known, or when it extends the known
+    date (the same date at a finer precision), so a full date is never
+    flattened to its year. Moved here from the pipeline by KAMP-836 so the
+    rule sits beside :func:`date_refines`.
+    """
+    if not known_date:
+        return file_date
+    if file_date.startswith(known_date) and len(file_date) > len(known_date):
+        return file_date
+    return known_date
+
+
 # ---------------------------------------------------------------- file names
 
 # "1-03 Title" (disc-track) is tried before the plain number, which would
@@ -712,6 +729,34 @@ def normalize_album(
 ) -> list[TagPatch]:
     """Just the patches of :func:`assess_album`."""
     return list(assess_album(tracks, exempt=exempt).patches)
+
+
+#: Refusals that say a watch item may hold more than one album (KAMP-836).
+_SEVERAL_ALBUMS_SIGNS = frozenset(
+    {NO_DOMINANT_VALUE, WOULD_MERGE_TWO_ALBUMS, ALBUM_ARTIST_MIRRORS_TRACK_ARTIST}
+)
+
+
+def patches_for_import(
+    result: AlbumNormalization, *, file_count: int
+) -> tuple[TagPatch, ...]:
+    """The patches the import pipeline may write for one watch item (KAMP-836).
+
+    The pipeline treats a watch item as one album, but a user may drop a
+    folder holding several. The year rule has no merge guard of its own, so
+    when the assessment shows any sign of more than one album, no date patch
+    is written: flattening every album's year to the largest album's would
+    be a wrong tag, which is worse than a missing one. A file-count track
+    total is dropped for a single-file item too: one dropped "01 ..." file is
+    far more often part of an album than a one-track release.
+    """
+    several = any(u.code in _SEVERAL_ALBUMS_SIGNS for u in result.undecidable)
+    return tuple(
+        p
+        for p in result.patches
+        if not (several and p.field == "date")
+        and not (file_count < 2 and p.rule == "track_total.file_count")
+    )
 
 
 def apply_patches(

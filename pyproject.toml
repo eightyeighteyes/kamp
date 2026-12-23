@@ -101,8 +101,9 @@ strict = true
 python_version = "3.11"
 
 [[tool.mypy.overrides]]
-# musicbrainzngs ships no type stubs
-module = ["musicbrainzngs"]
+# musicbrainzngs ships no type stubs (the tag-compare harness also imports
+# its XML parser, musicbrainzngs.mbxml; KAMP-834)
+module = ["musicbrainzngs", "musicbrainzngs.mbxml"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

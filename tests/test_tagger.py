@@ -2461,6 +2461,24 @@ class TestLookupReleaseByMbid:
 # ---------------------------------------------------------------------------
 
 
+class TestBandcampPathWritersNeverCreateFiles:
+    """KAMP-836 closes the KAMP-789 hole on the Bandcamp tagging path."""
+
+    def test_write_tags_from_track_metadata_refuses_a_missing_mp3(
+        self, tmp_path: Path
+    ) -> None:
+        gone = tmp_path / "gone.mp3"
+        with pytest.raises(FileNotFoundError):
+            write_tags_from_track_metadata(gone, _make_track())
+        assert not gone.exists()
+
+    def test_write_sale_item_id_refuses_a_missing_mp3(self, tmp_path: Path) -> None:
+        gone = tmp_path / "gone.mp3"
+        with pytest.raises(FileNotFoundError):
+            write_sale_item_id(gone, "123")
+        assert not gone.exists()
+
+
 class TestWriteSaleItemId:
     def test_mp3_roundtrip_through_scanner(self, tmp_path: Path) -> None:
         # End-to-end proof: what the tagger stamps is what the scanner reads back

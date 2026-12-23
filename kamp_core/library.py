@@ -49,6 +49,12 @@ import mutagen.oggvorbis
 
 from .proxy_hosts import strict_https_host
 
+# KAMP-836: one copy of the KAMP-789 guards, shared with the import repair's
+# writer. tag_writer imports only album_tags/album_normalizer/tag_reader, so
+# this can't cycle back into library.
+from .tag_writer import load_id3_for_write as _load_id3_for_write
+from .tag_writer import require_existing_file as _require_existing_file
+
 logger = logging.getLogger(__name__)
 
 #: The only off-switch for KAMP-750's fail-closed credential storage.
@@ -12142,31 +12148,6 @@ def _read_vorbis_tags(path: Path, *, is_flac: bool) -> Track:
         duration=duration,
         sale_item_id=_s("KAMP_SALE_ITEM_ID"),
     )
-
-
-def _require_existing_file(path: Path) -> None:
-    """Raise FileNotFoundError unless *path* is an existing file.
-
-    KAMP-789: every tag writer starts here. The MP3 branches fall back to a
-    blank ``ID3()`` when the read fails, and ``save()`` then *creates* the file
-    (an ID3 header with no audio). After Picard renames an imported album the DB
-    path is stale, so a writer used to mint a tag-only stub that the scanner
-    indexed as a blank-album ghost. mutagen's MP4/FLAC/Ogg raise a MutagenError
-    (not an OSError) on a missing file, so one explicit check gives every format
-    the same FileNotFoundError contract for callers to handle.
-    """
-    if not path.is_file():
-        raise FileNotFoundError(f"cannot write tags, no such file: {path}")
-
-
-def _load_id3_for_write(path: Path) -> id3.ID3:
-    """Load *path*'s ID3 tags for editing; an existing file with none gets a blank set."""
-    _require_existing_file(path)
-    try:
-        return id3.ID3(str(path))
-    except Exception:
-        # No/bad ID3 header on a file that exists: start a fresh tag block.
-        return id3.ID3()
 
 
 def write_title_to_file(path: Path, title: str) -> None:

@@ -7,6 +7,10 @@ production state file changed.
 
 Run from the repo root (macOS: ``.venv/bin/python -m scripts.harness smoke``;
 Windows: ``poetry run python -m scripts.harness smoke``).
+
+``python -m scripts.harness electron -- node <driver.mjs>`` runs a renderer
+driver on ``electron.mjs`` against real Electron and a harness daemon on
+47483 (KAMP-817). It refuses at once, exit 3, if 47483 is taken.
 """
 
 from __future__ import annotations
@@ -20,7 +24,8 @@ from pathlib import Path
 
 from .controls import StateSnapshot
 from .daemon import IsolatedDaemon
-from .isolation import DEFAULT_PORT, REPO_ROOT, port_in_use
+from .electron import EXIT_ERROR, EXIT_REFUSED, ElectronRun
+from .isolation import DEFAULT_PORT, REPO_ROOT, HarnessIsolationError, port_in_use
 from .media import build_library
 
 ARTIST = "Harness"
@@ -134,6 +139,30 @@ def smoke(code_dir: Path, scratch: Path, port: int | None = None) -> int:
     return 1 if failures else 0
 
 
+def electron(
+    driver: list[str],
+    scratch: Path,
+    code_dir: Path,
+    ui_dir: Path | None,
+    build: bool,
+    timeout: float,
+) -> int:
+    """Run one Node renderer driver; its exit code, or 3 on a refusal."""
+    if not driver:
+        print("usage: python -m scripts.harness electron [...] -- node <driver.mjs>")
+        return EXIT_ERROR
+    try:
+        with ElectronRun(scratch, code_dir=code_dir, ui_dir=ui_dir, build=build) as run:
+            result = run.drive(driver, timeout=timeout)
+    except HarnessIsolationError as exc:  # HarnessRefused, or 47483 taken later
+        print(f"REFUSED: {exc}", flush=True)
+        return EXIT_REFUSED
+    run.report_teardown()
+    if not run.teardown_ok:
+        return EXIT_ERROR
+    return EXIT_ERROR if result.exit_code is None else result.exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m scripts.harness")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -146,6 +175,18 @@ def main(argv: list[str] | None = None) -> int:
         help="where to keep the run (default: a new temp dir, left in place)",
     )
     s.add_argument("--port", type=int, default=None)
+    e = sub.add_parser(
+        "electron",
+        help="run a Node renderer driver against real Electron (needs 47483 free)",
+    )
+    e.add_argument("--code-dir", type=Path, default=REPO_ROOT)
+    e.add_argument("--ui-dir", type=Path, default=None)
+    e.add_argument("--scratch", type=Path, default=None)
+    e.add_argument(
+        "--no-build", action="store_true", help="reuse the tree's existing out/"
+    )
+    e.add_argument("--timeout", type=float, default=900.0)
+    e.add_argument("driver", nargs=argparse.REMAINDER, help="-- node <driver.mjs>")
     args = parser.parse_args(argv)
 
     # Never deleted by the harness: a scratch dir is evidence after a failure,
@@ -153,6 +194,16 @@ def main(argv: list[str] | None = None) -> int:
     scratch = args.scratch or Path(tempfile.mkdtemp(prefix="kamp-harness-"))
     scratch.mkdir(parents=True, exist_ok=True)
     try:
+        if args.command == "electron":
+            driver = args.driver[1:] if args.driver[:1] == ["--"] else args.driver
+            return electron(
+                driver,
+                scratch.resolve(),
+                args.code_dir.resolve(),
+                args.ui_dir.resolve() if args.ui_dir else None,
+                not args.no_build,
+                args.timeout,
+            )
         return smoke(args.code_dir.resolve(), scratch.resolve(), args.port)
     finally:
         print(f"scratch kept at {scratch}")

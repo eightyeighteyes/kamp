@@ -133,6 +133,8 @@ def test_a_503_is_retried_bounded_and_never_cached(
         assert cache.get(LOOKUP)[0] == 503
     assert len(upstream.requests) == cache.max_attempts
     assert cache.stats.upstream_failures == 1
+    # A failure count alone can't tell rate limiting from an outage.
+    assert cache.stats.failure_samples == [f"503 {LOOKUP}"]
     upstream.force_status.clear()
     with MusicBrainzCache(tmp_path, offline=True) as offline:
         assert offline.get(LOOKUP)[0] == 400  # nothing was stored

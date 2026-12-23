@@ -583,7 +583,11 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             f" {stats.offline_misses[0]})",
         )
     if stats.upstream_failures:
-        checks.check(False, f"no upstream failures ({stats.upstream_failures})")
+        checks.check(
+            False,
+            f"no upstream failures ({stats.upstream_failures}, first"
+            f" {stats.failure_samples[:3]})",
+        )
     if child is not None:
         checks.check(child.marker_ok, "Kamp child ran under the harness guard")
         checks.check(not child.refused, "Kamp child passed its network self-test")
@@ -738,6 +742,7 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             "misses": stats.misses,
             "upstream_calls": stats.upstream_calls,
             "upstream_failures": stats.upstream_failures,
+            "upstream_failure_samples": stats.failure_samples,
             "offline_misses": stats.offline_misses[:50],
             "identity": identity,
         },

@@ -74,6 +74,9 @@ class CacheStats:
     misses: int = 0
     upstream_calls: int = 0
     upstream_failures: int = 0
+    #: ``"<status> <key>"`` for the first few failures: a bare count can't
+    #: tell MusicBrainz rate limiting (503) from an outage or a timeout (502).
+    failure_samples: list[str] = field(default_factory=list)
     offline_misses: list[str] = field(default_factory=list)
 
 
@@ -269,6 +272,9 @@ class MusicBrainzCache:
                 self._store(key, status, ctype, body)
             elif status >= 500:
                 self._bump("upstream_failures")
+                with self._stats_lock:
+                    if len(self.stats.failure_samples) < 20:
+                        self.stats.failure_samples.append(f"{status} {key}")
             return status, ctype, body
 
 

@@ -114,6 +114,14 @@ Picard renamed an imported album, the genre enrich wrote to the stale DB paths, 
 - **Make a race test deterministic by pausing between the read and the write,** not by hoping for overlap: patch the function that runs between them with an `Event` and a 0.3 s ceiling. With the fix the peer is blocked on the lock and never arrives, so the wait must be a timeout, not a barrier.
 - **Not healed here (KAMP-838):** existing stubs on disk, source-less `tracks` rows, and blank-album ghosts.
 
+## An album normaliser must be a fixed point — KAMP-835
+`album_normalizer.assess_album` proposes patches; KAMP-836 will write them and re-read, and idempotence is its loop guard.
+- **Every threshold must be evaluated on a quantity the patches can't push across it.** A split rule (repair deviating values on a non-blank majority, fill blanks only on an all-tracks majority) is not idempotent: patching the deviating tracks grows the winner until a second pass fills blanks the first pass refused. This was caught in design, not by a failing run. The rule is now one threshold over *all* known tracks: patching only grows the winner, and a refusal patches nothing. Check any new rule the same way.
+- **Run rules whose output feeds another rule's guard first.** Track numbers from file names run before the album rule, because the merge guard reads (disc, track) positions. In the other order, a minority album with unnumbered tracks would be refused on pass one, get numbers, and be merged on pass two.
+- **Fuzz idempotence with seeded random damage, many more seeds than you commit.** `tests/test_album_normalizer.py` runs 200; a throwaway 20,000-seed loop over the same generator found nothing more, which is the evidence the 200 are representative.
+- **A refusal test must assert its undecidable code.** Against a stub returning nothing, "no patch" passes. The harness controls do the same for the transform mode: an identity transform and a patch-everything transform must both fail them.
+- **Callers must pass `exempt` for provenance tags can't show** (a pending Bandcamp ingest, pre-KAMP-523 albums linked by name). `sale_item_id` in the tags exempts on its own.
+
 ## Memory optimization
 When the goal is a runtime property (memory released, latency reduced), write a test that measures that property *before* implementing the mechanism. Mechanism tests (e.g. "modules removed from sys.modules") can pass while the property test fails — this is exactly what happened with the `sys.modules` eviction approach, which passed all tests but left pymalloc-held pages resident. A property test (measuring process RSS before and after) would have caught this immediately and driven the correct approach (subprocess isolation) from the start.
 

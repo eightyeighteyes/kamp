@@ -245,9 +245,13 @@ def write_mp3_tags(path: Path, tags: TrackTags, drop: Sequence[str] = ()) -> Non
         frames.add(id3.TDRC(encoding=3, text=[tags.date]))
     if want("original_date", tags.original_date):
         frames.add(id3.TDOR(encoding=3, text=[tags.original_date]))
+    if want("compilation", tags.compilation):
+        frames.add(id3.TCMP(encoding=3, text=["1" if tags.compilation else "0"]))
     txxx = {
         "MusicBrainz Album Id": ("release_mbid", tags.release_mbid),
         "MusicBrainz Release Group Id": ("release_group_mbid", tags.release_group_mbid),
+        # Kamp's Bandcamp provenance stamp (KAMP-523).
+        "KAMP_SALE_ITEM_ID": ("sale_item_id", tags.sale_item_id),
     }
     for desc, (name, value) in txxx.items():
         if want(name, value):

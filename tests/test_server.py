@@ -4971,6 +4971,32 @@ class TestPatchAlbumMetaEndpoint:
         assert mock_index.apply_genres.call_args.args[1] == ["Jazz", "J-Pop"]
         assert mock_index.apply_genres.call_args.kwargs["mode"] == "replace"
 
+    def test_missing_file_is_skipped_and_db_update_still_applies(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        mock_queue: MagicMock,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # KAMP-789: the real writer meets a stale path; nothing may be created.
+        gone = tmp_path / "01.mp3"
+        track = Track(**{**self._make_track().__dict__, "file_path": gone})
+        mock_index.tracks_for_album.return_value = [track]
+
+        app = create_app(index=mock_index, engine=mock_engine, queue=mock_queue)
+        with caplog.at_level(logging.WARNING, logger="kamp_core.server"):
+            resp = TestClient(app).patch(
+                "/api/v1/albums/meta",
+                params={"album_artist": "Artist", "album": "Record"},
+                json={"genre": "Jazz"},
+            )
+
+        assert resp.status_code == 200
+        assert not gone.exists()
+        assert str(gone) in caplog.text
+        mock_index.apply_genres.assert_called_once()
+
     def test_patch_label_and_year_persisted(
         self,
         mock_index: MagicMock,
@@ -8315,6 +8341,75 @@ class TestDeleteGenre:
         with patch(
             "kamp_core.library.write_meta_tags_to_file",
             side_effect=OSError("locked"),
+        ):
+            res = client.delete("/api/v1/genres", params={"name": "Jazz"})
+        assert res.status_code == 500
+        mock_index.remove_genre.assert_not_called()
+
+
+class TestGenreEndpointsWithMissingFile:
+    """KAMP-789: a file gone from disk is skipped with a warning, not a 500.
+
+    These use the real writer (no patch) so they also prove nothing is created
+    at the stale path.
+    """
+
+    def _wire(self, mock_index: MagicMock, gone: Path) -> None:
+        mock_index.tracks_for_genre.return_value = [_gtrack(1, str(gone))]
+        mock_index.genres_for_track.return_value = ["Jazz"]
+        mock_index.validate_genre_merge.return_value = None
+        mock_index.validate_genre_rename.return_value = None
+        mock_index.remove_genre.return_value = 1
+        mock_index.create_genre_merge.return_value = 1
+        mock_index.rename_genre.return_value = 1
+
+    @pytest.mark.parametrize(
+        "call, db_method",
+        [
+            (lambda c: c.delete("/api/v1/genres", params={"name": "Jazz"}), "remove"),
+            (
+                lambda c: c.post(
+                    "/api/v1/genres/merge", json={"source": "Jazz", "target": "Rock"}
+                ),
+                "create_genre_merge",
+            ),
+            (
+                lambda c: c.post(
+                    "/api/v1/genres/rename", json={"old": "Jazz", "new": "Rock"}
+                ),
+                "rename_genre",
+            ),
+        ],
+        ids=["delete", "merge", "rename"],
+    )
+    def test_missing_file_is_skipped_and_db_still_updates(
+        self,
+        client: TestClient,
+        mock_index: MagicMock,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        call: Any,
+        db_method: str,
+    ) -> None:
+        gone = tmp_path / "gone.mp3"
+        self._wire(mock_index, gone)
+
+        with caplog.at_level(logging.WARNING, logger="kamp_core.server"):
+            res = call(client)
+
+        assert res.status_code == 200
+        assert not gone.exists()
+        assert str(gone) in caplog.text
+        name = "remove_genre" if db_method == "remove" else db_method
+        getattr(mock_index, name).assert_called_once()
+
+    def test_other_write_failure_still_500(
+        self, client: TestClient, mock_index: MagicMock, tmp_path: Path
+    ) -> None:
+        self._wire(mock_index, tmp_path / "x.mp3")
+        with patch(
+            "kamp_core.library.write_meta_tags_to_file",
+            side_effect=PermissionError("read-only"),
         ):
             res = client.delete("/api/v1/genres", params={"name": "Jazz"})
         assert res.status_code == 500

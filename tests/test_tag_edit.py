@@ -624,6 +624,38 @@ class TestPatchTrackTagsEndpoint:
         assert not mp3.exists()
         index.close()
 
+    def test_missing_file_updates_title_without_creating_files(
+        self, tmp_path: Path, _mock_engine: MagicMock, _mock_queue: MagicMock
+    ) -> None:
+        # KAMP-789: the old path is stale, so there is nothing to retag or move.
+        # The title is recorded in the DB; neither old nor new path may appear.
+        mp3 = tmp_path / "Artist" / "2024 - Album" / "01 - Old Title.mp3"
+        mp3.parent.mkdir(parents=True)
+        _make_mp3(mp3, album_artist="Artist", album="Album", title="Old Title")
+        track = _sample_track(
+            mp3,
+            title="Old Title",
+            album_artist="Artist",
+            album="Album",
+            release_date="2024",
+        )
+        client, index = self._client_with_track(
+            tmp_path, track, _mock_engine, _mock_queue
+        )
+        row = index.get_track_by_path(mp3)
+        assert row is not None
+        mp3.unlink()
+
+        resp = client.patch(
+            f"/api/v1/tracks/{row.id}/tags", json={"title": "New Title"}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["title"] == "New Title"
+        assert not mp3.exists()
+        assert not (mp3.parent / "01 - New Title.mp3").exists()
+        index.close()
+
     def test_no_rename_when_path_unchanged(
         self, tmp_path: Path, _mock_engine: MagicMock, _mock_queue: MagicMock
     ) -> None:
@@ -1158,6 +1190,29 @@ class TestPatchTrackArtistEndpoint:
         unchanged = index.get_track_by_id(row.id)
         assert unchanged is not None
         assert unchanged.artist == "Old Guy"
+        index.close()
+
+    def test_missing_file_skips_write_but_updates_db(
+        self, tmp_path: Path, _mock_engine: MagicMock, _mock_queue: MagicMock
+    ) -> None:
+        # KAMP-789: file renamed outside Kamp. The writer must not recreate it.
+        mp3, track = self._local_mp3_track(tmp_path)
+        client, index = self._client_with_track(
+            tmp_path, track, _mock_engine, _mock_queue
+        )
+        row = index.get_track_by_path(mp3)
+        assert row is not None
+        mp3.unlink()
+
+        resp = client.patch(
+            f"/api/v1/tracks/{row.id}/artist", json={"artist": "New Guy"}
+        )
+
+        assert resp.status_code == 200
+        assert not mp3.exists()
+        updated = index.get_track_by_id(row.id)
+        assert updated is not None
+        assert updated.artist == "New Guy"
         index.close()
 
     def test_defers_file_write_when_track_is_playing(

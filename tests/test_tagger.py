@@ -1991,6 +1991,46 @@ class TestReadTrackMetadataFromFile:
         assert tm.artist == ""
 
 
+class TestReadDiscNumber:
+    """KAMP-837: the hint reader carries the file's disc number (0 = none)."""
+
+    def test_mp3_tpos(self, tmp_path: Path) -> None:
+        mp3 = tmp_path / "t.mp3"
+        mp3.write_bytes(b"\xff\xfb" * 64)
+        tags = id3.ID3()
+        tags.add(id3.TPOS(encoding=3, text=["2/3"]))
+        tags.save(str(mp3))
+        assert read_track_metadata_from_file(mp3).disc_number == 2
+
+    def test_mp3_without_tpos_is_unknown(self, tmp_path: Path) -> None:
+        mp3 = tmp_path / "t.mp3"
+        mp3.write_bytes(b"\xff\xfb" * 64)
+        id3.ID3().save(str(mp3))
+        assert read_track_metadata_from_file(mp3).disc_number == 0
+
+    @pytest.mark.parametrize(
+        ("name", "target", "tags"),
+        [
+            ("t.m4a", "kamp_daemon.tagger.mutagen.mp4.MP4", {"disk": [(2, 2)]}),
+            ("t.flac", "kamp_daemon.tagger.mutagen.flac.FLAC", {"DISCNUMBER": ["2"]}),
+            (
+                "t.ogg",
+                "kamp_daemon.tagger.mutagen.oggvorbis.OggVorbis",
+                {"DISCNUMBER": ["2/2"]},
+            ),
+        ],
+    )
+    def test_other_formats(
+        self, tmp_path: Path, name: str, target: str, tags: dict[str, Any]
+    ) -> None:
+        f = tmp_path / name
+        f.write_bytes(b"\x00" * 32)
+        audio = MagicMock()
+        audio.tags = tags
+        with patch(target, return_value=audio):
+            assert read_track_metadata_from_file(f).disc_number == 2
+
+
 # ---------------------------------------------------------------------------
 # write_tags_from_track_metadata
 # ---------------------------------------------------------------------------

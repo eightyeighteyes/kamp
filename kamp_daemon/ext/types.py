@@ -33,6 +33,13 @@ class TrackMetadata:
     )
     genre: str = ""
     label: str = ""
+    # KAMP-837: appended last and defaulted, so positional construction of
+    # the fields above keeps working. 0 / "" means unknown, and the host then
+    # leaves that field in the file as it is (it never forces disc 1).
+    disc_number: int = 0
+    total_discs: int = 0
+    total_tracks: int = 0  # tracks on this track's disc (the medium)
+    original_date: str = ""  # first release of the release group
 
 
 @dataclass

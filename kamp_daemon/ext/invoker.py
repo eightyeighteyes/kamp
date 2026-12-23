@@ -63,6 +63,9 @@ def _track_to_metadata(track: Track) -> TrackMetadata:
         album_artist=track.album_artist,
         release_date=track.release_date,
         track_number=track.track_number,
+        # KAMP-837. The scanner stores a missing disc as 1, so an extension
+        # sees 1 here, never the 0 ("unknown") a pipeline hint can carry.
+        disc_number=track.disc_number,
         mbid=track.mb_recording_id,
         release_mbid=track.mb_release_id,
         # release_group_mbid is not stored in the library index; extensions

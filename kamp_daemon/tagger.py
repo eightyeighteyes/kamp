@@ -208,9 +208,16 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
     album_artist = ""
     release_date = ""
     track_number = 0
+    # KAMP-837: the disc the file says it is on (0 = none). The matcher keys
+    # on (disc, track), so a disc-2 file never takes disc 1's metadata.
+    disc_number = 0
     genre = ""
     label = ""
     suffix = path.suffix.lower()
+
+    def _number(value: object) -> int:
+        head = str(value).split("/")[0].strip()
+        return int(head) if head.isdigit() else 0
 
     try:
         if suffix == ".mp3":
@@ -224,6 +231,9 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
             if trck:
                 parts = str(trck).split("/")
                 track_number = int(parts[0]) if parts[0].isdigit() else 0
+            tpos = tags.get("TPOS")
+            if tpos:
+                disc_number = _number(tpos)
             genre = str(tags.get("TCON")) if tags.get("TCON") else ""
             label = str(tags.get("TPUB")) if tags.get("TPUB") else ""
         elif suffix == ".m4a":
@@ -247,6 +257,9 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                 trkn_v = t.get("trkn")
                 if trkn_v:
                     track_number = trkn_v[0][0]  # type: ignore[index]
+                disk_v = t.get("disk")
+                if disk_v:
+                    disc_number = int(disk_v[0][0] or 0)  # type: ignore[index]
                 gen_v = t.get("\xa9gen")
                 genre = str(gen_v[0]) if gen_v else ""
                 lbl_v = t.get("----:com.apple.iTunes:LABEL")
@@ -275,6 +288,9 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                 if trck_v2:
                     t_s = trck_v2[0].split("/")[0]
                     track_number = int(t_s) if t_s.isdigit() else 0
+                disc_v2 = tf.get("DISCNUMBER")
+                if disc_v2:
+                    disc_number = _number(disc_v2[0])
                 gen_v2 = tf.get("GENRE")
                 genre = gen_v2[0] if gen_v2 else ""
                 lbl_v2 = tf.get("LABEL") or tf.get("ORGANIZATION")
@@ -297,6 +313,9 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                 if trck_v3:
                     t_s3 = trck_v3[0].split("/")[0]
                     track_number = int(t_s3) if t_s3.isdigit() else 0
+                disc_v3 = to.get("DISCNUMBER")
+                if disc_v3:
+                    disc_number = _number(disc_v3[0])
                 gen_v3 = to.get("GENRE")
                 genre = gen_v3[0] if gen_v3 else ""
                 lbl_v3 = to.get("LABEL") or to.get("ORGANIZATION")
@@ -318,6 +337,7 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
         mbid="",
         genre=genre,
         label=label,
+        disc_number=disc_number,
     )
 
 

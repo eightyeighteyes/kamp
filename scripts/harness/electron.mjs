@@ -171,6 +171,59 @@ export function readHandoff(env = process.env, { platform = process.platform } =
   return h
 }
 
+// ------------------------------------------------------------------ ownership proof
+
+const readToken = (h) => readFileSync(h.token_file, 'utf8').trim()
+
+/**
+ * Prove the listener on 47483 is the daemon Python started: the scratch
+ * token gets exactly 200, and no token gets exactly 401. The user's real
+ * daemon answers the scratch token with 401; a catch-all stand-in answers
+ * both with 200. Anything else (5xx, a redirect, a timeout, no listener)
+ * fails closed.
+ *
+ * What this does and does not promise: Python refused before starting
+ * anything if 47483 already had a listener (a TCP connect, no HTTP). If the
+ * user's Kamp grabbed the port since, these two requests reach it; it sees a
+ * scratch token it rejects and a tokenless request, never a real credential,
+ * and the harness refuses.
+ *
+ * `_port` is a test seam only (a stand-in on a free port). It is a function
+ * parameter, never read from env or argv, so no driver can point the proof
+ * somewhere else.
+ */
+export async function proveHarnessDaemon(
+  handoff,
+  { fetchImpl = fetch, _port = DEFAULT_PORT, timeoutMs = 5000, pidAlive: alive = pidAlive } = {}
+) {
+  if (!alive(handoff.daemon_pid)) {
+    throw new HarnessRefused(`the harness daemon (pid ${handoff.daemon_pid}) is not running`)
+  }
+  const url = `http://127.0.0.1:${_port}/api/v1/player/state`
+  const status = async (headers) => {
+    try {
+      const r = await fetchImpl(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
+      await r.body?.cancel()
+      return r.status
+    } catch (e) {
+      return `no answer (${e.name}: ${e.message})`
+    }
+  }
+  const withToken = await status({ 'X-Kamp-Token': readToken(handoff) })
+  if (withToken !== 200) {
+    throw new HarnessRefused(
+      `port ${_port} answered the scratch token with ${withToken}, not 200: it is not the harness daemon` +
+        ' (your own Kamp answers 401)'
+    )
+  }
+  const without = await status({})
+  if (without !== 401) {
+    throw new HarnessRefused(
+      `port ${_port} answered a request without a token with ${without}, not 401: not a token-checking Kamp daemon`
+    )
+  }
+}
+
 // ------------------------------------------------------------------ entry point
 
 /**

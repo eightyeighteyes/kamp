@@ -11,12 +11,14 @@ import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 
 import {
   DEFAULT_PORT,
   EXIT,
   HarnessRefused,
   electronArgs,
+  proveHarnessDaemon,
   readHandoff,
   scrubEnv,
   withKamp
@@ -177,6 +179,88 @@ for (const [name, edit] of Object.entries(REFUSALS)) {
     assert.equal(code, EXIT.refused)
   })
 }
+
+// ------------------------------------------------------------------ ownership proof
+
+/**
+ * A stand-in for whatever holds the port: `respond(hasToken)` returns a
+ * status, or 'hang' to never answer. Bound to a free port, never 47483.
+ */
+async function standIn(respond) {
+  const server = createServer((req, res) => {
+    const hasToken = req.headers['x-kamp-token'] === 'scratch-token'
+    const status = respond(hasToken, req)
+    if (status === 'hang') return
+    res.writeHead(status, status === 302 ? { Location: 'http://127.0.0.1:9/' } : {})
+    res.end('{}')
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  return {
+    port: server.address().port,
+    close: () => {
+      server.closeAllConnections()
+      return new Promise((r) => server.close(r))
+    }
+  }
+}
+
+async function prove(respond, extra = {}) {
+  const { handoff } = fixture()
+  const s = await standIn(respond)
+  try {
+    await proveHarnessDaemon(handoff, { _port: s.port, timeoutMs: 500, ...extra })
+    return 'accepted'
+  } catch (e) {
+    if (e instanceof HarnessRefused) return `refused: ${e.message}`
+    throw e
+  } finally {
+    await s.close()
+  }
+}
+
+test('a daemon that takes the scratch token and 401s without it is accepted', async () => {
+  // The control for every refusal below: this is the real daemon's shape.
+  assert.equal(await prove((hasToken) => (hasToken ? 200 : 401)), 'accepted')
+})
+
+test('a listener that rejects the scratch token is refused (the user’s own Kamp)', async () => {
+  assert.match(await prove(() => 401), /^refused/)
+})
+
+test('a catch-all that answers 200 without a token is refused', async () => {
+  assert.match(await prove(() => 200), /^refused/)
+})
+
+for (const status of [500, 302]) {
+  test(`a listener answering ${status} is refused`, async () => {
+    assert.match(await prove(() => status), /^refused/)
+  })
+}
+
+test('a listener that never answers is refused after the timeout', async () => {
+  assert.match(await prove(() => 'hang'), /^refused/)
+})
+
+test('nothing listening is refused', async () => {
+  const { handoff } = fixture()
+  const s = await standIn(() => 200)
+  const port = s.port
+  await s.close() // now nothing listens there
+  await assert.rejects(proveHarnessDaemon(handoff, { _port: port, timeoutMs: 500 }), HarnessRefused)
+})
+
+test('the proof is refused when the daemon pid has died since the handoff', async () => {
+  let asked = 0
+  const verdict = await prove(
+    (hasToken) => {
+      asked++
+      return hasToken ? 200 : 401
+    },
+    { pidAlive: () => false }
+  )
+  assert.match(verdict, /^refused/)
+  assert.equal(asked, 0, 'no request is sent for a dead daemon')
+})
 
 test('path checks see through symlinks and case on case-insensitive platforms', () => {
   // The scratch path spelt in upper case is the same directory on APFS/NTFS.

@@ -407,8 +407,11 @@ connect to the cache port only (musicbrainzngs uses urllib, so a requests
 patch alone constrains nothing, and the user's Kamp is on loopback 47483),
 and refuses `requests` with a `ConnectionError` subclass, so the Cover Art
 Archive fails the non-fatal way. Before any Kamp code it self-tests urllib
-and requests against `bandcamp.com` and a probe port the parent listens on
-(never 47483), and exits 70 if either gets through.
+and requests against a TEST-NET literal (`192.0.2.1`, never routed) and a
+probe port the parent listens on (never 47483), and exits 70 if either gets
+through. The guard code lives in `scripts/harness/netguard.py`
+(standard library only), which `sitecustomize`, this child, Re-check's
+child and the beets child all load by path.
 
 ### Controls
 
@@ -546,6 +549,114 @@ read:
 
 Output: `report/recheck.json` and `recheck.md`, the before/after metrics
 per library, the units by outcome, and what Re-check would not guess.
+
+### beets comparison: `--beets-python` (KAMP-854)
+
+[beets](https://beets.io) is a mature library tagger with no GUI, so it can
+run unattended where Picard can't. With `--beets-python` a run also runs
+`beet import` (musicbrainz plugin, quiet, autotag on, `copy` and `write`)
+on its own stamped copies of every album, and reports it next to Kamp.
+
+**Install (the user, once).** beets is not a Kamp dependency and the harness
+never installs it. It lives in its own venv outside the repo (a venv inside
+the repo or production is refused, exit 3), pinned to 2.15.0, from PyPI
+wheels only, so no setup code runs:
+
+```bash
+python3.13 -m venv ~/.cache/kamp-tagcompare/beets-2.15.0/venv
+~/.cache/kamp-tagcompare/beets-2.15.0/venv/bin/python -m pip install \
+    --isolated --only-binary=:all: beets==2.15.0
+~/.cache/kamp-tagcompare/beets-2.15.0/venv/bin/python -m pip check
+```
+
+```bash
+# Offline, before the cache has beets' requests: the control pass only.
+.venv/bin/python -m scripts.harness.tagcompare run --offline \
+    --beets-python ~/.cache/kamp-tagcompare/beets-2.15.0/venv/bin/python \
+    --beets-controls-only
+
+# Online, once: fills the cache with beets' JSON requests as well (about
+# 820 more for the full fixture, with heavy inc= lists), under your
+# --user-agent. beets' own User-Agent only ever reaches the loopback cache.
+.venv/bin/python -m scripts.harness.tagcompare run \
+    --user-agent 'kamp-tagcompare/1 ( you@example.com )' \
+    --beets-python ~/.cache/kamp-tagcompare/beets-2.15.0/venv/bin/python
+```
+
+`KAMP_BEETS_PYTHON` works in place of `--beets-python`. A missing
+interpreter is a usage error (exit 2) that prints the install commands.
+
+Two passes, one after the other, each in `run/beets/<pass>/` (`in/`,
+`library/`, `beetsdir/config.yaml`, `home/`, `tmp/`, `probe.jsonl`,
+`beets-child.log`):
+
+- **controls**: the eight controls rebuilt as silent real MP3s
+  (`reader.write_silent_mp3`: beets reads through `mutagen.File`, which
+  refuses the fake MP3s, and compares track lengths), stamped with the same
+  ids, against **their own** stand-in and a scratch cache. Their MBIDs are
+  fake: they must never reach your cache or musicbrainz.org.
+- **real**: the fixture's albums, copied from the stamped working copies
+  before Kamp moves them, through the run's cache server. beets asks for
+  `fmt=json`, so none of its requests are in a cache Kamp's XML filled:
+  offline, the first miss stops the pass (and fails the run), which is why
+  `--beets-controls-only` exists.
+
+The config is JSON written as `config.yaml` (JSON is YAML): every path in
+the pass dir, `musicbrainz.host` = the cache, `threaded: no`,
+`per_disc_numbering: yes`, `quiet_fallback: asis`, `duplicate_action:
+keep`, plugins `musicbrainz` and `kampprobe` (copied into the pass dir).
+`-C` is never used: with `write: yes` it would rewrite the input tags.
+
+**The beets child guards itself.** It runs under `python -I -u` in the beets
+venv, where there is no Kamp, no keyring and no `sitecustomize`. It loads
+`netguard.py` by path and installs layer 1 (no non-loopback connect, no
+DNS) and layer 2 (the cache port only, host checked too) plus the requests
+guard, self-tests against TEST-NET and the parent's probe, writes
+`markers/beets-loaded.<pid>`, then refuses any beets but 2.15.0
+(`--beets-any-version` overrides). Its environment has a scratch
+HOME/XDG/TMPDIR/BEETSDIR, the dead proxy, and no PYTHON*, PIP_*, NETRC or
+KAMP_* variables.
+
+Each pass must show: the marker, no probe connection, exit 0, not stopped
+by a miss or an upstream failure (the first 5xx stops it: beets retries six
+times), at least one request (`beets made no MusicBrainz request`
+otherwise), every request `fmt=json` on a `/ws/2` path, a probe record for
+every album, and byte-identical input copies. The controls' upstream must
+never see beets' identity, and `~/.config/beets`, `~/Library/Application
+Support/beets` and `~/Library/Caches/beets` must be as they were.
+
+Each control must come out with **no** differing field and an `applied`
+outcome (`control_albums.BEETS_FIELDS`, each with its reason): every control
+carries its release MBID, so beets looks it up, gets a strong
+recommendation, and applies the release over the damage, including the two
+damages Kamp keeps on purpose (the 2:2 artist tie, and the Bandcamp year).
+**These expectations are hypotheses until the local e2e has run**: fix them
+with a written reason, never loosen one silently.
+
+Output, only when the real pass ran (without `--beets-python` every file is
+byte-identical to before): `beets_albums.csv` and `beets_tracks.csv` (the
+Kamp columns plus `beets`; classes still say `kamp_differs` for a beets row,
+the subject is only named in the call), `kamp_vs_beets.csv` (per album and
+field: both values, both classes, `same`, beets' outcome), and a `beets`
+section in `summary.json`/`summary.md` (per-state metrics, field classes,
+outcomes like `applied (strong)` or `as-is (medium)`, Kamp = beets counts,
+and per album the recommendation, distance, chosen release, reference
+release and top candidates with penalty names). `run.json` has each pass's
+exit code, request and probe-record counts, and beets' library counts.
+
+Positive controls, in CI against a fake runner: a config without the
+musicbrainz plugin (`--beets-config-mutant no-musicbrainz`) fails `beets
+made no MusicBrainz request` and every control; a stampless reader loses
+all four files of every control. The real child's guard runs in CI too, on
+Kamp's interpreter: guarded it fails only at `import beets`; with its port
+guard off it reaches the probe and exits 70. With the venv installed,
+`KAMP_BEETS_PYTHON=<venv python> pytest -m harness --no-cov
+tests/test_harness_tagcompare_beets.py` runs the controls through real beets.
+
+Limits: the stand-in's JSON follows beets 2.15.0's public source, and only
+the local e2e proves beets accepts it; re-check it on a beets bump. The
+probe plugin's attribute names are from the same source and unverified
+until then. Not on Windows yet.
 
 ### Picard spike (user, GUI session)
 

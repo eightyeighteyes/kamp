@@ -226,6 +226,11 @@ def main() -> None:
         help="Extension package name whose writes should be reverted.",
     )
 
+    # recheck subcommand (KAMP-838); options live beside the logic.
+    from .recheck_cli import add_parser as _add_recheck_parser
+
+    _add_recheck_parser(subparsers)
+
     # config subcommand
     config_parser = subparsers.add_parser(
         "config",
@@ -293,6 +298,13 @@ def main() -> None:
     if command == "logout":
         _cmd_logout()
         return
+
+    # Re-check is local only: dispatched before the MusicBrainz agent is set,
+    # and it opens its own DB connection.
+    if command == "recheck":
+        from .recheck_cli import main as _recheck_main
+
+        sys.exit(_recheck_main(args))
 
     if command == "test-notify":
         _cmd_test_notify(getattr(args, "type"))

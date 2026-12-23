@@ -40,8 +40,20 @@ jobs:
       - name: Type-check harness
         run: poetry run mypy scripts/harness/
 
+      - name: Collect only (timed)
+        run: |
+          start=$(date +%s)
+          poetry run pytest --collect-only -q --no-cov | tail -3
+          end=$(date +%s)
+          echo "collect-only seconds: $((end - start))"
+
       - name: Run tests
-        run: poetry run pytest
+        run: poetry run pytest --durations=50 --durations-min=1
+
+      # Measurement only: the Windows job runs without coverage, so this is
+      # the like-for-like Linux comparison.
+      - name: Run tests (no-cov, measurement)
+        run: poetry run pytest --no-cov --durations=50 --durations-min=1
 
   python-windows:
     runs-on: windows-latest
@@ -65,8 +77,13 @@ jobs:
       # POSIX-only paths (SIGUSR1/SIGUSR2 handlers, st_mode chmod) are skipif'd
       # on Windows and would otherwise pull total coverage below the 95%
       # threshold for reasons unrelated to regressions.
+      - name: Collect only (timed)
+        run: |
+          $t = Measure-Command { poetry run pytest --collect-only -q --no-cov | Select-Object -Last 3 | Out-Host }
+          Write-Host ("collect-only seconds: " + $t.TotalSeconds)
+
       - name: Run tests (no-cov)
-        run: poetry run pytest --no-cov
+        run: poetry run pytest --no-cov --durations=50 --durations-min=1
 
   sandbox-macos:
     runs-on: macos-latest

@@ -192,6 +192,12 @@ When the goal is a runtime property (memory released, latency reduced), write a 
 - **Since KAMP-749, `_helper_path is not None` no longer means the helper runs — branch on `_use_helper()`.** The presence of the binary and its usability are now two different facts: `_helper_unusable` latches the first time it cannot exec or is SIGKILLed, which was *every* released build before KAMP-753 and remains the fallback whenever the profile stops being honoured. Any new code that gates on `_helper_path` directly will claim the Data Protection Keychain while the credential actually goes to the Login Keychain — the precise misattribution KAMP-743 exists to prevent, reintroduced. This bit `backend_state()` on the 743/749 merge: it read `_helper_path`, so `doctor-credentials` on the signed build reported `implementation: helper` while the helper was being killed on every call. Same failure shape as the KAMP-436 wrapper-setter lesson: two places encode one fact and only one got updated. Grep `_helper_path` whenever either flag changes.
 - `kamp_ui/resources/KampKeychainHelper.app/` (and the legacy bare `kamp-keychain-helper`) are build artifacts and are in `.gitignore` since KAMP-753. A CI build embeds the provisioning profile in the bundle, so never force-add it.
 
+## `PRAGMA synchronous` is explicit, with a test-only OFF override — KAMP-853
+
+- **"Production keeps FULL" used to be a build default.** `_make_conn` set no `synchronous`, and a macOS SQLite reports 1 (NORMAL) in WAL mode while a bare connection reports 2. It now sets `FULL` itself, so every connection says what it does. That is a (small) behaviour change on dev machines whose build defaulted to NORMAL.
+- **The one override is `KAMP_TEST_SQLITE_SYNCHRONOUS=OFF`, read in `_synchronous_mode()` per connection, literal `OFF` only.** Don't add a second spelling or a second reader; `tests/test_sqlite_synchronous.py` fails if another module names it.
+- **The conftest `sqlite3.connect` wrapper runs before `_make_conn`'s own pragma, so the explicit FULL wins** on a `LibraryIndex` and the wrapper only affects bare connections. A test that reads raw db/-wal bytes takes `@pytest.mark.sqlite_synchronous_full`.
+
 ## Erasing a value from SQLite: `secure_delete`, `DROP TABLE` and the WAL — KAMP-748
 
 NULLing or deleting a column unlinks a value; it does not erase it. Everything here was measured on SQLite 3.51.0 (dev venv and `/usr/lib/libsqlite3.dylib` agree, so the PyInstaller bundle is not a separate case — it links the system dylib, confirmed with `otool -L` on `_sqlite3.…so`).

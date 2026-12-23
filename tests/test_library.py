@@ -192,6 +192,8 @@ def _add_album_with_track(
 
 
 class TestLibraryIndex:
+    # Pins the journal pragma itself, so it runs at production's synchronous mode.
+    @pytest.mark.sqlite_synchronous_full
     def test_wal_journal_mode_enabled(self, tmp_path: Path) -> None:
         index = LibraryIndex(tmp_path / "library.db")
         # _conn is the current thread's connection; WAL is set on every new conn.
@@ -6126,6 +6128,8 @@ class TestSessionManagement:
         index.clear_session("bandcamp")  # must not raise
         index.close()
 
+    # Reads the raw -wal file size, so it runs at production's synchronous mode.
+    @pytest.mark.sqlite_synchronous_full
     def test_clear_session_truncates_wal(
         self, tmp_path: Path, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -10895,6 +10899,9 @@ class TestDownloadQueueStateMachine:
         assert self._states(index) == [("a", "downloading")]
         index.close()
 
+    # A reopen test: kept at production's synchronous mode for the ticket's rule
+    # that durability-flavoured tests are never weakened (it passes under OFF).
+    @pytest.mark.sqlite_synchronous_full
     def test_persistence_survives_reopen(self, tmp_path: Path) -> None:
         db_path = tmp_path / "library.db"
         index = LibraryIndex(db_path)

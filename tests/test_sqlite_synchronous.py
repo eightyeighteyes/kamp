@@ -96,6 +96,29 @@ def test_override_is_set_for_spawned_workers() -> None:
     assert os.environ.get(_ENV) == "OFF"
 
 
+@pytest.mark.sqlite_synchronous_full
+def test_marked_tests_run_at_production_synchronous_mode(tmp_path: Path) -> None:
+    """The pin used by the raw-byte tests really restores FULL for LibraryIndex."""
+    assert _ENV not in os.environ
+    index = LibraryIndex(tmp_path / "library.db")
+    try:
+        assert _synchronous(index._conn) == _FULL
+    finally:
+        index.close()
+
+
+def test_override_is_named_only_in_the_library_module() -> None:
+    """Production reads the switch in exactly one place, and nothing sets it."""
+    root = Path(__file__).resolve().parent.parent
+    hits = [
+        p.relative_to(root).as_posix()
+        for package in ("kamp_core", "kamp_daemon")
+        for p in (root / package).rglob("*.py")
+        if _ENV in p.read_text(encoding="utf-8")
+    ]
+    assert hits == ["kamp_core/library.py"]
+
+
 def test_raw_test_connections_are_also_synchronous_off(tmp_path: Path) -> None:
     """Old-schema fixtures use bare sqlite3.connect; conftest covers them too."""
     conn = sqlite3.connect(str(tmp_path / "raw.db"))

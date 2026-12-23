@@ -90,6 +90,33 @@ class CredentialStorageError(RuntimeError):
         )
 
 
+#: Test-suite-only switch (KAMP-853). ``tests/conftest.py`` sets it to ``OFF`` so
+#: the suite stops paying an fsync per commit (~20 ms each on Windows CI).
+#: Production never sets it.
+_TEST_SYNCHRONOUS_ENV = "KAMP_TEST_SQLITE_SYNCHRONOUS"
+_synchronous_override_logged = False
+
+
+def _synchronous_mode() -> str:
+    """The ``PRAGMA synchronous`` value for a new library connection.
+
+    FULL unless the test override is exactly ``OFF``. Anything else (a typo,
+    ``NORMAL``, ``0``) is ignored on purpose: a mistyped variable must never
+    quietly weaken production durability. Read at call time, not import, so a
+    spawn worker or a test that clears it sees the change.
+    """
+    global _synchronous_override_logged
+    if os.environ.get(_TEST_SYNCHRONOUS_ENV) != "OFF":
+        return "FULL"
+    if not _synchronous_override_logged:
+        _synchronous_override_logged = True
+        logger.warning(
+            "%s=OFF: SQLite fsync is disabled (test-only; never set in production)",
+            _TEST_SYNCHRONOUS_ENV,
+        )
+    return "OFF"
+
+
 def _allow_plaintext_credentials() -> bool:
     """True only when the escape hatch is set to exactly ``"1"``.
 
@@ -1550,6 +1577,10 @@ class LibraryIndex:
         # migration, not from `clear_session`: a narrowly scoped pragma would
         # not have prevented it, and will not prevent the next one.
         conn.execute("PRAGMA secure_delete=ON")
+        # Explicit, not SQLite's build default: that default is NORMAL or FULL
+        # depending on how the platform's SQLite was compiled, so "production
+        # keeps FULL" was never actually stated anywhere (KAMP-853).
+        conn.execute(f"PRAGMA synchronous={_synchronous_mode()}")
         return conn
 
     @property

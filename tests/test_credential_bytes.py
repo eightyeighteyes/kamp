@@ -50,6 +50,10 @@ from pytest_mock import MockerFixture
 
 from kamp_core.library import LibraryIndex
 
+# Every test here inspects raw db / -wal bytes, so the whole module runs at
+# production's synchronous mode rather than the suite's OFF (KAMP-853).
+pytestmark = pytest.mark.sqlite_synchronous_full
+
 #: High-entropy marker. Searched as raw bytes, so it must not collide with
 #: anything SQLite or the schema writes, and must not look like a real cookie
 #: name -- matching on key names like "identity" or "cookies" is unreliable

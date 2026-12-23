@@ -7,15 +7,72 @@ audio containers for tag round trips.
 
 from __future__ import annotations
 
+import os
 import shutil
+import sqlite3
 import struct
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 import keyring
 import keyring.errors
 import pytest
 from keyring.backend import KeyringBackend
+
+_SYNC_ENV = "KAMP_TEST_SQLITE_SYNCHRONOUS"
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Turn SQLite fsync off for the whole suite (KAMP-853).
+
+    ``synchronous`` only affects power-loss durability, which no test exercises,
+    and Windows CI paid ~20 ms per commit for it (python-windows test step
+    ~700 s -> ~200 s in the KAMP-829 spike). It is an environment variable, set
+    here rather than in a fixture, for two reasons: spawn workers inherit
+    ``os.environ`` but not a monkeypatched function, and a session fixture
+    cannot use ``monkeypatch``. ``LibraryIndex._make_conn`` reads it per
+    connection and honours only the literal ``OFF``.
+    """
+    config.addinivalue_line(
+        "markers",
+        "sqlite_synchronous_full: keep SQLite at synchronous=FULL for this test "
+        "(it inspects raw db/-wal bytes or the pragma itself)",
+    )
+    os.environ[_SYNC_ENV] = "OFF"
+
+
+@pytest.fixture(autouse=True)
+def sqlite_synchronous_off(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Give the ~70 bare ``sqlite3.connect`` calls in the suite OFF too.
+
+    The env override only reaches ``LibraryIndex``. Old-schema fixtures in
+    test_library.py open raw connections and commit, and would still fsync.
+    Tests marked ``sqlite_synchronous_full`` get neither the wrapper nor the
+    env var, so they see exactly what production sees.
+    """
+    if request.node.get_closest_marker("sqlite_synchronous_full"):
+        monkeypatch.delenv(_SYNC_ENV, raising=False)
+        yield
+        return
+
+    real_connect = sqlite3.connect
+
+    def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)
+        # Best effort and silent: the wrapper must stay transparent. A database
+        # SQLite refuses to open (a read-only copy of a WAL file, say) fails on
+        # its first statement, and a test that expects that failure to land on
+        # *its* statement must still see it there.
+        try:
+            conn.execute("PRAGMA synchronous=OFF")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    yield
 
 
 class MemoryKeyring(KeyringBackend):

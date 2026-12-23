@@ -18,6 +18,7 @@ import {
   DEFAULT_PORT,
   EXIT,
   HarnessRefused,
+  isKampPage,
   check,
   connectCdp,
   electronArgs,
@@ -415,6 +416,39 @@ test('connectCdp refuses when no page is this tree’s renderer', async () => {
     }),
     HarnessRefused
   )
+})
+
+// Chromium reports file URLs percent-encoded, and on Windows a host-less
+// `file:///elsewhere/...` is not a valid file URL at all (fileURLToPath throws).
+// These URLs are written out by hand so no test depends on the runner's temp dir.
+const PAGE = 'out/renderer/index.html'
+
+test('isKampPage accepts a percent-encoded ~ and spaces in the tree path', () => {
+  assert.equal(isKampPage(`file:///tmp/RUNNER%7E1/my%20tree/kamp_ui/${PAGE}`, '/tmp/RUNNER~1/my tree/kamp_ui', 'linux'), true)
+})
+
+test('isKampPage ignores the hash and query', () => {
+  assert.equal(isKampPage(`file:///tmp/kamp_ui/${PAGE}#/library`, '/tmp/kamp_ui', 'linux'), true)
+  assert.equal(isKampPage(`file:///tmp/kamp_ui/${PAGE}?x=1#/a`, '/tmp/kamp_ui', 'linux'), true)
+})
+
+test('isKampPage folds case on case-insensitive platforms only', () => {
+  assert.equal(isKampPage(`file:///TMP/Kamp_UI/${PAGE}`, '/tmp/kamp_ui', 'darwin'), true)
+  assert.equal(isKampPage(`file:///TMP/Kamp_UI/${PAGE}`, '/tmp/kamp_ui', 'linux'), false)
+})
+
+test('isKampPage refuses devtools, another app, another tree and malformed URLs', () => {
+  const ui = '/tmp/kamp_ui'
+  assert.equal(isKampPage('devtools://devtools/bundled/inspector.html', ui, 'linux'), false)
+  assert.equal(isKampPage(`file:///elsewhere/${PAGE}`, ui, 'linux'), false)
+  assert.equal(isKampPage(`file:///tmp/other_ui/${PAGE}`, ui, 'linux'), false)
+  assert.equal(isKampPage('not a url', ui, 'linux'), false)
+})
+
+test('isKampPage refuses a host-less file URL on win32 instead of throwing', () => {
+  // fileURLToPath rejects it there; the throw used to escape Array.find in
+  // connectCdp and hide the real page listed after it.
+  assert.equal(isKampPage(`file:///elsewhere/${PAGE}`, 'C:\\tree\\kamp_ui', 'win32'), false)
 })
 
 test('evaluate returns values and throws on a page exception', async () => {

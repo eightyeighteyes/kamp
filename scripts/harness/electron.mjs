@@ -255,8 +255,18 @@ export function isKampPage(url, uiDir, platform = process.platform) {
   if (u.protocol !== 'file:') return false
   u.hash = ''
   u.search = ''
+  let path
+  try {
+    // Decodes %7E / %20. `windows` follows *platform*, not the host, so the
+    // Windows rules (a host-less file:///elsewhere/... is invalid) are testable
+    // anywhere. An invalid URL must mean "not Kamp", never a throw: connectCdp
+    // runs this inside Array.find, and a throw hid the real page behind it.
+    path = fileURLToPath(u, { windows: platform === 'win32' })
+  } catch {
+    return false
+  }
   const expected = canonical(join(uiDir, 'out', 'renderer', 'index.html'), platform)
-  return canonical(fileURLToPath(u), platform) === expected
+  return canonical(path, platform) === expected
 }
 
 /**

@@ -321,8 +321,8 @@ real credential, and the harness refuses.
 default `~/Soulseek Downloads/__kamp-tag-test`) into a scratch dir, runs
 Kamp's real import pipeline on the copy, works out what Picard's rules
 would tag each album as, and writes a per-field comparison. It is the
-measurement for the tag-normalisation epic (KAMP-833): KAMP-835 reruns it
-after its change.
+measurement for the tag-normalisation epic (KAMP-833). KAMP-835 measures
+its normaliser with the `--states original,transform` mode below.
 
 ```bash
 # Online, first run: fills the MusicBrainz cache. --user-agent is required
@@ -434,8 +434,58 @@ shows both fail the run.
 - `kamp_scan` comes from Kamp's index, which keeps no totals: those columns
   are empty there by design.
 - Not on Windows yet: the child e2e tests skip there.
-- Deferred: a `--transform` hook for KAMP-835, the release-score histogram for
-  KAMP-76, and recording real responses into the fixture.
+- Deferred: the release-score histogram for KAMP-76, and recording real
+  responses into the fixture.
+
+### Measuring a tag transform: `--states original,transform` (KAMP-835)
+
+```bash
+.venv/bin/python -m scripts.harness.tagcompare run \
+    --states original,transform \
+    --transform kamp_core.album_normalizer:harness_transform \
+    --production-library ~/Music/Kamp --production-watch ~/Music/Incoming
+```
+
+This mode measures a pure tag transform on the original files. It makes
+only the untouched `original/` copy, never starts the Kamp child and never
+opens the MusicBrainz cache, so it needs no network and no `--user-agent`.
+Nothing is written to any audio file: the `transform` state exists only in
+memory. Give both production paths, as above, and the production database
+is not read at all. The guard, the source hashing and the production
+identity check are the same as a full run's.
+
+`--transform module:function` names any callable `(tracks) -> (tracks,
+undecidable codes, patch labels "field/basis", exemption or "")`. The
+harness measures its effect by diffing the tracks, so it doesn't rely on
+the transform's own account of what changed. `--transform` without
+`--states original,transform` is a usage error (exit 2): the full run has no
+transform column yet.
+
+Six control albums go through the same copy and read path first and must
+come out exactly as listed. A mismatch fails the run (exit 1) with
+`HarnessCannotFail`:
+
+| control | damage | must give |
+|---|---|---|
+| untouched | none | no change |
+| no-numbers | track numbers stripped, names numbered | numbers and totals restored |
+| year | one track's year changed | that one date restored |
+| artist | one track's album artist changed | that one album artist restored |
+| unnumbered | numbers stripped, names unnumbered | `no_track_numbers`, no number guessed (totals become the file count) |
+| bandcamp | damaged like year and artist, one track stamped `KAMP_SALE_ITEM_ID` | exempt, no change |
+
+The tests also show that a transform which changes nothing, and one which
+changes everything, both fail the controls. Every album is transformed a
+second time: any change on the second pass fails the run (idempotence, the
+KAMP-836 loop guard).
+
+Output in `<scratch>/report/`: `transform.json` and `transform.md` (per
+state: albums split by a player, missing track numbers, albums with more
+than one year, Kamp key merges; albums by undecidable code; patches by
+field and basis; second-pass changes; the 20 most-changed album folders),
+`transform_albums.csv`, `transform_changes.csv` (every changed field, old
+and new) and `run.json`. Album keys are `NNN - <album folder>`, as in a
+full run.
 
 ### Picard spike (user, GUI session)
 

@@ -85,7 +85,9 @@ PatchValue = str | int | bool | None
 
 #: The winning class must cover at least this share of the album's known
 #: tracks (blanks included), so one tagged track never names eleven blank
-#: ones. Calibrated on the KAMP-834 fixture (see the KAMP-835 PR).
+#: ones. Kept at 0.5 after the KAMP-834 fixture run (132 albums): no album
+#: came within reach of it either way; the only no_dominant_value cases were
+#: disc-marker titles.
 DOMINANT_MIN_SHARE = 0.5
 #: A derived album artist must be the primary artist of more than this share
 #: of the tracks that name one; below it the album is "Various Artists".

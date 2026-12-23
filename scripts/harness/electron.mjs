@@ -1,0 +1,194 @@
+// KAMP-817: drive the real Kamp renderer over CDP, against a harness daemon.
+//
+// A renderer driver imports this module and is started by the Python side,
+// never by hand:
+//
+//   python -m scripts.harness electron -- node my_driver.mjs
+//
+// Python starts an IsolatedDaemon on 47483 (the renderer is hard-wired to it),
+// proves it is guarded, and writes a handoff file. This module refuses unless
+// the handoff is complete and the listener on 47483 answers like the daemon
+// Python started; then it launches `electron-vite preview` on a scratch
+// --user-data-dir with a free CDP port, and only drives the page once Chromium
+// has created `Local Storage` in that scratch profile.
+//
+// Plain ESM with no dependencies (Node 22+: global fetch and WebSocket).
+
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { dirname, basename, isAbsolute, join, relative, sep } from 'node:path'
+
+if (typeof WebSocket === 'undefined') {
+  throw new Error('scripts/harness/electron.mjs needs Node 22+ (global WebSocket)')
+}
+
+/** The port the renderer, preload, CSP and Electron main are hard-wired to. */
+export const DEFAULT_PORT = 47483
+
+/**
+ * Driver exit codes. Python maps 0/1 to check outcomes, 2 to a harness error
+ * and 3 to a refusal: neither of the last two is ever a FAIL, so a control
+ * can't "fail as expected" by crashing or by refusing to start.
+ */
+export const EXIT = Object.freeze({ pass: 0, fail: 1, error: 2, refused: 3 })
+
+/** Guards sitecustomize must report in the daemon's own marker (KAMP-815). */
+const REQUIRED_GUARDS = ['state_dir', 'keychain', 'keyring', 'network', 'playback']
+
+/** Handoff fields that must be absolute paths inside the scratch root. */
+const SCRATCH_PATHS = [
+  'state_dir',
+  'token_file',
+  'marker',
+  'user_data_dir',
+  'results_file',
+  'electron_pid_file',
+  'logs'
+]
+
+/** The harness refused to start: nothing was driven, and that is not a FAIL. */
+export class HarnessRefused extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'HarnessRefused'
+  }
+}
+
+// ------------------------------------------------------------------ env / args
+
+/**
+ * The environment for electron-vite and Electron. A VS Code terminal exports
+ * ELECTRON_RUN_AS_NODE, which turns Electron into plain Node (KAMP-786).
+ * electron-vite sets its own ELECTRON_* after this, so scrubbing is safe.
+ */
+export function scrubEnv(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(([k]) => !k.startsWith('ELECTRON_') && !k.startsWith('VSCODE_'))
+  )
+}
+
+/**
+ * electron-vite's argv. Everything after `--` reaches Electron. The scratch
+ * profile is the guard for the user's real localStorage; the keychain flags
+ * keep Chromium's "Kamp Safe Storage" lookup off the real keychain/keyring.
+ */
+export function electronArgs({ cdpPort, userDataDir, platform = process.platform }) {
+  const args = [
+    'preview',
+    '--skipBuild',
+    '--',
+    `--remote-debugging-port=${cdpPort}`,
+    `--user-data-dir=${userDataDir}`
+  ]
+  if (platform === 'darwin') args.push('--use-mock-keychain')
+  if (platform === 'linux') args.push('--password-store=basic')
+  return args
+}
+
+// ------------------------------------------------------------------ handoff
+
+/**
+ * A path in canonical form for comparison: symlinks resolved (macOS /tmp is
+ * /private/tmp) through the nearest existing ancestor, and case-folded where
+ * the file system is case-insensitive (APFS, NTFS), so `Kamp` and `kamp`
+ * can't slip past each other.
+ */
+function canonical(p, platform = process.platform) {
+  let head = p
+  const tail = []
+  while (!existsSync(head)) {
+    const parent = dirname(head)
+    if (parent === head) break
+    tail.unshift(basename(head))
+    head = parent
+  }
+  let out = existsSync(head) ? realpathSync.native(head) : head
+  if (tail.length) out = join(out, ...tail)
+  return platform === 'darwin' || platform === 'win32' ? out.toLowerCase() : out
+}
+
+/** True when *child* is *parent* or lies inside it (both canonical). */
+function within(child, parent) {
+  const rel = relative(parent, child)
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM' // exists, owned by someone else
+  }
+}
+
+/**
+ * Read and validate the handoff Python wrote. Makes no network call: every
+ * refusal here happens before anything is sent to 47483.
+ */
+export function readHandoff(env = process.env, { platform = process.platform } = {}) {
+  const refuse = (why) => {
+    throw new HarnessRefused(
+      `${why}. Start renderer drivers with \`python -m scripts.harness electron -- node <driver>\`` +
+        ' (see scripts/harness/README.md); never against a running Kamp.'
+    )
+  }
+  const file = env.KAMP_HARNESS_HANDOFF
+  if (!file) refuse('KAMP_HARNESS_HANDOFF is not set')
+  if (!existsSync(file)) refuse(`handoff ${file} does not exist`)
+  let h
+  try {
+    h = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (e) {
+    refuse(`handoff ${file} is not JSON (${e.message})`)
+  }
+  if (h.version !== 1) refuse(`handoff version ${h.version} is not 1`)
+  if (h.port !== DEFAULT_PORT) refuse(`handoff port ${h.port} is not ${DEFAULT_PORT}`)
+  for (const key of ['scratch', 'real_user_data_dir', 'ui_dir', ...SCRATCH_PATHS]) {
+    if (typeof h[key] !== 'string' || !isAbsolute(h[key])) refuse(`handoff ${key} is not an absolute path`)
+  }
+  const scratch = canonical(h.scratch, platform)
+  for (const key of SCRATCH_PATHS) {
+    if (!within(canonical(h[key], platform), scratch)) refuse(`handoff ${key} ${h[key]} is outside scratch ${h.scratch}`)
+  }
+  const ud = canonical(h.user_data_dir, platform)
+  const real = canonical(h.real_user_data_dir, platform)
+  if (within(ud, real) || within(real, ud)) {
+    refuse(`user_data_dir ${h.user_data_dir} overlaps the real Electron profile ${h.real_user_data_dir}`)
+  }
+  if (!Number.isInteger(h.daemon_pid) || h.daemon_pid <= 0) refuse('handoff daemon_pid is not a pid')
+  if (!existsSync(h.marker)) refuse(`no guard marker at ${h.marker}`)
+  let marker
+  try {
+    marker = JSON.parse(readFileSync(h.marker, 'utf8'))
+  } catch (e) {
+    refuse(`guard marker ${h.marker} is not JSON (${e.message})`)
+  }
+  if (marker.pid !== h.daemon_pid) refuse(`guard marker is for pid ${marker.pid}, not the daemon ${h.daemon_pid}`)
+  const missing = REQUIRED_GUARDS.filter((g) => !(marker.guards ?? []).includes(g))
+  if (missing.length) refuse(`daemon ${h.daemon_pid} lacks guards ${missing.join(', ')}`)
+  if (!pidAlive(h.daemon_pid)) refuse(`the harness daemon (pid ${h.daemon_pid}) is not running`)
+  if (!existsSync(h.token_file)) refuse(`no scratch token at ${h.token_file}`)
+  return h
+}
+
+// ------------------------------------------------------------------ entry point
+
+/**
+ * Run *fn(app)* against a freshly launched Kamp, then always close it.
+ *
+ * Never throws: a refusal exits 3 and any other error exits 2, after the
+ * app is closed, so neither can be mistaken for a check that FAILed.
+ * `opts` carries test seams (env, fetchImpl, exit, log) and launch options.
+ */
+export async function withKamp(fn, opts = {}) {
+  const { env = process.env, exit = (c) => process.exit(c), log = console.error } = opts
+  let code = null
+  try {
+    readHandoff(env, opts)
+    throw new Error('launch is not implemented yet')
+  } catch (e) {
+    code = e instanceof HarnessRefused ? EXIT.refused : EXIT.error
+    log(`${e instanceof HarnessRefused ? 'REFUSED' : 'HARNESS ERROR'}: ${e.message}`)
+  }
+  if (code !== null) exit(code)
+}

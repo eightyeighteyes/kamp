@@ -76,6 +76,25 @@ def sqlite_synchronous_off(
     yield
 
 
+@pytest.fixture
+def ticking_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[], float]:
+    """Make ``time.time()`` advance by one second per call, deterministically.
+
+    A test that needs event B stamped strictly after event A must not rely on
+    the wall clock: Windows' ``time.time()`` ticks every ~15.6 ms, and with
+    fsync off (KAMP-853) consecutive writes share a tick. Returns the clock so
+    a test can read the value of the next tick.
+    """
+    now = [1_000_000.0]
+
+    def tick() -> float:
+        now[0] += 1.0
+        return now[0]
+
+    monkeypatch.setattr("time.time", tick)
+    return tick
+
+
 class MemoryKeyring(KeyringBackend):
     """A keyring backend that round-trips, held in a dict for one test.
 

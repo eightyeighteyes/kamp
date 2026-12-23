@@ -8,7 +8,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import keyring.errors
@@ -5623,10 +5623,10 @@ class TestRecordTrackStarted:
         assert before <= track.last_played <= after
 
     def test_last_played_sort_reflects_record_track_started(
-        self, tmp_path: Path
+        self, tmp_path: Path, ticking_clock: Callable[[], float]
     ) -> None:
-        import time
-
+        # A sleep(0.01) between plays is shorter than Windows' 15.6 ms clock
+        # tick, so the two stamps could tie (KAMP-853); the clock ticks instead.
         index = LibraryIndex(tmp_path / "library.db")
         p1 = tmp_path / "a.mp3"
         p2 = tmp_path / "b.mp3"
@@ -5652,7 +5652,6 @@ class TestRecordTrackStarted:
             )
 
         index.record_track_started(p1)
-        time.sleep(0.01)
         index.record_track_started(p2)
 
         albums = index.albums(sort="last_played")
@@ -13253,7 +13252,10 @@ class TestPlaylists:
 
         assert result == fake_jpeg
 
-    def test_set_playlist_cover_bumps_updated_at(self, tmp_path: Path) -> None:
+    def test_set_playlist_cover_bumps_updated_at(
+        self, tmp_path: Path, ticking_clock: Callable[[], float]
+    ) -> None:
+        # Strict `>`: the wall clock ties on Windows' 15.6 ms tick (KAMP-853).
         index = LibraryIndex(tmp_path / "library.db")
         pl = index.create_playlist("Timestamp Test")
         original_updated_at = pl["updated_at"]

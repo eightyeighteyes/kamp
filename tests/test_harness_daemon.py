@@ -71,6 +71,8 @@ class FakeDaemon(IsolatedDaemon):
     """IsolatedDaemon with the real daemon swapped for the stand-in above."""
 
     def __init__(self, *args: Any, mode: str = "owner", guard: bool = True, **kw: Any):
+        # The stand-in never runs mpv, and CI runners have none for find_mpv().
+        kw.setdefault("mpv_bin", Path(sys.executable))
         super().__init__(*args, **kw)
         self.mode = mode
         self.guard = guard

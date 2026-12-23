@@ -16,10 +16,13 @@ else
   PY=(poetry run python)
 fi
 
-"${PY[@]}" -m black --check kamp_core/ kamp_daemon/ tests/
+"${PY[@]}" -m black --check kamp_core/ kamp_daemon/ tests/ scripts/harness/
 # --platform linux matches CI. mypy prunes sys.platform branches per target,
 # so a native run on Windows or macOS disagrees with CI (see CLAUDE.md).
 "${PY[@]}" -m mypy --platform linux kamp_daemon/ kamp_core/
+# A separate run: scripts/ is not a package, so mypy names this one `harness`
+# and must not see it in the same invocation as the kamp packages (KAMP-815).
+"${PY[@]}" -m mypy --platform linux scripts/harness/
 
 # Run UI checks only when kamp_ui files are staged — skips on Python-only commits.
 if git diff --cached --name-only | grep -q '^kamp_ui/'; then

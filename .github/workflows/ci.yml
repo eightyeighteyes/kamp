@@ -35,6 +35,11 @@ jobs:
       - name: Type-check
         run: poetry run mypy kamp_daemon/ kamp_core/
 
+      # Separate invocation: scripts/ has no __init__.py, so mypy names the
+      # package `harness` (KAMP-815).
+      - name: Type-check harness
+        run: poetry run mypy scripts/harness/
+
       - name: Run tests
         run: poetry run pytest
 
@@ -82,6 +87,13 @@ jobs:
 
       - name: Run macOS sandbox tests
         run: poetry run pytest tests/test_extension_sandbox_macos.py tests/test_extension_sandbox_common.py -v --no-cov
+
+      # The harness guard tests (KAMP-815). Only macOS can show the keychain
+      # block doing anything: on Linux macos_keychain never loads, so the
+      # darwin positive control (the module loads without the harness) runs
+      # here or nowhere. The e2e tests stay deselected (no mpv on runners).
+      - name: Run harness guard tests
+        run: poetry run pytest tests/test_harness_*.py -v --no-cov
 
   ui:
     runs-on: ubuntu-latest

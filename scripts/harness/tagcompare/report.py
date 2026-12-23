@@ -10,6 +10,8 @@ that comparison.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 from collections import Counter
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ from kamp_core.album_tags import (
     distinct_years,
     folder_merges,
     missing_track_numbers,
+    normalize_text,
     player_split_groups,
 )
 from kamp_core.tag_compare import (
@@ -52,6 +55,19 @@ class AlbumResult:
     rows: list[AlbumRow] = field(default_factory=list)
     lost: list[str] = field(default_factory=list)
     control: str = ""
+    #: KAMP-854, only when beets ran: its diff rows against the reference,
+    #: files it lost, its outcome and the probe's per-album detail.
+    beets_rows: list[AlbumRow] = field(default_factory=list)
+    beets_lost: list[str] = field(default_factory=list)
+    beets_outcome: str = ""
+    beets_detail: dict[str, Any] = field(default_factory=dict)
+
+
+#: Columns of the beets CSVs: the Kamp columns plus beets.
+BEETS_STATES: tuple[str, ...] = (*STATES, "beets")
+
+#: The beets report files (written only when beets ran).
+BEETS_FILES = ("beets_albums.csv", "beets_tracks.csv", "kamp_vs_beets.csv")
 
 
 def _state_metrics(albums: Sequence[AlbumResult], state: str) -> dict[str, Any]:
@@ -112,6 +128,125 @@ def build_summary(
     }
 
 
+def kamp_vs_beets_csv(albums: Sequence[AlbumResult]) -> str:
+    """One row per real album and field: Kamp's and beets' values and class.
+
+    ``same`` compares the album-level value summaries after Kamp's own
+    normalisation, so "agree" means the two taggers wrote the same thing,
+    whatever the reference says.
+    """
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(
+        ["album_key", "field", "kamp", "beets", "reference", "kamp_class"]
+        + ["beets_class", "same", "beets_outcome"]
+    )
+    for a in sorted((a for a in albums if not a.control), key=lambda a: a.key):
+        beets = {r.field: r for r in a.beets_rows}
+        for row in a.rows:
+            b = beets.get(row.field)
+            kamp_v = row.values.get("kamp", "")
+            beets_v = b.values.get("beets", "") if b else ""
+            writer.writerow(
+                [
+                    a.key,
+                    row.field,
+                    kamp_v,
+                    beets_v,
+                    row.values.get("reference", ""),
+                    row.cls,
+                    b.cls if b else "",
+                    (
+                        "yes"
+                        if normalize_text(kamp_v) == normalize_text(beets_v)
+                        else "no"
+                    ),
+                    a.beets_outcome,
+                ]
+            )
+    return out.getvalue()
+
+
+def beets_section(albums: Sequence[AlbumResult]) -> dict[str, Any]:
+    """summary.json's ``beets`` key: metrics, classes, outcomes, per album."""
+    real = [a for a in albums if not a.control]
+    same: dict[str, dict[str, int]] = {}
+    for a in real:
+        beets = {r.field: r for r in a.beets_rows}
+        for row in a.rows:
+            b = beets.get(row.field)
+            agree = b is not None and normalize_text(
+                row.values.get("kamp", "")
+            ) == normalize_text(b.values.get("beets", ""))
+            counts = same.setdefault(row.field, {"same": 0, "differ": 0})
+            counts["same" if agree else "differ"] += 1
+    return {
+        "state": _state_metrics(real, "beets"),
+        "field_classes": summarize(r for a in real for r in a.beets_rows),
+        "outcomes": dict(sorted(Counter(a.beets_outcome for a in real).items())),
+        "kamp_vs_beets": dict(sorted(same.items())),
+        "files_lost_after_beets": sorted(
+            f"{a.key}: {x}" for a in real for x in a.beets_lost
+        ),
+        "albums": [
+            {"album": a.key, "outcome": a.beets_outcome, **_rounded(a.beets_detail)}
+            for a in sorted(real, key=lambda a: a.key)
+        ],
+        "controls": sorted(f"{a.key}: {a.beets_outcome}" for a in albums if a.control),
+    }
+
+
+def _rounded(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """Distances to 4 places, so float noise can't break byte identity."""
+
+    def r(v: Any) -> Any:
+        return round(v, 4) if isinstance(v, float) else v
+
+    out = {k: r(v) for k, v in detail.items() if k != "candidates"}
+    out["candidates"] = [
+        {k: r(v) for k, v in c.items()} for c in detail.get("candidates", [])
+    ]
+    return out
+
+
+def _beets_markdown(section: Mapping[str, Any], kamp: Mapping[str, Any]) -> list[str]:
+    lines = [
+        "",
+        "## beets (KAMP-854)",
+        "",
+        "| metric | kamp | beets |",
+        "|---|---|---|",
+    ]
+    for metric in (
+        "albums_split_by_a_player",
+        "extra_player_groups",
+        "albums_missing_track_numbers",
+        "tracks_missing_track_numbers",
+        "albums_with_more_than_one_year",
+        "unreadable_tracks",
+    ):
+        lines.append(f"| {metric} | {kamp[metric]} | {section['state'][metric]} |")
+    lines += [
+        "",
+        "beets outcomes: "
+        + ", ".join(f"{k} {v}" for k, v in section["outcomes"].items()),
+        f"Files lost after beets: {len(section['files_lost_after_beets'])}.",
+        "",
+        "| field | kamp = beets | differ | "
+        + " | ".join(f"beets {c}" for c in CLASSES)
+        + " |",
+        "|---|---|---|" + "---|" * len(CLASSES),
+    ]
+    for name, counts in section["field_classes"].items():
+        kv = section["kamp_vs_beets"].get(name, {"same": 0, "differ": 0})
+        lines.append(
+            f"| {name} | {kv['same']} | {kv['differ']} | "
+            + " | ".join(str(counts[c]) for c in CLASSES)
+            + " |"
+        )
+    return lines
+
+
 def summary_markdown(summary: Mapping[str, Any]) -> str:
     lines = [
         "# Tag compare summary",
@@ -159,6 +294,8 @@ def summary_markdown(summary: Mapping[str, Any]) -> str:
         lines.append(
             f"| {name} | " + " | ".join(str(counts[c]) for c in CLASSES) + " |"
         )
+    if "beets" in summary:
+        lines += _beets_markdown(summary["beets"], states["kamp"])
     return "\n".join(lines) + "\n"
 
 
@@ -167,8 +304,15 @@ def write_report(
     albums: Sequence[AlbumResult],
     kamp_index_albums: int,
     run_info: Mapping[str, Any],
+    *,
+    beets: bool = False,
 ) -> dict[str, Any]:
-    """Write every report file into *out*; return the summary."""
+    """Write every report file into *out*; return the summary.
+
+    *beets* (KAMP-854) adds ``beets_albums.csv``, ``beets_tracks.csv``,
+    ``kamp_vs_beets.csv`` and a ``beets`` section in the summary. Without
+    it every file is exactly what it was before beets existed.
+    """
     out.mkdir(parents=True, exist_ok=True)
     real_rows = [r for a in albums if not a.control for r in a.rows]
     (out / "albums.csv").write_text(rows_to_csv(real_rows, STATES), encoding="utf-8")
@@ -180,6 +324,18 @@ def write_report(
         rows_to_csv(control_rows, STATES), encoding="utf-8"
     )
     summary = build_summary(albums, kamp_index_albums)
+    if beets:
+        beets_rows = [r for a in albums if not a.control for r in a.beets_rows]
+        (out / "beets_albums.csv").write_text(
+            rows_to_csv(beets_rows, BEETS_STATES), encoding="utf-8"
+        )
+        (out / "beets_tracks.csv").write_text(
+            track_rows_to_csv(beets_rows, BEETS_STATES), encoding="utf-8"
+        )
+        (out / "kamp_vs_beets.csv").write_text(
+            kamp_vs_beets_csv(albums), encoding="utf-8"
+        )
+        summary["beets"] = beets_section(albums)
     (out / "summary.json").write_text(
         json.dumps(summary, indent=1, sort_keys=True) + "\n", encoding="utf-8"
     )

@@ -32,7 +32,7 @@ from ..isolation import (
     ScratchLayout,
     port_in_use,
 )
-from . import control_albums, recheck_stage
+from . import beets_side, control_albums, recheck_stage
 from .fixture import (
     DEFAULT_SOURCE,
     FIXTURE_IDENTITY,
@@ -96,6 +96,17 @@ class RunOptions:
     #: The tree the import child runs (a pre-836 worktree for --recheck, so
     #: the library is still damaged); None means ``code_dir``.
     import_code_dir: Path | None = None
+    #: KAMP-854: the beets venv's interpreter; None runs no beets at all.
+    beets_python: Path | None = None
+    #: Tests inject a fake here (beets_side.Runner); None is the real child.
+    beets_runner: Any = None
+    #: A positive-control config mutant (beets_side.MUTANTS).
+    beets_mutant: str = ""
+    #: Only the control pass (an offline run whose cache has no beets
+    #: entries for the real albums yet).
+    beets_controls_only: bool = False
+    beets_any_version: bool = False
+    beets_timeout: float = 2 * 3600
 
 
 @dataclass
@@ -299,6 +310,73 @@ def _recheck(
     return summary
 
 
+def _beets_checks(
+    checks: _Checks,
+    results: list[AlbumResult],
+    control_by_key: dict[str, control_albums.ControlSpec],
+    real_keys: list[str],
+    id_owner: dict[str, str],
+    control_beets: beets_side.PassOutcome | None,
+    real_beets: beets_side.PassOutcome | None,
+    *,
+    expect_real: bool,
+    inputs_before: dict[str, dict[str, str]],
+    dirs_before: dict[str, bool],
+) -> dict[str, Any]:
+    """KAMP-854: check both beets passes, attach beets' state, check the
+    controls against ``BEETS_FIELDS``; return run.json's ``beets`` entry."""
+    passes: list[tuple[beets_side.PassOutcome, list[str]]] = []
+    if control_beets is not None:
+        passes.append((control_beets, sorted(control_by_key)))
+    if real_beets is not None:
+        passes.append((real_beets, real_keys))
+    elif expect_real:
+        checks.check(False, "beets real: not run (the run aborted before it)")
+    state: dict[str, dict[str, TrackTags]] = {}
+    by_key: dict[str, list[dict[str, Any]]] = {}
+    for outcome, keys in passes:
+        for ok, what in beets_side.pass_checks(outcome, keys):
+            checks.check(ok, what)
+        p = outcome.beets_pass
+        # The module-level reader, so a test's stampless mutant reaches it.
+        state.update(beets_side.read_state(p, id_owner, reader=read_tags))
+        by_key.update(beets_side.records_by_key(outcome.result.records, p.in_dir))
+        checks.check(
+            recheck_stage.tree_hashes(p.in_dir) == inputs_before.get(p.name),
+            f"beets {p.name}: its input copies are byte-identical afterwards",
+        )
+    covered = [
+        r
+        for r in results
+        if (r.control and control_beets is not None)
+        or (not r.control and real_beets is not None)
+    ]
+    beets_side.attach_beets(covered, state, by_key)
+    for r in covered:
+        if r.control:
+            ok, what = beets_side.control_check(control_by_key[r.key], r)
+            checks.check(ok, what)
+    checks.check(
+        beets_side.real_beets_dirs() == dirs_before,
+        f"the real beets config dirs are untouched {beets_side.real_beets_dirs()}",
+    )
+    return {
+        "version": beets_side.BEETS_VERSION,
+        "passes": {
+            o.beets_pass.name: {
+                "exit_code": o.result.exit_code,
+                "requests": len(o.requests),
+                "probe_records": len(o.result.records),
+                "db": o.result.dump,
+                "mutant": o.mutant,
+                "log": str(o.beets_pass.log_path),
+            }
+            for o, _ in passes
+        },
+        **beets_side.beets_summary(covered),
+    }
+
+
 def run(opts: RunOptions) -> int:
     started = time.monotonic()
     # Named, not created: the guard runs before anything exists.
@@ -322,6 +400,8 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
     production = _production(opts)
     run_paths = {"scratch": scratch, "cache": opts.cache}
     problems = check_run_paths(run_paths, production, opts.source)
+    if opts.beets_python is not None:
+        problems += beets_side.beets_install_problems(opts.beets_python, production)
     if problems:
         for p in problems:
             print(f"REFUSED: {p}", flush=True)
@@ -329,6 +409,23 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
     if scratch.exists() and any(scratch.iterdir()):
         print(f"REFUSED: scratch {scratch} is not empty; give a new one", flush=True)
         return EXIT_REFUSED
+    if (
+        opts.beets_python is not None
+        and opts.beets_runner is None
+        and not opts.beets_python.exists()
+    ):
+        # The harness never installs beets: that is the user's one network
+        # step, from PyPI only (README, "beets comparison").
+        print(
+            f"usage: no beets interpreter at {opts.beets_python}. Install it"
+            " once (PyPI wheels only, outside the repo):\n"
+            + beets_side.install_commands(),
+            flush=True,
+        )
+        return 2
+    if opts.beets_mutant and opts.beets_mutant not in beets_side.MUTANTS:
+        print(f"usage: --beets-config-mutant is one of {beets_side.MUTANTS}")
+        return 2
     scratch.mkdir(parents=True, exist_ok=True)
     if not opts.offline and not opts.user_agent.strip():
         print(
@@ -391,6 +488,33 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         # Before the import consumes the drops: a library Kamp never moved.
         recheck_stage.copy_inplace(layout.watch, scratch / "inplace")
 
+    # ---- beets inputs (KAMP-854): stamped copies, before Kamp moves them
+    beets_on = opts.beets_python is not None
+    beets_runner = opts.beets_runner or beets_side.run_beets
+    control_pass: beets_side.BeetsPass | None = None
+    real_pass: beets_side.BeetsPass | None = None
+    beets_inputs: dict[str, dict[str, str]] = {}
+    beets_dirs_before = beets_side.real_beets_dirs()
+    if beets_on:
+        control_pass = beets_side.BeetsPass(
+            "controls", layout.root / "beets" / "controls"
+        )
+        beets_side.prepare_control_inputs(
+            control_pass.create(),
+            scratch / "beets-control-src",
+            {k: originals[k] for k in control_by_key},
+        )
+        if not opts.beets_controls_only:
+            real_pass = beets_side.BeetsPass("real", layout.root / "beets" / "real")
+            beets_side.prepare_real_inputs(
+                real_pass.create(), layout.watch, [it.key for it in items]
+            )
+        beets_inputs = {
+            p.name: recheck_stage.tree_hashes(p.in_dir)
+            for p in (control_pass, real_pass)
+            if p is not None
+        }
+
     # ---- reference + Kamp, behind one cache
     references: dict[str, AlbumReference] = {}
     with (
@@ -422,8 +546,35 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
                 abort=cache.aborted,
                 timeout=opts.child_timeout,
             )
+        real_beets: beets_side.PassOutcome | None = None
+        if real_pass is not None and not cache.aborted.is_set():
+            assert opts.beets_python is not None
+            real_beets = beets_side.run_pass(
+                real_pass,
+                server,
+                beets_runner,
+                opts.beets_python,
+                mutant=opts.beets_mutant,
+                any_version=opts.beets_any_version,
+                timeout=opts.beets_timeout,
+            )
         stats = cache.stats
         identity = cache.identity()
+
+    # The controls carry fake MBIDs: their own stand-in, never the user's
+    # cache or upstream.
+    control_beets: beets_side.PassOutcome | None = None
+    if control_pass is not None:
+        assert opts.beets_python is not None
+        control_beets = beets_side.run_control_pass(
+            control_pass,
+            beets_runner,
+            opts.beets_python,
+            cache_dir=scratch / "beets-control-cache",
+            mutant=opts.beets_mutant,
+            any_version=opts.beets_any_version,
+            timeout=opts.beets_timeout,
+        )
 
     if stats.offline_misses:
         checks.check(
@@ -536,6 +687,21 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             f" {problems or ''} lost={len(result.lost)}",
         )
 
+    beets_info: dict[str, Any] = {}
+    if beets_on:
+        beets_info = _beets_checks(
+            checks,
+            results,
+            control_by_key,
+            [it.key for it in items],
+            id_owner,
+            control_beets,
+            real_beets,
+            expect_real=real_pass is not None,
+            inputs_before=beets_inputs,
+            dirs_before=beets_dirs_before,
+        )
+
     recheck_summary: dict[str, Any] | None = None
     if opts.recheck:
         recheck_summary = _recheck(
@@ -589,6 +755,8 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         "checks_failed": checks.failures,
         "child_log": str(layout.logs / "kamp-child.log"),
     }
+    if beets_on:
+        run_info["beets"] = beets_info
     out = scratch / "report"
     control_names = {c.album.lower() for c in controls}
     kamp_index_albums = sum(
@@ -596,7 +764,9 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         for a in (child.index_library.get("albums", []) if child else [])
         if str(a.get("album", "")).lower() not in control_names
     )
-    summary = write_report(out, results, kamp_index_albums, run_info)
+    summary = write_report(
+        out, results, kamp_index_albums, run_info, beets=real_beets is not None
+    )
     if recheck_summary is not None:
         (out / "recheck.json").write_text(
             json.dumps(recheck_summary, indent=1, sort_keys=True) + "\n",

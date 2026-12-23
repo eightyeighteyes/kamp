@@ -23,6 +23,13 @@ Run from the repo root::
         --states original,transform \\
         --transform kamp_core.album_normalizer:harness_transform
 
+    # Also run beets (KAMP-854), from a venv the user installed once
+    # (beets_side.install_commands()); --beets-controls-only offline until
+    # the cache has beets' JSON entries.
+    .venv/bin/python -m scripts.harness.tagcompare run --offline \\
+        --beets-python ~/.cache/kamp-tagcompare/beets-2.15.0/venv/bin/python \\
+        --beets-controls-only
+
 ``--albums 'Druqs*'`` and ``--limit N`` cut the fixture down for a dev
 loop. The scratch dir is never deleted; its path is printed at the end.
 Exit status: 0 ok, 1 a check failed, 2 usage, 3 the guard refused.
@@ -31,10 +38,12 @@ Exit status: 0 ok, 1 a check failed, 2 usage, 3 the guard refused.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from ..isolation import REPO_ROOT
+from .beets_side import BEETS_VERSION, MUTANTS, default_beets_python
 from .fixture import DEFAULT_SOURCE
 from .mbcache import MIN_INTERVAL, MUSICBRAINZ_URL
 from .report import STATES as FULL_STATES
@@ -105,7 +114,39 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="the tree the import runs (with --recheck: a pre-836 worktree)",
     )
+    r.add_argument(
+        "--beets-python",
+        type=Path,
+        default=os.environ.get("KAMP_BEETS_PYTHON") or None,
+        help="KAMP-854: also run beets, with this venv interpreter (outside"
+        f" the repo; e.g. {default_beets_python()}); env KAMP_BEETS_PYTHON",
+    )
+    r.add_argument(
+        "--beets-config-mutant",
+        default="",
+        choices=["", *MUTANTS],
+        help="positive control: break beets' config the named way",
+    )
+    r.add_argument(
+        "--beets-controls-only",
+        action="store_true",
+        help="beets on the control albums only (offline, before the fill)",
+    )
+    r.add_argument(
+        "--beets-any-version",
+        action="store_true",
+        help=f"accept a beets other than the pinned {BEETS_VERSION}",
+    )
     args = parser.parse_args(argv)
+    beets_flags = (
+        args.beets_config_mutant or args.beets_controls_only or args.beets_any_version
+    )
+    if beets_flags and args.beets_python is None:
+        print("usage: the --beets-* options need --beets-python")
+        return 2
+    if args.beets_python is not None and args.recheck:
+        print("usage: --beets-python and --recheck are separate runs")
+        return 2
     if (args.recheck_preview or args.import_code_dir) and not args.recheck:
         print("usage: --recheck-preview and --import-code-dir need --recheck")
         return 2
@@ -158,6 +199,12 @@ def main(argv: list[str] | None = None) -> int:
             import_code_dir=(
                 args.import_code_dir.resolve() if args.import_code_dir else None
             ),
+            beets_python=(
+                Path(args.beets_python).expanduser() if args.beets_python else None
+            ),
+            beets_mutant=args.beets_config_mutant,
+            beets_controls_only=args.beets_controls_only,
+            beets_any_version=args.beets_any_version,
         )
     )
 

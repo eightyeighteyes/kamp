@@ -43,7 +43,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kamp_core.album_tags import (
     TrackTags,
@@ -109,6 +109,44 @@ CONTROLS: tuple[ControlSpec, ...] = (
 #: Controls laid out as two discs of two tracks.
 _TWO_DISCS = frozenset({"disc-folders", "disc-titles"})
 
+#: KAMP-854: fields that must still differ from the reference after beets
+#: (``beets import`` with the musicbrainz plugin, quiet, autotag on), with
+#: the reason for each. Every control carries its release MBID, so beets
+#: looks it up by id: distance ~0, a strong recommendation, and quiet mode
+#: applies it, rewriting every field from the release. Hence "none" for all
+#: eight, including two where Kamp deliberately keeps the damage (artist,
+#: bandcamp): that contrast is a finding, not a beets failure.
+#:
+#: HYPOTHESES until the local e2e has run (no beets in CI or on the build
+#: machine). Fix them with a written reason before any real-fixture run;
+#: never loosen one silently. Candidate systematic diffs to look for first:
+#: ``compilation`` (beets writes TCMP), ``original_date`` (TDOR from the
+#: release group's 2009), ``track_total`` under ``per_disc_numbering``.
+BEETS_FIELDS: dict[str, frozenset[str]] = {s.variant: frozenset() for s in CONTROLS}
+BEETS_REASONS: dict[str, str] = {
+    "untouched": "matched by MBID and applied: every field from the release",
+    "no-numbers": "files map to tracks by title and length; track and"
+    " tracktotal are written from the release",
+    "year": "the release date goes on every track (original_date: no)",
+    "artist": "albumartist comes from the release credit; beets has no tie"
+    " rule, it overwrites (Kamp keeps the 2:2 tie)",
+    "unnumbered": "as no-numbers: the mapping needs no number in the file",
+    "bandcamp": "beets ignores KAMP_SALE_ITEM_ID and overwrites the stray"
+    " year (Kamp keeps it: Bandcamp owns the tags)",
+    "disc-folders": "albums_in_dir joins Disc N folders into one task;"
+    " per_disc_numbering: yes writes disc, disctotal and per-disc numbers",
+    "disc-titles": "one folder, one task: album from the release (no"
+    " '(Disc N)'), disc from the matched medium",
+}
+
+#: Writes an audio file of the given length (ms) at a path.
+AudioWriter = Callable[[Path, int], None]
+
+
+def _fake_audio(path: Path, length_ms: int) -> None:
+    # Kamp's controls stay fake MP3s, so Kamp's baseline doesn't move.
+    write_fake_mp3(path)
+
 
 def _disc_of(spec: ControlSpec, i: int) -> tuple[int, int]:
     """(disc, position) of the *i*-th title (1-based)."""
@@ -163,9 +201,15 @@ def control_catalogue() -> Catalogue:
     return Catalogue.of(_release(s) for s in CONTROLS)
 
 
-def build_controls(dest: Path) -> list[ControlSpec]:
-    """Write every control album under ``dest/<key>/``; return the specs."""
+def build_controls(dest: Path, audio: AudioWriter = _fake_audio) -> list[ControlSpec]:
+    """Write every control album under ``dest/<key>/``; return the specs.
+
+    *audio* writes each file before it is tagged: fake MP3s by default
+    (Kamp's controls); ``reader.write_silent_mp3`` for beets, which needs
+    real MPEG frames of the catalogue's track lengths (KAMP-854).
+    """
     source = CatalogueSource(control_catalogue())
+    lengths = {t: 120000 + i * 1000 for i, t in enumerate(_TITLES, start=1)}
     for spec in CONTROLS:
         release = source.lookup(spec.release_id)
         assert release is not None
@@ -197,7 +241,8 @@ def build_controls(dest: Path) -> list[ControlSpec]:
             if spec.variant == "artist" and i < len(tags) // 2:
                 t = replace(t, album_artist="Harness Control Band & Guest")
             path = dest / spec.key / name
-            write_fake_mp3(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            audio(path, lengths[t.title])
             write_mp3_tags(path, t, drop=drop)
     return list(CONTROLS)
 

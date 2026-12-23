@@ -86,18 +86,21 @@ def _hash_copy(src: Path, dests: list[Path]) -> tuple[str, int, int]:
     return digest.hexdigest(), st.st_size, st.st_mtime_ns
 
 
-def copy_album(item: AlbumItem, original: Path, watch: Path) -> Manifest:
+def copy_album(item: AlbumItem, original: Path, watch: Path | None) -> Manifest:
     """Copy one album to ``original/<key>`` and ``watch/<key>``, hashing.
 
-    Returns the manifest of what was read, keyed by source-relative path.
+    *watch* None makes only the untouched copy (the ``--transform`` mode
+    never runs Kamp, so it has no working copy). Returns the manifest of
+    what was read, keyed by source-relative path.
     """
+    roots = [original] if watch is None else [original, watch]
     manifest: Manifest = {}
     for path in sorted(item.source.rglob("*")):
         if not path.is_file() or path.name in VOLATILE_NAMES:
             continue
         inner = path.relative_to(item.source)
         manifest[f"{item.rel}/{inner.as_posix()}"] = _hash_copy(
-            path, [original / item.key / inner, watch / item.key / inner]
+            path, [root / item.key / inner for root in roots]
         )
     return manifest
 

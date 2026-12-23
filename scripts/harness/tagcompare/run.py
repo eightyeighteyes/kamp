@@ -84,6 +84,9 @@ class RunOptions:
     code_dir: Path = REPO_ROOT
     compare_with: Path | None = None
     child_timeout: float = 6 * 3600
+    #: ``module:function`` for the ``--states original,transform`` mode
+    #: (KAMP-835); see transform.py.
+    transform: str = ""
 
 
 @dataclass

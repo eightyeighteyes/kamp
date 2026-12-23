@@ -17,6 +17,12 @@ Run from the repo root::
     .venv/bin/python -m scripts.harness.tagcompare run --offline \\
         --compare-with <first run's scratch dir>
 
+    # A tag transform on the original files only: no Kamp child, no cache,
+    # no network (KAMP-835).
+    .venv/bin/python -m scripts.harness.tagcompare run \\
+        --states original,transform \\
+        --transform kamp_core.album_normalizer:harness_transform
+
 ``--albums 'Druqs*'`` and ``--limit N`` cut the fixture down for a dev
 loop. The scratch dir is never deleted; its path is printed at the end.
 Exit status: 0 ok, 1 a check failed, 2 usage, 3 the guard refused.
@@ -31,7 +37,9 @@ from pathlib import Path
 from ..isolation import REPO_ROOT
 from .fixture import DEFAULT_SOURCE
 from .mbcache import MIN_INTERVAL, MUSICBRAINZ_URL
+from .report import STATES as FULL_STATES
 from .run import DEFAULT_CACHE, RunOptions, run
+from .transform import TRANSFORM_STATES, run_transform_cli
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +78,42 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="an earlier run's scratch dir; its report must be identical",
     )
+    r.add_argument(
+        "--states",
+        default=",".join(FULL_STATES),
+        help="original,transform: measure --transform on the original files"
+        " only (no Kamp child, no MusicBrainz cache, no network)",
+    )
+    r.add_argument(
+        "--transform",
+        default="",
+        help="module:function, e.g. kamp_core.album_normalizer:harness_transform",
+    )
     args = parser.parse_args(argv)
+
+    states = tuple(s.strip() for s in args.states.split(","))
+    if states == TRANSFORM_STATES:
+        if not args.transform:
+            print("usage: --states original,transform needs --transform")
+            return 2
+        opts = RunOptions(
+            source=args.fixture.expanduser().resolve(),
+            scratch=args.scratch,
+            albums=args.albums,
+            limit=args.limit,
+            production_library=args.production_library,
+            production_watch=args.production_watch,
+            code_dir=args.code_dir.resolve(),
+            transform=args.transform,
+        )
+        return run_transform_cli(opts)
+    if states != FULL_STATES or args.transform:
+        # A transform column in the full (Kamp child) run is not built yet.
+        print(
+            f"usage: --states is {','.join(FULL_STATES)} (default) or"
+            f" {','.join(TRANSFORM_STATES)}; --transform only with the latter"
+        )
+        return 2
 
     return run(
         RunOptions(

@@ -617,12 +617,17 @@ class TestDiggingHistory:
         index.record_discovery_event(item, "previewed")
         assert index.discovery_stats()["previewed"] == 1
 
-    def test_wishlisting_and_un_wishlisting_nets_out(self, index: LibraryIndex) -> None:
+    def test_wishlisting_and_un_wishlisting_nets_out(
+        self, index: LibraryIndex, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The count is what is on your wishlist NOW.
 
         Counting 'wishlisted' events would score 3 for one record toggled on, off
         and on again — KAMP-653 made that reachable and this story predates it.
         """
+        # A frozen clock stands in for Windows' ~15.6 ms time.time() tick, which
+        # the suite hit once fsync stopped spacing commits out (KAMP-853).
+        monkeypatch.setattr("kamp_core.library._time.time", lambda: 1000.0)
         item = self._dig(index, 1, 0, "a")
         index.record_discovery_event(item, "wishlisted")
         index.record_discovery_event(item, "unwishlisted")

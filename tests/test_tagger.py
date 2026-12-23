@@ -2290,6 +2290,156 @@ class TestWriteTagsFromTrackMetadata:
         assert "MUSICBRAINZ_ALBUMID" not in mock_audio.tags
 
 
+def _mp3_with(path: Path, **frames: str) -> Path:
+    """A fake MP3 carrying the given ID3 frames (frame id -> text)."""
+    path.write_bytes(b"\xff\xfb" * 64)
+    tags = id3.ID3()
+    for key, value in frames.items():
+        tags.add(getattr(id3, key)(encoding=3, text=[value]))
+    tags.save(str(path))
+    return path
+
+
+def _mocked(
+    tmp_path: Path, name: str, tags: dict[str, Any], track: TrackMetadata, **kw: Any
+) -> dict[str, Any]:
+    """Write *track* through a mocked M4A/FLAC/Ogg file holding *tags*."""
+    targets = {
+        ".m4a": "kamp_daemon.tagger.mutagen.mp4.MP4",
+        ".flac": "kamp_daemon.tagger.mutagen.flac.FLAC",
+        ".ogg": "kamp_daemon.tagger.mutagen.oggvorbis.OggVorbis",
+    }
+    f = tmp_path / name
+    f.write_bytes(b"\x00" * 32)
+    audio = MagicMock()
+    audio.tags = dict(tags)
+    with patch(targets[f.suffix], return_value=audio):
+        write_tags_from_track_metadata(f, track, **kw)
+    assert audio.save.called
+    result: dict[str, Any] = audio.tags
+    return result
+
+
+class TestWriterDiscsTotalsAndDates:
+    """KAMP-837: numbers come from the track; 0 is unknown and kept."""
+
+    def test_mp3_disc_and_totals_come_from_the_track(self, tmp_path: Path) -> None:
+        # Red on main: TPOS was forced to "1" and TRCK had no total.
+        mp3 = _mp3_with(tmp_path / "t.mp3")
+        track = _make_track(disc_number=2, total_discs=2, total_tracks=3)
+        write_tags_from_track_metadata(mp3, track)
+        tags = id3.ID3(str(mp3))
+        assert (str(tags["TRCK"]), str(tags["TPOS"])) == ("1/3", "2/2")
+
+    def test_mp3_unknown_disc_keeps_the_files_disc(self, tmp_path: Path) -> None:
+        # Red on main: a correct "2/2" was wiped to "1".
+        mp3 = _mp3_with(tmp_path / "t.mp3", TPOS="2/2")
+        write_tags_from_track_metadata(mp3, _make_track(), total_tracks=5)
+        assert str(id3.ID3(str(mp3))["TPOS"]) == "2/2"
+
+    def test_mp3_unknown_number_keeps_the_files_track(self, tmp_path: Path) -> None:
+        # Red on main: "0/9" replaced KAMP-836's repaired "3/12".
+        mp3 = _mp3_with(tmp_path / "t.mp3", TRCK="3/12")
+        write_tags_from_track_metadata(mp3, _make_track(track_number=0))
+        assert str(id3.ID3(str(mp3))["TRCK"]) == "3/12"
+
+    def test_mp3_unknown_total_keeps_the_files_total(self, tmp_path: Path) -> None:
+        # Red on main: a bare "4" wiped the repaired total.
+        mp3 = _mp3_with(tmp_path / "t.mp3", TRCK="4/12", TPOS="2/3")
+        track = _make_track(track_number=4, disc_number=2)
+        write_tags_from_track_metadata(mp3, track)
+        tags = id3.ID3(str(mp3))
+        assert (str(tags["TRCK"]), str(tags["TPOS"])) == ("4/12", "2/3")
+
+    def test_the_fallback_total_is_used_only_when_nothing_knows_one(
+        self, tmp_path: Path
+    ) -> None:
+        # New argument (the pipeline's file count for a single-disc drop).
+        kept = _mp3_with(tmp_path / "k.mp3", TRCK="4/12")
+        write_tags_from_track_metadata(
+            kept, _make_track(track_number=4), fallback_total_tracks=9
+        )
+        assert str(id3.ID3(str(kept))["TRCK"]) == "4/12"
+        mp3 = _mp3_with(tmp_path / "t.mp3", TRCK="4")
+        write_tags_from_track_metadata(
+            mp3, _make_track(track_number=4), fallback_total_tracks=9
+        )
+        assert str(id3.ID3(str(mp3))["TRCK"]) == "4/9"
+
+    def test_explicit_arguments_still_win(self, tmp_path: Path) -> None:
+        # Guard (passes on main): the Bandcamp branch passes 1/1 explicitly.
+        mp3 = _mp3_with(tmp_path / "t.mp3", TPOS="2/2")
+        track = _make_track(disc_number=2, total_discs=2, total_tracks=7)
+        write_tags_from_track_metadata(
+            mp3, track, total_tracks=5, disc_number=1, total_discs=1
+        )
+        tags = id3.ID3(str(mp3))
+        assert (str(tags["TRCK"]), str(tags["TPOS"])) == ("1/5", "1")
+
+    def test_mp3_original_date_is_written(self, tmp_path: Path) -> None:
+        # Red on main: TDOR was never written by the live pipeline.
+        mp3 = _mp3_with(tmp_path / "t.mp3")
+        write_tags_from_track_metadata(
+            mp3, _make_track(release_date="2004-05-17", original_date="2003-11-02")
+        )
+        tags = id3.ID3(str(mp3))
+        assert (str(tags["TDRC"]), str(tags["TDOR"])) == ("2004-05-17", "2003-11-02")
+
+    def test_a_finer_file_date_of_the_same_date_is_kept(self, tmp_path: Path) -> None:
+        # Red on main: a year-only MusicBrainz date flattened the file's
+        # full date (KAMP-759). Another date still wins.
+        mp3 = _mp3_with(tmp_path / "t.mp3", TDRC="2001-10-22", TDOR="1999-04-01")
+        write_tags_from_track_metadata(
+            mp3, _make_track(release_date="2001", original_date="1999")
+        )
+        tags = id3.ID3(str(mp3))
+        assert (str(tags["TDRC"]), str(tags["TDOR"])) == ("2001-10-22", "1999-04-01")
+        other = _mp3_with(tmp_path / "o.mp3", TDRC="2001-10-22")
+        write_tags_from_track_metadata(other, _make_track(release_date="2005"))
+        assert str(id3.ID3(str(other))["TDRC"]) == "2005"
+
+    def test_m4a_numbers_and_original_date(self, tmp_path: Path) -> None:
+        # Red on main: disk (1, 1) and no original date.
+        track = _make_track(
+            disc_number=2, total_discs=2, total_tracks=3, original_date="1999"
+        )
+        tags = _mocked(tmp_path, "t.m4a", {}, track)
+        assert tags["trkn"] == [(1, 3)] and tags["disk"] == [(2, 2)]
+        assert bytes(tags["----:com.apple.iTunes:ORIGINALDATE"][0]) == b"1999"
+        assert bytes(tags["----:com.apple.iTunes:ORIGINALYEAR"][0]) == b"1999"
+
+    def test_m4a_unknown_numbers_keep_the_files(self, tmp_path: Path) -> None:
+        # Red on main: trkn became (0, 0) and disk (1, 1).
+        before = {"trkn": [(3, 12)], "disk": [(2, 2)]}
+        tags = _mocked(tmp_path, "t.m4a", before, _make_track(track_number=0))
+        assert tags["trkn"] == [(3, 12)] and tags["disk"] == [(2, 2)]
+
+    @pytest.mark.parametrize("name", ["t.flac", "t.ogg"])
+    def test_vorbis_numbers_and_original_date(self, tmp_path: Path, name: str) -> None:
+        # Red on main: DISCNUMBER "1" and no original date.
+        track = _make_track(
+            disc_number=2, total_discs=2, total_tracks=3, original_date="1999-04-01"
+        )
+        tags = _mocked(tmp_path, name, {"DISCTOTAL": ["1"]}, track)
+        assert tags["TRACKNUMBER"] == ["1/3"] and tags["DISCNUMBER"] == ["2/2"]
+        assert tags["DISCTOTAL"] == ["2"]  # kept in step with DISCNUMBER
+        assert tags["ORIGINALDATE"] == ["1999-04-01"]
+        assert tags["ORIGINALYEAR"] == ["1999"]
+
+    @pytest.mark.parametrize("name", ["t.flac", "t.ogg"])
+    def test_vorbis_unknown_numbers_keep_the_files(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # Red on main: TRACKNUMBER "0" and DISCNUMBER "1".
+        before = {"TRACKNUMBER": ["3"], "TRACKTOTAL": ["12"], "DISCNUMBER": ["2/2"]}
+        tags = _mocked(tmp_path, name, before, _make_track(track_number=0))
+        assert tags["TRACKNUMBER"] == ["3"] and tags["TRACKTOTAL"] == ["12"]
+        assert tags["DISCNUMBER"] == ["2/2"]
+        # A known number with an unknown total takes the separate key's.
+        tags = _mocked(tmp_path, name, before, _make_track(track_number=3))
+        assert tags["TRACKNUMBER"] == ["3/12"] and tags["TRACKTOTAL"] == ["12"]
+
+
 # ---------------------------------------------------------------------------
 # search_release_candidates / lookup_release_by_mbid (KAMP-584)
 # ---------------------------------------------------------------------------

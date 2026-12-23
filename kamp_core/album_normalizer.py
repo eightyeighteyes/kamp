@@ -279,8 +279,12 @@ def _folder(rel_path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
-def _copy_key(rel_path: str) -> str:
-    """The path without its extension: FLAC and MP3 copies share it."""
+def copy_key(rel_path: str) -> str:
+    """The path without its extension: FLAC and MP3 copies share it.
+
+    Public since KAMP-837: the MusicBrainz matcher uses the same key to tell
+    one track in two formats from two tracks on one position.
+    """
     path = rel_path.replace("\\", "/").lower()
     stem, dot, _ = path.rpartition(".")
     return stem if dot else path
@@ -594,7 +598,7 @@ class _Pass:
         """Why the files on a disc can't be counted as its tracks, or ""."""
         if self.unknown:
             return UNKNOWN_TRACKS_PRESENT
-        if len({_copy_key(t.rel_path) for t in members}) < len(members):
+        if len({copy_key(t.rel_path) for t in members}) < len(members):
             return DUPLICATE_AUDIO_COPIES
         if len(set(numbers)) < len(numbers):
             return DUPLICATE_TRACK_NUMBERS

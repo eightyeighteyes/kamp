@@ -244,7 +244,9 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
     _damaged_album(item, mbid="")
     seen: list[list[TrackMetadata]] = []
 
-    def tag_release(_self: Any, tracks: list[TrackMetadata]) -> list[TrackMetadata]:
+    def tag_release(
+        _self: Any, tracks: list[TrackMetadata], **_kw: Any
+    ) -> list[TrackMetadata]:
         seen.append([dataclasses.replace(t) for t in tracks])
         return _enriched(5, artist="The Band", album="Real Album")
 
@@ -258,11 +260,13 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
         "",
         "",
     ]
-    assert [h.track_number for h in hints] == [1, 2, 0, 4, 5]
+    # KAMP-837: the query fields (artist, title, album) are as dropped; the
+    # position comes from the repaired file (track 3's number from its name).
+    assert [h.track_number for h in hints] == [1, 2, 3, 4, 5]
     tracks = _library_tags(config)
     assert {t.release_mbid for t in tracks} == {"rel-mb"}
-    # Today's MB write: disc forced to 1 (KAMP-837 owns that).
-    assert {t.disc_number for t in tracks} == {1}
+    # KAMP-837: no disc is forced to 1; unknown stays unwritten.
+    assert {t.disc_number for t in tracks} == {None}
 
 
 def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(

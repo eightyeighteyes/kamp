@@ -8,6 +8,7 @@ need to flow directly back to the host.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import shutil
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 from kamp_core.album_normalizer import (
     assess_album,
+    copy_key,
     effective_release_date,
     patches_for_import,
 )
@@ -232,6 +234,13 @@ def run(
                     else [read_track_metadata_from_file(f) for f in audio_files]
                 )
                 _repair_locally(directory, audio_files)
+                if not all_tagged:
+                    # KAMP-837: place each file on the release by the disc
+                    # and track numbers the repair just wrote (a disc from
+                    # its "Disc 2" folder, a number from its file name).
+                    # MB is never queried by these, so the queries above
+                    # are unchanged.
+                    tracks = _with_repaired_positions(tracks, audio_files)
                 if all_tagged:
                     logger.info(
                         "All files already tagged — skipping MusicBrainz lookup"
@@ -369,6 +378,24 @@ def _repair_locally(directory: Path, audio_files: list[Path]) -> None:
     )
 
 
+def _with_repaired_positions(
+    hints: list[TrackMetadata], audio_files: list[Path]
+) -> list[TrackMetadata]:
+    """*hints* with the disc and track numbers the files now carry (KAMP-837).
+
+    Artist, title and album stay as dropped: they are the MusicBrainz query.
+    """
+    out = []
+    for hint, path in zip(hints, audio_files):
+        now = read_track_metadata_from_file(path)
+        out.append(
+            dataclasses.replace(
+                hint, track_number=now.track_number, disc_number=now.disc_number
+            )
+        )
+    return out
+
+
 def _tag_with_musicbrainz(
     ctx: KampGround,
     audio_files: list[Path],
@@ -377,14 +404,18 @@ def _tag_with_musicbrainz(
 ) -> tuple[str, str, str]:
     """Look the release up and write it unless it conflicts.
 
-    Unchanged by KAMP-836 (moved out of ``run``): a non-conflicting match
-    still overwrites the core fields, local repairs included, with a track
-    total of the file count and disc 1 (KAMP-837/839 own that). Raises
-    ``TaggingError`` when no release is found. Returns (release MBID,
-    release-group MBID, title for the log).
+    The conflict gate and "no conflict -> overwrite" are unchanged
+    (KAMP-836; MusicBrainz precedence is the user's policy). KAMP-837
+    changes only what an approved overwrite writes: each file's own disc,
+    its medium's track total and the original date, and nothing for a
+    number it doesn't know. Raises ``TaggingError`` when no release is
+    found. Returns (release MBID, release-group MBID, title for the log).
     """
     tagger = KampMusicBrainzTagger(ctx)
-    enriched = tagger.tag_release(tracks)
+    enriched = tagger.tag_release(
+        tracks,
+        copy_keys=[copy_key(f.relative_to(directory).as_posix()) for f in audio_files],
+    )
     if _mb_tags_conflict(tracks, enriched):
         # MB returned different artist/album than the existing file
         # tags — likely a mis-match for a release not yet in the DB.
@@ -404,9 +435,14 @@ def _tag_with_musicbrainz(
         mbid = enriched[0].release_mbid if enriched else ""
         rg_mbid = enriched[0].release_group_mbid if enriched else ""
         return mbid, rg_mbid, first.album if first else directory.name
-    total = len(audio_files)
+    # The file count is a track total only for a single-disc drop, and only
+    # where neither the release nor the file knows one (an unmatched track).
+    multi_disc = any(t.disc_number > 1 for t in enriched)
+    fallback = 0 if multi_disc else len(audio_files)
     for audio_file, track in zip(audio_files, enriched):
-        write_tags_from_track_metadata(audio_file, track, total_tracks=total)
+        write_tags_from_track_metadata(
+            audio_file, track, fallback_total_tracks=fallback
+        )
     # Use the first enriched track to carry release-level IDs forward.
     mbid = enriched[0].release_mbid if enriched else ""
     rg_mbid = enriched[0].release_group_mbid if enriched else ""
@@ -491,7 +527,11 @@ def _tag_known_bandcamp(
             )
         track.release_mbid = mbid
         track.release_group_mbid = rg_mbid
-        write_tags_from_track_metadata(audio_file, track, total_tracks=total)
+        # Explicit 1/1, as before KAMP-837: a Bandcamp release is one disc,
+        # and its files' tags are what we own.
+        write_tags_from_track_metadata(
+            audio_file, track, total_tracks=total, disc_number=1, total_discs=1
+        )
         write_sale_item_id(audio_file, provenance.sale_item_id)
         # KAMP-588: stamp the album's cached Bandcamp tags as native multi-value
         # genres so the downloaded files carry them; the watch-folder scan then

@@ -17,6 +17,7 @@ import mutagen.id3 as id3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from kamp_core.album_normalizer import effective_release_date
 from kamp_core.tag_writer import require_existing_file
 from kamp_daemon.ext.types import TrackMetadata
 
@@ -344,76 +345,136 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
 def write_tags_from_track_metadata(
     path: Path,
     track: TrackMetadata,
-    total_tracks: int = 0,
-    disc_number: int = 1,
-    total_discs: int = 1,
+    total_tracks: int | None = None,
+    disc_number: int | None = None,
+    total_discs: int | None = None,
+    *,
+    fallback_total_tracks: int = 0,
 ) -> None:
     """Write core track metadata from a TrackMetadata object to an audio file.
 
     Writes the fields available on TrackMetadata (title, artist, album,
-    album_artist, year, track_number, mbid/release_mbid/release_group_mbid).
-    Extended MusicBrainz fields (artist_sort, label, barcode, etc.) are not
-    written here — use tag_directory if those fields are needed.
+    album_artist, release and original date, track and disc numbers with
+    their totals, mbid/release_mbid/release_group_mbid). Extended
+    MusicBrainz fields (artist_sort, label, barcode, etc.) are not written
+    here — use tag_directory if those fields are needed.
+
+    KAMP-837: numbers come from *track* unless passed explicitly (an
+    explicit argument wins). A 0 is unknown and leaves the file's own value:
+    no "0/N" track, no forced disc 1, and an unknown total keeps the total
+    already in the file (KAMP-836's repair), then *fallback_total_tracks*.
+    A date that only refines the given one (same date, finer) is kept
+    (KAMP-759).
 
     Args:
         path: Path to the audio file to update.
         track: Enriched TrackMetadata returned by a BaseTagger.
-        total_tracks: Total track count in the release (for "N/M" tag format).
-        disc_number: Disc number (default 1).
-        total_discs: Total disc count (default 1).
+        total_tracks: Track total override (for the "N/M" tag format).
+        disc_number: Disc number override.
+        total_discs: Disc total override.
+        fallback_total_tracks: Track total when neither the track nor the
+            file knows one.
     """
     # KAMP-789/836: the MP3 branch falls back to ID3() + save(), which would
     # mint a tag-only file at a vanished path.
     require_existing_file(path)
+    numbers = _Numbers(
+        track=track.track_number,
+        track_total=track.total_tracks if total_tracks is None else total_tracks,
+        disc=track.disc_number if disc_number is None else disc_number,
+        disc_total=track.total_discs if total_discs is None else total_discs,
+        fallback_track_total=fallback_total_tracks,
+    )
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        _write_mp3_tags_from_metadata(
-            path, track, total_tracks, disc_number, total_discs
-        )
+        _write_mp3_tags_from_metadata(path, track, numbers)
     elif suffix == ".m4a":
-        _write_m4a_tags_from_metadata(
-            path, track, total_tracks, disc_number, total_discs
-        )
+        _write_m4a_tags_from_metadata(path, track, numbers)
     elif suffix == ".flac":
-        _write_flac_tags_from_metadata(
-            path, track, total_tracks, disc_number, total_discs
+        _write_vorbis_tags_from_metadata(
+            path, mutagen.flac.FLAC(str(path)), track, numbers
         )
     elif suffix == ".ogg":
-        _write_ogg_tags_from_metadata(
-            path, track, total_tracks, disc_number, total_discs
+        _write_vorbis_tags_from_metadata(
+            path, mutagen.oggvorbis.OggVorbis(str(path)), track, numbers
         )
     else:
         logger.warning("Unsupported format for tag writing: %s", path)
 
 
+@dataclass(frozen=True)
+class _Numbers:
+    """Track and disc numbers to write; 0 = unknown, keep the file's."""
+
+    track: int
+    track_total: int
+    disc: int
+    disc_total: int
+    fallback_track_total: int = 0
+
+    def track_pair(self, existing_total: int) -> tuple[int, int] | None:
+        """(number, total) to write, or None to leave the field alone."""
+        if not self.track:
+            return None
+        total = self.track_total or existing_total or self.fallback_track_total
+        return self.track, total
+
+    def disc_pair(self, existing_total: int) -> tuple[int, int] | None:
+        if not self.disc:
+            return None
+        return self.disc, self.disc_total or existing_total
+
+
+def _total_of(raw: object) -> int:
+    """The total of an "n/N" string; 0 when there is none."""
+    _, _, tail = str(raw).partition("/")
+    tail = tail.strip()
+    return int(tail) if tail.isdigit() else 0
+
+
+def _track_text(pair: tuple[int, int]) -> str:
+    return f"{pair[0]}/{pair[1]}" if pair[1] else str(pair[0])
+
+
+def _disc_text(pair: tuple[int, int]) -> str:
+    # "1", not "1/1", for a single disc: what Kamp has always written.
+    return f"{pair[0]}/{pair[1]}" if pair[1] > 1 else str(pair[0])
+
+
+def _keep_finer(existing: str, given: str) -> str:
+    """*given*, unless *existing* is the same date at a finer precision."""
+    return effective_release_date(existing, given) if given else ""
+
+
 def _write_mp3_tags_from_metadata(
-    path: Path,
-    track: TrackMetadata,
-    total_tracks: int,
-    disc_number: int,
-    total_discs: int,
+    path: Path, track: TrackMetadata, numbers: _Numbers
 ) -> None:
     try:
         tags = id3.ID3(str(path))
     except Exception:
         tags = id3.ID3()
 
+    def text(key: str) -> str:
+        return str(tags.get(key)) if tags.get(key) else ""
+
     tags["TPE1"] = id3.TPE1(encoding=3, text=track.artist)
     tags["TPE2"] = id3.TPE2(encoding=3, text=track.album_artist)
     tags["TALB"] = id3.TALB(encoding=3, text=track.album)
     tags["TIT2"] = id3.TIT2(encoding=3, text=track.title)
-    if track.release_date:
-        tags["TDRC"] = id3.TDRC(encoding=3, text=track.release_date)
+    release_date = _keep_finer(text("TDRC"), track.release_date)
+    if release_date:
+        tags["TDRC"] = id3.TDRC(encoding=3, text=release_date)
+    original_date = _keep_finer(text("TDOR"), track.original_date)
+    if original_date:
+        # The live writer saves ID3v2.4, which has TDOR (v2.3 would not).
+        tags["TDOR"] = id3.TDOR(encoding=3, text=original_date)
 
-    trck_str = (
-        f"{track.track_number}/{total_tracks}"
-        if total_tracks
-        else str(track.track_number)
-    )
-    tags["TRCK"] = id3.TRCK(encoding=3, text=trck_str)
-
-    tpos_str = f"{disc_number}/{total_discs}" if total_discs > 1 else str(disc_number)
-    tags["TPOS"] = id3.TPOS(encoding=3, text=tpos_str)
+    trck = numbers.track_pair(_total_of(text("TRCK")))
+    if trck:
+        tags["TRCK"] = id3.TRCK(encoding=3, text=_track_text(trck))
+    tpos = numbers.disc_pair(_total_of(text("TPOS")))
+    if tpos:
+        tags["TPOS"] = id3.TPOS(encoding=3, text=_disc_text(tpos))
 
     if track.release_mbid:
         tags["TXXX:MusicBrainz Album Id"] = id3.TXXX(
@@ -435,26 +496,45 @@ def _write_mp3_tags_from_metadata(
 
 
 def _write_m4a_tags_from_metadata(
-    path: Path,
-    track: TrackMetadata,
-    total_tracks: int,
-    disc_number: int,
-    total_discs: int,
+    path: Path, track: TrackMetadata, numbers: _Numbers
 ) -> None:
     audio = mutagen.mp4.MP4(str(path))
     if audio.tags is None:
         audio.add_tags()
     assert audio.tags is not None
+    tags: Any = audio.tags
 
-    audio.tags["\xa9nam"] = [track.title]
-    audio.tags["\xa9ART"] = [track.artist]
-    audio.tags["aART"] = [track.album_artist]
-    audio.tags["\xa9alb"] = [track.album]
-    if track.release_date:
-        audio.tags["\xa9day"] = [track.release_date]
+    def free(name: str) -> str:
+        raw = tags.get(f"----:com.apple.iTunes:{name}")
+        return bytes(raw[0]).decode("utf-8", errors="replace") if raw else ""
 
-    audio.tags["trkn"] = [(track.track_number, total_tracks)]
-    audio.tags["disk"] = [(disc_number, total_discs)]
+    def pair_total(key: str) -> int:
+        value = tags.get(key)
+        return int(value[0][1] or 0) if value else 0
+
+    tags["\xa9nam"] = [track.title]
+    tags["\xa9ART"] = [track.artist]
+    tags["aART"] = [track.album_artist]
+    tags["\xa9alb"] = [track.album]
+    day = tags.get("\xa9day")
+    release_date = _keep_finer(str(day[0]) if day else "", track.release_date)
+    if release_date:
+        tags["\xa9day"] = [release_date]
+    original_date = _keep_finer(free("ORIGINALDATE"), track.original_date)
+    if original_date:
+        tags["----:com.apple.iTunes:ORIGINALDATE"] = [
+            mutagen.mp4.MP4FreeForm(original_date.encode())
+        ]
+        tags["----:com.apple.iTunes:ORIGINALYEAR"] = [
+            mutagen.mp4.MP4FreeForm(original_date[:4].encode())
+        ]
+
+    trkn = numbers.track_pair(pair_total("trkn"))
+    if trkn:
+        tags["trkn"] = [trkn]
+    disk = numbers.disc_pair(pair_total("disk"))
+    if disk:
+        tags["disk"] = [disk]
 
     for key, value in [
         ("----:com.apple.iTunes:MusicBrainz Album Id", track.release_mbid),
@@ -465,90 +545,75 @@ def _write_m4a_tags_from_metadata(
         ("----:com.apple.iTunes:MusicBrainz Track Id", track.mbid),
     ]:
         if value:
-            audio.tags[key] = [mutagen.mp4.MP4FreeForm(value.encode())]
+            tags[key] = [mutagen.mp4.MP4FreeForm(value.encode())]
 
     audio.save()
     logger.debug("Wrote metadata tags to M4A %s", path)
 
 
-def _write_flac_tags_from_metadata(
+def _write_vorbis_tags_from_metadata(
     path: Path,
+    audio: mutagen.flac.FLAC | mutagen.oggvorbis.OggVorbis,
     track: TrackMetadata,
-    total_tracks: int,
-    disc_number: int,
-    total_discs: int,
+    numbers: _Numbers,
 ) -> None:
-    audio = mutagen.flac.FLAC(str(path))
+    """FLAC and Ogg Vorbis: the same Vorbis comments."""
     if audio.tags is None:
         audio.add_tags()
     assert audio.tags is not None
+    tags: Any = audio.tags
 
-    audio.tags["TITLE"] = [track.title]
-    audio.tags["ARTIST"] = [track.artist]
-    audio.tags["ALBUMARTIST"] = [track.album_artist]
-    audio.tags["ALBUM"] = [track.album]
-    if track.release_date:
-        audio.tags["DATE"] = [track.release_date]
+    def first(*keys: str) -> str:
+        for key in keys:
+            values = tags.get(key)
+            if values:
+                return str(values[0])
+        return ""
 
-    trck_str = (
-        f"{track.track_number}/{total_tracks}"
-        if total_tracks
-        else str(track.track_number)
-    )
-    audio.tags["TRACKNUMBER"] = [trck_str]
-    audio.tags["DISCNUMBER"] = [
-        f"{disc_number}/{total_discs}" if total_discs > 1 else str(disc_number)
-    ]
+    tags["TITLE"] = [track.title]
+    tags["ARTIST"] = [track.artist]
+    tags["ALBUMARTIST"] = [track.album_artist]
+    tags["ALBUM"] = [track.album]
+    release_date = _keep_finer(first("DATE"), track.release_date)
+    if release_date:
+        tags["DATE"] = [release_date]
+    original_date = _keep_finer(first("ORIGINALDATE"), track.original_date)
+    if original_date:
+        tags["ORIGINALDATE"] = [original_date]
+        # Year-only, for players that don't parse ORIGINALDATE.
+        tags["ORIGINALYEAR"] = [original_date[:4]]
 
-    if track.release_mbid:
-        audio.tags["MUSICBRAINZ_ALBUMID"] = [track.release_mbid]
-    if track.release_group_mbid:
-        audio.tags["MUSICBRAINZ_RELEASEGROUPID"] = [track.release_group_mbid]
-    if track.mbid:
-        audio.tags["MUSICBRAINZ_TRACKID"] = [track.mbid]
+    def total(number_key: str, total_keys: tuple[str, str]) -> int:
+        raw = _total_of(first(number_key))
+        spelled = first(*total_keys)
+        return raw or (int(spelled) if spelled.isdigit() else 0)
 
-    audio.save()
-    logger.debug("Wrote metadata tags to FLAC %s", path)
+    def keep_in_step(total_keys: tuple[str, str], value: int) -> None:
+        # A separate total key a player may read instead stays in step.
+        for key in total_keys:
+            if value and key in tags:
+                tags[key] = [str(value)]
 
-
-def _write_ogg_tags_from_metadata(
-    path: Path,
-    track: TrackMetadata,
-    total_tracks: int,
-    disc_number: int,
-    total_discs: int,
-) -> None:
-    audio = mutagen.oggvorbis.OggVorbis(str(path))
-    if audio.tags is None:
-        audio.add_tags()
-    assert audio.tags is not None
-
-    audio.tags["TITLE"] = [track.title]
-    audio.tags["ARTIST"] = [track.artist]
-    audio.tags["ALBUMARTIST"] = [track.album_artist]
-    audio.tags["ALBUM"] = [track.album]
-    if track.release_date:
-        audio.tags["DATE"] = [track.release_date]
-
-    trck_str = (
-        f"{track.track_number}/{total_tracks}"
-        if total_tracks
-        else str(track.track_number)
-    )
-    audio.tags["TRACKNUMBER"] = [trck_str]
-    audio.tags["DISCNUMBER"] = [
-        f"{disc_number}/{total_discs}" if total_discs > 1 else str(disc_number)
-    ]
+    track_keys = ("TRACKTOTAL", "TOTALTRACKS")
+    trck = numbers.track_pair(total("TRACKNUMBER", track_keys))
+    if trck:
+        tags["TRACKNUMBER"] = [_track_text(trck)]
+        keep_in_step(track_keys, trck[1])
+    disc_keys = ("DISCTOTAL", "TOTALDISCS")
+    disc = numbers.disc_pair(total("DISCNUMBER", disc_keys))
+    if disc:
+        tags["DISCNUMBER"] = [_disc_text(disc)]
+        keep_in_step(disc_keys, disc[1])
 
     if track.release_mbid:
-        audio.tags["MUSICBRAINZ_ALBUMID"] = [track.release_mbid]
+        tags["MUSICBRAINZ_ALBUMID"] = [track.release_mbid]
     if track.release_group_mbid:
-        audio.tags["MUSICBRAINZ_RELEASEGROUPID"] = [track.release_group_mbid]
+        tags["MUSICBRAINZ_RELEASEGROUPID"] = [track.release_group_mbid]
     if track.mbid:
-        audio.tags["MUSICBRAINZ_TRACKID"] = [track.mbid]
+        tags["MUSICBRAINZ_TRACKID"] = [track.mbid]
 
     audio.save()
-    logger.debug("Wrote metadata tags to OGG %s", path)
+    logger.debug("Wrote metadata tags to %s %s", path.suffix.lstrip(".").upper(), path)
 
 
 # KAMP-523: the private tag that carries Bandcamp provenance. The scanner reads

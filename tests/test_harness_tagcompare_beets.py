@@ -567,3 +567,34 @@ def test_e2e_positive_control_real_beets_without_musicbrainz_fails(
     failed = [w for ok, w in pass_results if not ok]
     assert any("beets made no MusicBrainz request" in w for w in failed)
     assert sum(not ok for ok, _ in controls) == len(CONTROLS)
+
+
+@pytest.mark.harness
+@needs_beets
+def test_e2e_positive_control_files_beets_moved_need_the_stamp(
+    tmp_path: Path,
+) -> None:
+    # beets rewrites every tag when it applies; only the stamp maps its
+    # library back. A reader that can't see it must lose every file.
+    def stampless(path: Path, rel: str, hid: str = "") -> TrackTags:
+        return replace(read_tags(path, rel, hid), harness_id=hid)
+
+    _, controls = _control_run(
+        tmp_path,
+        runner=beets_side.run_beets,
+        beets_python=Path(_BEETS),
+        reader=stampless,
+    )
+    assert sum("lost=4" in w and not ok for ok, w in controls) == len(CONTROLS)
+
+
+@pytest.mark.harness
+@needs_beets
+def test_e2e_positive_control_the_child_in_the_beets_venv_without_its_port_guard(
+    tmp_path: Path,
+) -> None:
+    p = BeetsPass("guard-off", tmp_path / "g").create()
+    result = beets_side.run_beets(p, Path(_BEETS), free_port(), port_guard=False)
+    assert result.refused, result.log[-2000:]
+    assert "network self-test failed" in result.log
+    assert result.probe_connections > 0 and not result.marker_ok

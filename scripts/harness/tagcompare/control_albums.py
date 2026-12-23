@@ -117,11 +117,12 @@ _TWO_DISCS = frozenset({"disc-folders", "disc-titles"})
 #: eight, including two where Kamp deliberately keeps the damage (artist,
 #: bandcamp): that contrast is a finding, not a beets failure.
 #:
-#: HYPOTHESES until the local e2e has run (no beets in CI or on the build
-#: machine). Fix them with a written reason before any real-fixture run;
-#: never loosen one silently. Candidate systematic diffs to look for first:
-#: ``compilation`` (beets writes TCMP), ``original_date`` (TDOR from the
-#: release group's 2009), ``track_total`` under ``per_disc_numbering``.
+#: Confirmed against real beets 2.15.0 (the ``-m harness`` e2e, before any
+#: real-fixture run): all eight matched by MBID with a strong
+#: recommendation, distance 0.0 except disc-titles (0.0078, one ``album``
+#: penalty for the "(Disc N)" suffix), and no systematic diff appeared
+#: (``compilation``, ``original_date`` and per-disc ``track_total`` were the
+#: suspects). Change one only with a written reason; never loosen silently.
 BEETS_FIELDS: dict[str, frozenset[str]] = {s.variant: frozenset() for s in CONTROLS}
 BEETS_REASONS: dict[str, str] = {
     "untouched": "matched by MBID and applied: every field from the release",

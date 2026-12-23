@@ -630,8 +630,10 @@ outcome (`control_albums.BEETS_FIELDS`, each with its reason): every control
 carries its release MBID, so beets looks it up, gets a strong
 recommendation, and applies the release over the damage, including the two
 damages Kamp keeps on purpose (the 2:2 artist tie, and the Bandcamp year).
-**These expectations are hypotheses until the local e2e has run**: fix them
-with a written reason, never loosen one silently.
+Confirmed against real beets 2.15.0 before any real-fixture run: all eight
+strong, distance 0.0 (disc-titles 0.0078, an `album` penalty for the
+"(Disc N)" suffix). Change one only with a written reason, never loosen one
+silently.
 
 Output, only when the real pass ran (without `--beets-python` every file is
 byte-identical to before): `beets_albums.csv` and `beets_tracks.csv` (the
@@ -651,12 +653,12 @@ all four files of every control. The real child's guard runs in CI too, on
 Kamp's interpreter: guarded it fails only at `import beets`; with its port
 guard off it reaches the probe and exits 70. With the venv installed,
 `KAMP_BEETS_PYTHON=<venv python> pytest -m harness --no-cov
-tests/test_harness_tagcompare_beets.py` runs the controls through real beets.
+tests/test_harness_tagcompare_beets.py` runs the controls, the no-musicbrainz
+and stampless controls, and the guard-off child through real beets.
 
-Limits: the stand-in's JSON follows beets 2.15.0's public source, and only
-the local e2e proves beets accepts it; re-check it on a beets bump. The
-probe plugin's attribute names are from the same source and unverified
-until then. Not on Windows yet.
+Limits: the stand-in's JSON and the probe plugin's attribute names follow
+beets 2.15.0 (checked against the installed source and the e2e); re-check
+both on a beets bump. Not on Windows yet.
 
 ### Picard spike (user, GUI session)
 

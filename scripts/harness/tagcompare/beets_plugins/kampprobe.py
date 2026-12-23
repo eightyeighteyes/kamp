@@ -12,9 +12,9 @@ Attribute names are from beets 2.15.0's public source
 (``beets/importer/tasks.py``: ``candidates``, ``rec``, ``match``,
 ``choice_flag``, ``paths``; ``beets/autotag/match.py``: ``AlbumMatch``
 ``distance``/``info``/``extra_items``/``extra_tracks``, ``Distance.keys()``,
-``Recommendation``). Unverified against an installed beets: the local e2e
-must confirm a record per album before any number is trusted. Every read
-is defensive, so a renamed attribute shows up as a null, not a crash.
+``Recommendation``), checked against the installed 2.15.0 and its e2e
+(a record per control album). Every read is defensive, so an attribute a
+future beets renames shows up as a null, not a crash.
 """
 
 from __future__ import annotations

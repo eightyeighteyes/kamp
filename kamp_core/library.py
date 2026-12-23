@@ -8106,6 +8106,11 @@ class LibraryIndex:
                 )
                 id_map[uri] = cur.lastrowid  # type: ignore[assignment]
                 genre_writes.append((id_map[uri], _genre_names(t)))
+        # KAMP-838: remember which album each re-read local track belonged to,
+        # before Step 3 re-links it. A tag edit that merges a split album moves
+        # tracks to another row; the album they left needs its aggregates
+        # recomputed, or, once empty, removing (it would list as a 0-track card).
+        prior_album_of = self._album_ids_of([tid for tid, _t in existing_local])
         # Identity/catalog fields, positional for both UPDATE batches (id last).
         _upd = lambda tid, t: (
             t.title,
@@ -8334,8 +8339,17 @@ class LibraryIndex:
         # Step 4 (deferred from above): now that track_sources is populated,
         # recompute the touched albums' denormalized aggregates (art/source/counts),
         # which _refresh_album_aggregates derives from the tracks_with_stats view.
-        if touched_album_ids:
-            self._refresh_album_aggregates(list(touched_album_ids))
+        # KAMP-838: the albums re-read tracks came from count as touched, but
+        # only while they still hold a track. The aggregates over zero tracks
+        # are NULL, and release_date/embedded_art/play_count_avg are NOT NULL,
+        # so refreshing an emptied album raises and rolls back the whole upsert.
+        touched_album_ids |= set(prior_album_of.values())
+        populated = self._album_ids_with_tracks(touched_album_ids)
+        if populated:
+            self._refresh_album_aggregates(sorted(populated))
+        self._prune_albums_emptied_by_move(
+            set(prior_album_of.values()) - populated, prior_album_of
+        )
 
         # Rebuild the FTS index so new/updated tracks are immediately searchable.
         self._rebuild_fts()
@@ -8403,6 +8417,74 @@ class LibraryIndex:
             """,
             album_ids,
         )
+
+    def _album_ids_of(self, track_ids: list[int]) -> dict[int, int]:
+        """Map each of *track_ids* that is linked to an album to its album id."""
+        if not track_ids:
+            return {}
+        ph = ",".join("?" * len(track_ids))
+        return {
+            r["id"]: r["album_id"]
+            for r in self._conn.execute(
+                f"SELECT id, album_id FROM tracks"
+                f" WHERE id IN ({ph}) AND album_id IS NOT NULL",
+                track_ids,
+            ).fetchall()
+        }
+
+    def _album_ids_with_tracks(self, album_ids: set[int]) -> set[int]:
+        """The subset of *album_ids* that at least one track still links to."""
+        if not album_ids:
+            return set()
+        ids = sorted(album_ids)
+        ph = ",".join("?" * len(ids))
+        return {
+            r[0]
+            for r in self._conn.execute(
+                f"SELECT DISTINCT album_id FROM tracks WHERE album_id IN ({ph})", ids
+            ).fetchall()
+        }
+
+    def _prune_albums_emptied_by_move(
+        self, album_ids: set[int], prior_album_of: dict[int, int]
+    ) -> None:
+        """Delete the local albums a re-link just emptied (KAMP-838).
+
+        Scoped to *album_ids* (albums that lost their last track in this
+        upsert), not a library-wide sweep, so an upsert never removes a row
+        it didn't empty. Runs inside the caller's transaction.
+
+        Same guard as ``prune_empty_albums``: a ``sale_item_id`` row may
+        legitimately have no tracks and is kept. The album's ``favorite`` is
+        the one piece of user data on a local album row (track favorites and
+        play counts sit on the track rows, which moved). It is carried to the
+        album that took *all* of the emptied album's tracks; when they went
+        to more than one album, choosing one would be a guess and deleting
+        the row would drop the favorite, so that row is kept.
+        """
+        for album_id in sorted(album_ids):
+            row = self._conn.execute(
+                "SELECT favorite, sale_item_id FROM albums WHERE id = ?"
+                " AND NOT EXISTS (SELECT 1 FROM tracks WHERE album_id = albums.id)",
+                (album_id,),
+            ).fetchone()
+            if row is None or row["sale_item_id"] is not None:
+                continue
+            if row["favorite"]:
+                moved = [tid for tid, aid in prior_album_of.items() if aid == album_id]
+                targets = set(self._album_ids_of(moved).values())
+                if len(targets) != 1:
+                    logger.info(
+                        "Kept emptied favorite album %d: its tracks went to %d albums",
+                        album_id,
+                        len(targets),
+                    )
+                    continue
+                self._conn.execute(
+                    "UPDATE albums SET favorite = 1 WHERE id = ?", (targets.pop(),)
+                )
+            self._conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+            logger.info("Removed album %d: a tag edit moved all its tracks", album_id)
 
     def _attach_loose_local_singles(
         self, track_ids: "list[int] | None" = None
@@ -12566,7 +12648,11 @@ class LibraryScanner:
         # A removal may have emptied an album; prune the now-orphaned local
         # rows so a deleted album folder disappears entirely (KAMP-522) rather
         # than lingering as a zero-track ghost. Only when something was removed
-        # — idle scans never touch the albums table.
+        # — idle scans never touch the albums table. An *update* that empties
+        # an album (a tag edit merging a split album, KAMP-838) is pruned inside
+        # upsert_many, scoped to the albums it emptied: a library-wide sweep here
+        # would also delete the favorite album it deliberately keeps when the
+        # moved tracks went to more than one album.
         if removed:
             pruned = self._index.prune_empty_albums()
             if pruned:

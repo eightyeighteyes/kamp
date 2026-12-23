@@ -116,8 +116,9 @@ disable_error_code = ["import-untyped", "import-not-found", "no-untyped-call", "
 # FLAC tag access (audio.tags is typed as VCFLACDict | MetadataBlock; the union
 # causes false union-attr/index errors on the VCFLACDict branch we always use).
 # scripts/harness/media.py tags synthetic albums the same way. mypy names it
-# harness.media when run on the directory (scripts/ is not a package).
-module = ["kamp_daemon.tagger", "kamp_daemon.mover", "kamp_daemon.artwork", "kamp_core.library", "tests.test_tag_edit", "harness.media", "scripts.harness.media"]
+# harness.media when run on the directory (scripts/ is not a package). The
+# tag-compare reader and stamp (KAMP-834) read and write tags the same way.
+module = ["kamp_daemon.tagger", "kamp_daemon.mover", "kamp_daemon.artwork", "kamp_core.library", "tests.test_tag_edit", "harness.media", "scripts.harness.media", "harness.tagcompare.reader", "harness.tagcompare.stamp", "scripts.harness.tagcompare.reader", "scripts.harness.tagcompare.stamp"]
 disable_error_code = ["no-untyped-call", "attr-defined", "unused-ignore", "union-attr", "index", "var-annotated", "assignment", "arg-type"]
 
 [[tool.mypy.overrides]]

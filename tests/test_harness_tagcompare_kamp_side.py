@@ -73,7 +73,10 @@ def test_the_pipeline_tags_and_moves_an_album_in_a_guarded_child(
     assert result.exit_code == 0, result.log[-3000:]
     assert result.marker_ok
     assert result.probe_connections == 0  # the self-test never reached it
-    assert result.outcomes == [{"item": ITEM, "outcome": "tagged", "error": ""}]
+    # KAMP-836: the missing totals become the file count (4) before the lookup.
+    assert result.outcomes == [
+        {"item": ITEM, "outcome": "tagged", "error": "", "local_repair": "4"}
+    ]
     # Every MusicBrainz request went through the cache to the stand-in.
     assert cache.stats.upstream_calls == len(upstream.requests) > 0
     assert all(r.startswith("/ws/2/") for r in upstream.requests)
@@ -110,3 +113,19 @@ def test_a_child_without_the_port_guard_refuses_itself(tmp_path: Path) -> None:
     assert result.outcomes == []
     assert cache.stats.misses == 0
     assert audio_files(layout.library) == []
+
+
+def test_the_child_reads_the_local_repair_line() -> None:
+    # Pure parsing, no child process.
+    from scripts.harness.tagcompare.child import _local_repair
+    from scripts.harness.tagcompare.run import _repair_counts
+
+    assert _local_repair(["x", "Local repair: 9 change(s) to 5 file(s)"]) == "9"
+    assert _local_repair(["Local repair: skipped (bandcamp_provenance)"]) == "exempt"
+    assert _local_repair(["Pipeline complete"]) == ""  # a pre-KAMP-836 Kamp
+    assert _repair_counts({"a": "9", "b": "0", "c": "exempt", "d": ""}) == {
+        "albums_changed": 1,
+        "fields_changed": 9,
+        "exempt": 1,
+        "not_logged": 1,
+    }

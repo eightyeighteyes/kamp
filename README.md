@@ -12,7 +12,7 @@ your kamp, free
 
 ## features
 
-**love your library** - kamp celebrates the experience of listening with prominent album art, a configurable home page, and fast search. kamp will watch a folder for new files and tag them using musicbrainz. if you don't like what you see, it's easy to edit album and track info. 
+**love your library** - kamp celebrates the experience of listening with prominent album art, a configurable home page, and fast search. kamp will watch a folder for new files and tag them using musicbrainz. before it looks anything up, it makes an album's own tags agree (one album name, one year, track numbers from the file names), so an album shows up as one album even when musicbrainz can't help. if you don't like what you see, it's easy to edit album and track info. 
 
 **support your artists** - kamp integrates with bandcamp to help you get access to the music you support. just sign in to bandcamp and choose how often you want kamp to check, or press the sync button whenever you want to grab your latest acquisitions. your bandcamp wishlist gets a tab of its own, so the records you've been eyeing are never far away, sorted however you like. open one to see its tracks and play it, queue it, or play it next, right alongside your library. changed your mind? take it off your wishlist from kamp, and bandcamp hears about it too. kamp respects each artist's streaming limit: when you've used your free listens, it's time to buy.
 

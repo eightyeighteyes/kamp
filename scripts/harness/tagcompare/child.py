@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import traceback
@@ -214,6 +215,26 @@ def _outcome(messages: list[str]) -> str:
     return "unknown"
 
 
+#: KAMP-836's per-item summary line ("Local repair: N change(s) to M file(s)").
+_LOCAL_REPAIR = re.compile(r"^Local repair: (\d+) change")
+
+
+def _local_repair(messages: list[str]) -> str:
+    """How many fields the local repair wrote, "exempt", or "" (no repair).
+
+    "" is what a Kamp tree from before KAMP-836 gives (it never logs the
+    line), so a before/after run can tell "repaired nothing" from "never
+    tried". A repair that failed logs no count either.
+    """
+    for m in messages:
+        if m.startswith("Local repair: skipped"):
+            return "exempt"
+        match = _LOCAL_REPAIR.match(m)
+        if match:
+            return match.group(1)
+    return ""
+
+
 def main(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     if os.environ.get("KAMP_HARNESS") != "1" or not _marker_present():
@@ -268,6 +289,7 @@ def main(config_path: str) -> int:
             capture = _Capture()
             root.addHandler(capture)
             error = ""
+            repair = ""
             try:
                 pipeline_impl.run(watch / name, config, index_path=None)
                 outcome = _outcome(capture.messages)
@@ -276,11 +298,16 @@ def main(config_path: str) -> int:
                 error = "".join(traceback.format_exception(exc))[-2000:]
             finally:
                 root.removeHandler(capture)
+                repair = _local_repair(capture.messages)
             if outcome == "unknown" and (watch / "errors" / name).exists():
                 outcome = "quarantined: unknown"
-            fh.write(
-                json.dumps({"item": name, "outcome": outcome, "error": error}) + "\n"
-            )
+            record = {
+                "item": name,
+                "outcome": outcome,
+                "error": error,
+                "local_repair": repair,
+            }
+            fh.write(json.dumps(record) + "\n")
             fh.flush()
 
     _dump_index(Path(cfg["db_library"]), library, out / "index_library.json")

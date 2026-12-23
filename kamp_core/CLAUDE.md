@@ -140,6 +140,13 @@ Picard renamed an imported album, the genre enrich wrote to the stale DB paths, 
 - **A new damage kind belongs in the fuzz generator too.** The 200-seed fuzz gained two marker titles, and a throwaway 20,000-seed loop stayed a fixed point.
 - Junk `__MACOSX` tracks still make `_disc_layout` refuse, so a Mac-zipped multi-disc album gets discs but no derived numbers. Follow-up, not fixed here.
 
+## A tag edit that moves tracks between albums — KAMP-838
+Retagging one side of a split album (two album-artist spellings) moves its tracks to the other row on the next scan. `_upsert_many` refreshed only the albums tracks moved *to*, and the scanner pruned only after removals, so the album they left stayed as a zero-track card with stale aggregates (and the favorite on it).
+- **Capture the old `album_id`s before Step 3 re-links the tracks.** After the re-link, "the track's album" is already the new one.
+- **Never run `_refresh_album_aggregates` on an album with no tracks.** Its subqueries are NULL over zero rows, and `release_date`/`embedded_art`/`play_count_avg` are NOT NULL: IntegrityError, and the whole upsert rolls back, so the merge never lands. Filter to albums that still have a track first (`_album_ids_with_tracks`).
+- **Prune only the albums this upsert emptied, inside its transaction** (`_prune_albums_emptied_by_move`), not with a library-wide sweep on every updated scan. Keep the `sale_item_id IS NULL` guard. The album's `favorite` is the only user data on a local album row (track favorites and play counts stay on the moved track rows): it moves to the one album that took all the tracks; with two or more targets the emptied row is kept, because picking one would be a guess.
+- **An idle scan must not execute a single statement against `albums`.** The test checks that with `set_trace_callback`, which is stricter than comparing rows before and after.
+
 ## Memory optimization
 When the goal is a runtime property (memory released, latency reduced), write a test that measures that property *before* implementing the mechanism. Mechanism tests (e.g. "modules removed from sys.modules") can pass while the property test fails — this is exactly what happened with the `sys.modules` eviction approach, which passed all tests but left pymalloc-held pages resident. A property test (measuring process RSS before and after) would have caught this immediately and driven the correct approach (subprocess isolation) from the start.
 

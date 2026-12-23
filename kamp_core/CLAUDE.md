@@ -194,9 +194,9 @@ When the goal is a runtime property (memory released, latency reduced), write a 
 
 ## `PRAGMA synchronous` is explicit, with a test-only OFF override — KAMP-853
 
-- **"Production keeps FULL" used to be a build default.** `_make_conn` set no `synchronous`, and a macOS SQLite reports 1 (NORMAL) in WAL mode while a bare connection reports 2. It now sets `FULL` itself, so every connection says what it does. That is a (small) behaviour change on dev machines whose build defaulted to NORMAL.
+- **Production's mode is SQLite's build default, and this ticket deliberately leaves it alone.** `_make_conn` sets no `synchronous` unless the override is on. A macOS SQLite reports 1 (NORMAL) for a WAL connection while a bare rollback-journal one reports 2, so never hardcode "FULL" in a test: compare against a bare WAL connection's value (`_build_default`). Setting FULL explicitly was tried and rejected: it would slow the user's real macOS DB for a test-infra ticket.
 - **The one override is `KAMP_TEST_SQLITE_SYNCHRONOUS=OFF`, read in `_synchronous_mode()` per connection, literal `OFF` only.** Don't add a second spelling or a second reader; `tests/test_sqlite_synchronous.py` fails if another module names it.
-- **The conftest `sqlite3.connect` wrapper runs before `_make_conn`'s own pragma, so the explicit FULL wins** on a `LibraryIndex` and the wrapper only affects bare connections. A test that reads raw db/-wal bytes takes `@pytest.mark.sqlite_synchronous_full`.
+- **The conftest `sqlite3.connect` wrapper sets OFF on every connection, `LibraryIndex` included**, because `_make_conn` no longer overrides it. So a test of production's mode must take `@pytest.mark.sqlite_synchronous_full`, which drops both the env var and the wrapper; so must a test that reads raw db/-wal bytes.
 
 ## Erasing a value from SQLite: `secure_delete`, `DROP TABLE` and the WAL — KAMP-748
 

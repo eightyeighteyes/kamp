@@ -35,7 +35,8 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     config.addinivalue_line(
         "markers",
-        "sqlite_synchronous_full: keep SQLite at synchronous=FULL for this test "
+        "sqlite_synchronous_full: leave SQLite at its build-default synchronous mode "
+        "(no suite override) for this test "
         "(it inspects raw db/-wal bytes or the pragma itself)",
     )
     os.environ[_SYNC_ENV] = "OFF"

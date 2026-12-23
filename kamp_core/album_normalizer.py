@@ -26,6 +26,12 @@ sees what an earlier one decided:
    disc and none sits at the item root. A disc tag that contradicts its
    folder refuses the whole rule. The disc total is the folder count only
    when the folders are exactly 1..N (N >= 2) and no track carries one.
+1b. **Disc markers in album titles** (KAMP-837): "Druqs [CD1]", "Album
+   (Disc 2)", "Album - Disc Three" lose the marker, and a track with no
+   disc tag takes its number. A number must follow the word ("Disc Wars"
+   is a title), and a title that is only a marker is kept. A marker that
+   contradicts a disc tag refuses the whole rule. The disc total is set as
+   for folders: every track marked, discs exactly 1..N.
 2. **Track numbers** from file names, only where the tag is missing (0 is
    missing), and only when every missing track on the disc yields a number,
    nothing collides, every number fits the disc, and every track that has
@@ -296,22 +302,54 @@ _NUMBER_WORDS = {
     )
 }
 # "Disc 2", "CD1", "cd 01", "Disk One", "Disc 2 - Live". Not "CD1&2",
-# "CD 1-2" or "Disc 1 + 2" (one folder holding two discs), not bare "1".
-_DISC_FOLDER = re.compile(
-    r"^\s*(?:cd|dis[ck])[\s._-]*(\d{1,2}|" + "|".join(_NUMBER_WORDS) + r")\b"
-    r"(?!\s*(?:[&+,/]|-\s*\d|and\b))",
-    re.IGNORECASE,
+# "CD 1-2" or "Disc 1 + 2" (one folder holding two discs), not bare "1",
+# and never the word alone ("Disc Wars"): a number must follow.
+_DISC_MARK = (
+    r"(?:cd|dis[ck])[\s._-]*(?P<n>\d{1,2}|" + "|".join(_NUMBER_WORDS) + r")\b"
+    r"(?!\s*(?:[&+,/]|-\s*\d|and\b))"
 )
+_DISC_FOLDER = re.compile(r"^\s*" + _DISC_MARK, re.IGNORECASE)
+# The same marker at the end of an album title: "Druqs [CD1]", "Album
+# (Disc 2)", "Album - Disc 3", "Album, Disc Two", "Album Disc 2".
+_TITLE_DISC_FORMS = tuple(
+    re.compile(r"^(?P<base>.*?)" + form + r"\s*$", re.IGNORECASE | re.DOTALL)
+    for form in (
+        r"\s*[\(\[]\s*" + _DISC_MARK + r"\s*[\)\]]",
+        r"\s*[-\u2013\u2014:,]\s*" + _DISC_MARK,
+        r"\s+" + _DISC_MARK,
+    )
+)
+_TRAILING_PUNCT = re.compile(r"[\s\-\u2013\u2014:,]+$")
+
+
+def _disc_token(token: str) -> int | None:
+    token = token.lower()
+    disc = _NUMBER_WORDS[token] if token in _NUMBER_WORDS else int(token)
+    return disc or None
+
+
+def title_disc_marker(album: str) -> tuple[str, int] | None:
+    """``(album without its disc marker, disc)`` or None (KAMP-837).
+
+    None when there is no trailing marker, when the marker has no number
+    ("Disc Wars"), or when stripping it would leave nothing ("CD 2").
+    """
+    for form in _TITLE_DISC_FORMS:
+        match = form.match(album)
+        if not match:
+            continue
+        disc = _disc_token(match.group("n"))
+        base = _TRAILING_PUNCT.sub("", _clean(match.group("base")))
+        if disc is None or not base:
+            return None
+        return base, disc
+    return None
 
 
 def _folder_disc(folder: str) -> int | None:
     """The disc a folder's own (leaf) name gives, or None."""
     match = _DISC_FOLDER.match(folder.rsplit("/", 1)[-1])
-    if not match:
-        return None
-    token = match.group(1).lower()
-    disc = _NUMBER_WORDS[token] if token in _NUMBER_WORDS else int(token)
-    return disc or None
+    return _disc_token(match.group("n")) if match else None
 
 
 def _junk_path(rel_path: str) -> bool:
@@ -419,6 +457,49 @@ class _Pass:
                 self.set(t.rel_path, "disc_number", disc, "disc.folder", "heuristic")
             if total:
                 self.set(t.rel_path, "disc_total", total, "disc.folder", "heuristic")
+
+    def disc_titles(self) -> None:
+        """Rule 1b: strip a trailing disc marker from the album (KAMP-837).
+
+        "Druqs [CD1]" / "Druqs [CD2]" become one "Druqs", and the marker is
+        the disc of a track with no disc tag. A marker that contradicts a
+        disc tag (or a folder disc from rule 1a) refuses the whole rule: the
+        titles stay as they are, and the album rule's own disc-marker guard
+        keeps them apart.
+        """
+        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        marked = {
+            t.rel_path: m for t in census for m in [title_disc_marker(t.album)] if m
+        }
+        if not marked:
+            return
+        if any(
+            t.disc_number and t.disc_number != marked[t.rel_path][1]
+            for t in census
+            if t.rel_path in marked
+        ):
+            self.refuse(DISC_ASSIGNMENT_UNKNOWN, "disc_number", "title contradicts")
+            return
+        numbers = {disc for _, disc in marked.values()}
+        count = len(numbers)
+        # As for folders: only every track marked, and discs exactly 1..N.
+        total = (
+            count
+            if count >= 2
+            and len(marked) == len(census)
+            and numbers == set(range(1, count + 1))
+            and not any(t.disc_total for t in census)
+            else None
+        )
+        for t in census:
+            if t.rel_path not in marked:
+                continue
+            base, disc = marked[t.rel_path]
+            self.set(t.rel_path, "album", base, "album.disc_marker", "heuristic")
+            if not t.disc_number:
+                self.set(t.rel_path, "disc_number", disc, "disc.title", "heuristic")
+            if total:
+                self.set(t.rel_path, "disc_total", total, "disc.title", "heuristic")
 
     def layout(self) -> None:
         self.discs = self._disc_layout()
@@ -788,6 +869,7 @@ def assess_album(
         )
     p = _Pass(known, unknown)
     p.disc_folders()
+    p.disc_titles()
     p.layout()
     p.track_numbers()
     p.dominant_text("album")

@@ -29,6 +29,7 @@ from kamp_core.album_normalizer import (
     date_refines,
     harness_transform,
     normalize_album,
+    title_disc_marker,
 )
 from kamp_core.album_tags import (
     TrackTags,
@@ -185,24 +186,126 @@ def test_one_titled_track_never_names_eleven_blank_ones() -> None:
     assert coded(result, "no_dominant_value", "album")
 
 
-def test_disc_marker_titles_are_kept_apart() -> None:
+def _marked_discs(
+    first: str = "Album (Disc 1)",
+    second: str = "Album [CD 2]",
+    discs: tuple[int | None, int | None] = (1, 2),
+) -> list[TrackTags]:
     disc1 = [
-        track(i, album="Album (Disc 1)", disc_number=1, track_total=14)
+        track(i, album=first, disc_number=discs[0], track_total=14)
         for i in range(1, 15)
     ]
     disc2 = [
         track(
             i,
-            album="Album [CD 2]",
-            disc_number=2,
+            album=second,
+            disc_number=discs[1],
             track_total=12,
             stem=f"2-{i:02d} Song {i}",
         )
         for i in range(1, 13)
     ]
-    result = assess_album(disc1 + disc2)
+    return disc1 + disc2
+
+
+def test_disc_marker_titles_become_one_album() -> None:
+    # KAMP-837 (the user's call): "Album (Disc 1)" / "Album [CD 2]" are one
+    # album. Before, they were kept apart as no_dominant_value.
+    tracks = _marked_discs()
+    result = assess_album(tracks)
+    assert set(patched(result, "album").values()) == {"Album"}
+    assert len(patched(result, "album")) == len(tracks)
+    assert {p.rule for p in result.patches if p.field == "album"} == {
+        "album.disc_marker"
+    }
+    assert patched(result, "disc_number") == {}  # the tags already agree
+    assert not coded(result, "no_dominant_value", "album")
+    assert_fixed_point(tracks, result)
+
+
+def test_disc_marker_titles_give_untagged_tracks_their_disc_and_total() -> None:
+    tracks = _marked_discs(discs=(None, None))
+    result = assess_album(tracks)
+    view = apply_patches(tracks, result.patches)
+    assert {t.album for t in view} == {"Album"}
+    assert [t.disc_number for t in view] == [1] * 14 + [2] * 12
+    assert {t.disc_total for t in view} == {2}
+    assert "disc_assignment_unknown" not in codes(result)
+    assert_fixed_point(tracks, result)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Druqs [CD1]", ("Druqs", 1)),
+        ("Foundation Ska (CD2)", ("Foundation Ska", 2)),
+        ("Album (Disc 2)", ("Album", 2)),
+        ("Album [cd 01]", ("Album", 1)),
+        ("Album - Disc 3", ("Album", 3)),
+        ("Album, Disc Two", ("Album", 2)),
+        ("Album Disc 2", ("Album", 2)),
+        ("Bomber (Disk One)", ("Bomber", 1)),
+        ("Album \u2013 CD 2", ("Album", 2)),
+        # Not a disc marker: the word alone, a range, nothing left, mid-title.
+        ("Disc Wars", None),
+        ("Floppy Disk Overdrive", None),
+        ("Album (CD 1-2)", None),
+        ("Album (Disc 1 & 2)", None),
+        ("CD 2", None),
+        ("(Disc 1)", None),
+        ("Disc 2 Live Sessions", None),
+        ("Album (Disc 0)", None),
+    ],
+)
+def test_title_disc_marker_forms(title: str, expected: tuple[str, int] | None) -> None:
+    assert title_disc_marker(title) == expected
+
+
+def test_a_title_marker_contradicting_a_disc_tag_refuses_the_rule() -> None:
+    tracks = _marked_discs(discs=(1, 3))
+    result = assess_album(tracks)
     assert patched(result, "album") == {}
+    assert patched(result, "disc_number") == {}
+    assert coded(result, "disc_assignment_unknown", "disc_number")
+    # The album rule's own guard still keeps the two titles apart.
     assert coded(result, "no_dominant_value", "album")
+
+
+def test_a_title_that_is_only_a_marker_is_kept() -> None:
+    tracks = album(4, album="CD 2")
+    assert assess_album(tracks).patches == ()
+
+
+def test_a_disc_word_without_a_number_is_a_title() -> None:
+    tracks = album(4, album="Disc Wars")
+    assert assess_album(tracks).patches == ()
+
+
+def test_a_single_marked_disc_gets_its_disc_and_no_total() -> None:
+    tracks = album(10, album="Bomber (Disk One)")
+    result = assess_album(tracks)
+    assert set(patched(result, "album").values()) == {"Bomber"}
+    assert set(patched(result, "disc_number").values()) == {1}
+    assert patched(result, "disc_total") == {}
+    assert_fixed_point(tracks, result)
+
+
+def test_a_title_marker_agreeing_with_its_folder_strips_the_title() -> None:
+    tracks = [
+        replace(t, album=f"Druqs [CD{t.rel_path[6]}]")
+        for t in _disc_folders("Disc 01", "Disc 02")
+    ]
+    result = assess_album(tracks)
+    view = apply_patches(tracks, result.patches)
+    assert {t.album for t in view} == {"Druqs"}
+    assert sorted({(t.disc_number, t.disc_total) for t in view}) == [(1, 2), (2, 2)]
+    assert_fixed_point(tracks, result)
+
+
+def test_a_bandcamp_album_keeps_its_disc_marker_title() -> None:
+    tracks = _marked_discs(discs=(None, None))
+    edit(tracks, 0, sale_item_id="123")
+    assert assess_album(tracks).patches == ()
 
 
 def test_an_album_with_no_album_tag_at_all_is_reported() -> None:
@@ -980,7 +1083,14 @@ def _random_album(rng: random.Random) -> list[TrackTags]:
     for i in range(count):
         roll = rng.random()
         if roll < 0.1:
-            edit(tracks, i, album=rng.choice(["", "album", "Other", "ALBUM "]))
+            # Disc-marker titles since KAMP-837 (rule 1b).
+            edit(
+                tracks,
+                i,
+                album=rng.choice(
+                    ["", "album", "Other", "ALBUM ", "Album (Disc 2)", "Album [CD1]"]
+                ),
+            )
         elif roll < 0.2:
             edit(tracks, i, album_artist=rng.choice(["", "artist", "Various", "B"]))
         elif roll < 0.3:

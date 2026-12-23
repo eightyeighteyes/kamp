@@ -155,6 +155,72 @@ def test_disc_folders_are_repaired_when_musicbrainz_is_skipped(
     ] * 2
 
 
+def test_an_applied_musicbrainz_release_sets_the_disc_count_over_the_folders(
+    config: Config,  # noqa: F811
+) -> None:
+    # The user's call: MusicBrainz wins when Kamp is confident, and
+    # "confident" is the existing matcher and gate applying the release
+    # (no new score). Two folders, a three-medium release: 3 is written.
+    # Guard: the writer already let an applied total_discs win.
+    assert config.paths.watch_folder is not None
+    item = config.paths.watch_folder / "Two Disc Set"
+    _two_disc_item(item, tpos=False)
+    release = _release(DISC_TITLES + (("Bonus A",),))
+    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+        run(item, config)
+    tracks = _library(config)
+    assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 3)] * 3 + [
+        (2, 3)
+    ] * 3
+
+
+def test_a_release_the_gate_skips_leaves_the_folder_disc_count(
+    config: Config,  # noqa: F811
+) -> None:
+    # The other half: a release the conflict gate refuses is not applied,
+    # so the folder count (2) stands, not the release's 3. Guard: the gate
+    # is unchanged by KAMP-837.
+    assert config.paths.watch_folder is not None
+    item = config.paths.watch_folder / "Two Disc Set"
+    _two_disc_item(item, tpos=False)
+    release = _release(DISC_TITLES + (("Bonus A",),), artist="Someone Else")
+    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+        run(item, config)
+    tracks = _library(config)
+    assert len(tracks) == 6
+    assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 2)] * 3 + [
+        (2, 2)
+    ] * 3
+    assert {t.release_mbid for t in tracks} == {""}  # MB was not applied
+
+
+def test_disc_marker_titles_import_as_one_album_with_two_discs(
+    config: Config,  # noqa: F811
+) -> None:
+    # The user's call: strip "(Disc N)" from album titles. Red before the
+    # rule: the titles stayed apart (no_dominant_value) and no disc was set,
+    # so a player showed two albums. All in one folder, MusicBrainz skipped.
+    assert config.paths.watch_folder is not None and config.paths.library is not None
+    item = config.paths.watch_folder / "Marked"
+    for d in (1, 2):
+        for n in (1, 2):
+            _mp3(
+                item / f"{d}-{n:02d} - Song {d}-{n}.mp3",
+                album=f"Marked (Disc {d})",
+                artist="Duo Example",
+                title=f"Song {d}-{n}",
+                trck=f"{n}/2",
+                mbid="rel-marked",
+            )
+    run(item, config)
+    tracks = _library(config)
+    assert {t.album for t in tracks} == {"Marked"}
+    assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 2)] * 2 + [
+        (2, 2)
+    ] * 2
+    assert len({p.parent for p in config.paths.library.rglob("*.mp3")}) == 1
+
+
 def test_same_named_tracks_on_two_discs_are_both_kept(
     config: Config,  # noqa: F811
 ) -> None:

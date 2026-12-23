@@ -81,6 +81,59 @@ def _sample_track(file_path: Path) -> Track:
     )
 
 
+def _split_album(lib: Path, guest_dates: tuple[str, str] = ("2020", "2020")) -> None:
+    """One release split into two album rows by an album-artist spelling.
+
+    Tracks 01-02 read ``Band / Foo`` (2019); 03-04 read ``Band feat. Guest /
+    Foo`` with *guest_dates*. ``UNIQUE(album_artist, album)`` makes them two
+    albums, the shape a tag edit later merges (KAMP-838).
+    """
+    for n, (artist, date) in enumerate(
+        [("Band", "2019"), ("Band", "2019")]
+        + [("Band feat. Guest", d) for d in guest_dates],
+        start=1,
+    ):
+        _make_mp3(
+            lib / f"0{n}.mp3",
+            title=f"Song {n}",
+            artist="Band",
+            album_artist=artist,
+            album="Foo",
+            release_date=date,
+            track=str(n),
+        )
+
+
+def _retag(path: Path, **tags: str) -> None:
+    """Rewrite *path*'s tags, keeping the others, and move its mtime forward.
+
+    The explicit ``os.utime`` makes the scanner see the edit on every
+    platform: a rewrite in the same clock tick can keep the old mtime.
+    """
+    old = _read_tags(path)
+    assert old is not None
+    merged = {
+        "title": old.title,
+        "artist": old.artist,
+        "album_artist": old.album_artist,
+        "album": old.album,
+        "release_date": old.release_date,
+        "track": str(old.track_number),
+        **tags,
+    }
+    mtime = path.stat().st_mtime
+    _make_mp3(path, **merged)
+    os.utime(path, (mtime + 10, mtime + 10))
+
+
+def _table_rows(index: "LibraryIndex", table: str) -> list[dict[str, Any]]:
+    return [dict(r) for r in index._conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+
+
+def _album_table(index: "LibraryIndex") -> list[dict[str, Any]]:
+    return _table_rows(index, "albums")
+
+
 def _mirror_stats(index: "LibraryIndex") -> None:
     """Propagate every track's legacy stat columns into track_stats (KAMP-542).
 
@@ -2554,6 +2607,235 @@ class TestLibraryScanner:
         index.close()
 
         assert "Fork" in albums
+
+    # -- KAMP-838: a tag edit that moves tracks between albums -----------------
+    # A split album (same title, two album-artist spellings) is two album rows.
+    # Retagging one side to match the other moves its tracks on the next scan;
+    # the album they left must not survive as a zero-track card, and its
+    # aggregates must follow the tracks that remain.
+
+    def test_scan_merge_by_tag_edit_removes_the_emptied_album(
+        self, tmp_path: Path
+    ) -> None:
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib)
+
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        assert {a.album_artist for a in index.albums()} == {"Band", "Band feat. Guest"}
+
+        for name in ("03.mp3", "04.mp3"):
+            _retag(lib / name, album_artist="Band", release_date="2020")
+        result = scanner.scan(lib)
+        rows = _album_table(index)
+        albums = index.albums()
+        index.close()
+
+        assert result.updated == 2
+        assert [(r["album_artist"], r["album"]) for r in rows] == [("Band", "Foo")]
+        assert [a.track_count for a in albums] == [4]
+        # The surviving album's aggregates include the tracks it gained.
+        assert rows[0]["release_date"] == "2020"
+
+    def test_scan_partial_merge_recomputes_the_album_left_behind(
+        self, tmp_path: Path
+    ) -> None:
+        """Moving only some tracks out must refresh the old album, not crash.
+
+        Track 03 carries the old album's latest date; once it leaves, the old
+        album's release_date must fall back to its remaining track's.
+        """
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib, guest_dates=("2021", "2020"))
+
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        _retag(lib / "03.mp3", album_artist="Band", release_date="2021")
+        scanner.scan(lib)
+        by_artist = {r["album_artist"]: r for r in _album_table(index)}
+        counts = {a.album_artist: a.track_count for a in index.albums()}
+        index.close()
+
+        assert counts == {"Band": 3, "Band feat. Guest": 1}
+        assert by_artist["Band feat. Guest"]["release_date"] == "2020"
+        assert by_artist["Band"]["release_date"] == "2021"
+
+    def test_upsert_moving_every_track_out_of_an_album_does_not_raise(
+        self, tmp_path: Path
+    ) -> None:
+        """Refreshing an emptied album would write NULL into NOT NULL columns.
+
+        ``release_date``/``embedded_art``/``play_count_avg`` are NOT NULL and
+        their aggregates are NULL over zero tracks: refreshing the emptied
+        album raises IntegrityError and rolls back the whole upsert.
+        """
+        index = LibraryIndex(tmp_path / "library.db")
+        a = _sample_track(tmp_path / "01.mp3")
+        b = _sample_track(tmp_path / "02.mp3")
+        b.album = "Elsewhere"
+        index.upsert_many([a, b])
+
+        b.album = "The Album"
+        index.upsert_many([b])  # must not raise
+        rows = _album_table(index)
+        index.close()
+
+        assert [r["album"] for r in rows] == ["The Album"]
+
+    def test_idle_scan_never_touches_albums(self, tmp_path: Path) -> None:
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib)
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        # An orphan a prune would delete: an idle scan must leave it alone.
+        index._conn.execute(
+            "INSERT INTO albums (album_artist, album) VALUES ('Nobody', 'Orphan')"
+        )
+        index._conn.commit()
+        before = _album_table(index)
+
+        statements: list[str] = []
+        index._conn.set_trace_callback(statements.append)
+        result = scanner.scan(lib)
+        index._conn.set_trace_callback(None)
+        after = _album_table(index)
+        index.close()
+
+        assert result.updated == 0 and result.added == 0 and result.removed == 0
+        assert after == before
+        assert not [s for s in statements if "albums" in s.lower()]
+
+    def test_merge_scan_spares_bandcamp_album_left_without_local_tracks(
+        self, tmp_path: Path
+    ) -> None:
+        """A sale_item_id album emptied by a tag edit is kept, and not refreshed.
+
+        Bandcamp-backed rows may legitimately have no tracks (KAMP-522), and
+        refreshing a trackless row is the NOT NULL crash above.
+        """
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _make_mp3(lib / "01.mp3", title="One", album="Bought", album_artist="Seller")
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        conn = index._conn
+        conn.execute(
+            "INSERT INTO bandcamp_collection (sale_item_id, mode) VALUES ('sid-5', 'local')"
+        )
+        conn.execute("UPDATE albums SET sale_item_id = 'sid-5' WHERE album = 'Bought'")
+        conn.commit()
+        bought_before = [r for r in _album_table(index) if r["album"] == "Bought"]
+
+        _retag(lib / "01.mp3", album="Renamed", album_artist="Seller")
+        scanner.scan(lib)
+        rows = {r["album"]: r for r in _album_table(index)}
+        index.close()
+
+        assert set(rows) == {"Bought", "Renamed"}
+        assert [rows["Bought"]] == bought_before
+
+    def test_merge_carries_the_emptied_albums_favorite_to_its_one_target(
+        self, tmp_path: Path
+    ) -> None:
+        """A favorite on the album being emptied moves to the album that took
+        all of its tracks, so a merge never drops the user's choice. Track
+        favorites and play counts live on the (re-linked) track rows."""
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib)
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        index.toggle_album_favorite("Band feat. Guest", "Foo", True)
+        index.set_favorite(lib / "03.mp3", True)
+        index.record_played(lib / "04.mp3")
+
+        for name in ("03.mp3", "04.mp3"):
+            _retag(lib / name, album_artist="Band", release_date="2020")
+        scanner.scan(lib)
+        rows = _album_table(index)
+        tracks = {t.file_path.name: t for t in index.all_tracks()}
+        index.close()
+
+        assert [(r["album_artist"], r["favorite"]) for r in rows] == [("Band", 1)]
+        assert tracks["03.mp3"].favorite is True
+        assert tracks["04.mp3"].play_count == 1
+
+    def test_merge_keeps_a_favorite_album_whose_tracks_went_two_ways(
+        self, tmp_path: Path
+    ) -> None:
+        """With no single merge target, the favorite stays on its own row.
+
+        Moving it onto either album would be a guess, and deleting the row
+        would drop it, so the emptied favorite album is left in place.
+        """
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib)
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        index.toggle_album_favorite("Band feat. Guest", "Foo", True)
+
+        _retag(lib / "03.mp3", album_artist="Band", release_date="2020")
+        _retag(lib / "04.mp3", album_artist="Band", album="Bar", release_date="2020")
+        scanner.scan(lib)
+        rows = {(r["album_artist"], r["album"]): r for r in _album_table(index)}
+        index.close()
+
+        assert set(rows) == {
+            ("Band", "Foo"),
+            ("Band", "Bar"),
+            ("Band feat. Guest", "Foo"),
+        }
+        assert rows[("Band feat. Guest", "Foo")]["favorite"] == 1
+        assert rows[("Band", "Foo")]["favorite"] == 0
+        assert rows[("Band", "Bar")]["favorite"] == 0
+
+    def test_merge_then_mtime_bump_and_rescan_changes_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """KAMP-759: a one-scan test can't see a second-scan change.
+
+        After the merge scan, bump every file's mtime and scan again: the
+        re-read must leave ``tracks`` and ``albums`` as they were (only the
+        art cache-buster, which *is* the newest mtime, moves) and one album.
+        """
+        lib = tmp_path / "music"
+        lib.mkdir()
+        _split_album(lib)
+        index = LibraryIndex(tmp_path / "library.db")
+        scanner = LibraryScanner(index)
+        scanner.scan(lib)
+        for name in ("03.mp3", "04.mp3"):
+            _retag(lib / name, album_artist="Band", release_date="2020")
+        scanner.scan(lib)
+        tracks_before = _table_rows(index, "tracks")
+        albums_before = _album_table(index)
+
+        bumped = 0.0
+        for p in sorted(lib.glob("*.mp3")):
+            new_mtime = p.stat().st_mtime + 100
+            os.utime(p, (new_mtime, new_mtime))
+            bumped = max(bumped, new_mtime)
+        result = scanner.scan(lib)
+        tracks_after = _table_rows(index, "tracks")
+        albums_after = _album_table(index)
+        index.close()
+
+        assert result.updated == 4
+        assert tracks_after == tracks_before
+        assert len(albums_after) == 1
+        assert albums_after[0]["art_version"] == pytest.approx(bumped)
+        strip = lambda rows: [{**r, "art_version": None} for r in rows]
+        assert strip(albums_after) == strip(albums_before)
 
     def test_scan_reads_m4a_tags(self, tmp_path: Path) -> None:
         lib = tmp_path / "music"

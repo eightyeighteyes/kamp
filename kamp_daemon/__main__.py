@@ -226,6 +226,11 @@ def main() -> None:
         help="Extension package name whose writes should be reverted.",
     )
 
+    # recheck subcommand (KAMP-838); options live beside the logic.
+    from .recheck_cli import add_parser as _add_recheck_parser
+
+    _add_recheck_parser(subparsers)
+
     # config subcommand
     config_parser = subparsers.add_parser(
         "config",
@@ -293,6 +298,13 @@ def main() -> None:
     if command == "logout":
         _cmd_logout()
         return
+
+    # Re-check is local only: dispatched before the MusicBrainz agent is set,
+    # and it opens its own DB connection.
+    if command == "recheck":
+        from .recheck_cli import main as _recheck_main
+
+        sys.exit(_recheck_main(args))
 
     if command == "test-notify":
         _cmd_test_notify(getattr(args, "type"))
@@ -1976,8 +1988,33 @@ def _cmd_daemon(
                 lib_watcher.suppress_paths({old_p, new_p})
             lib_watcher.scan_now()
 
+    def _before_tags_rewrite(paths: "list[Path]") -> None:
+        """KAMP-838: suppress watcher events for files Re-check will write.
+
+        Must run before the write: an MP3 whose tag grows is rewritten, and
+        its created + dir-modified events would schedule a second scan.
+        """
+        if lib_watcher is not None:
+            lib_watcher.suppress_paths(set(paths))
+
+    def _on_tags_rewritten(paths: "list[Path]") -> None:
+        """KAMP-838: Re-check rewrote tags; exactly one scan.
+
+        An in-place save fires only a file-modified event, which the library
+        watcher ignores, so without this scan the DB would keep the old tags.
+        """
+        if lib_watcher is not None:
+            lib_watcher.suppress_paths(set(paths))
+            lib_watcher.scan_now()
+        else:
+            threading.Thread(
+                target=_on_library_change, daemon=True, name="recheck-scan"
+            ).start()
+
     app.state.on_track_file_moved = _on_track_file_moved
     app.state.on_album_tracks_moved = _on_album_tracks_moved
+    app.state.on_tags_rewritten = _on_tags_rewritten
+    app.state.before_tags_rewrite = _before_tags_rewrite
 
     def _is_locked(track_id: int) -> bool:
         c = queue.current()

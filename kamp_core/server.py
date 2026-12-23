@@ -757,6 +757,14 @@ class TrackMetaRequest(BaseModel):
     mb_recording_id: str
 
 
+class RecheckApplyRequest(BaseModel):
+    """Apply the Re-check preview named by *token* (KAMP-838)."""
+
+    album_artist: str
+    album: str
+    token: str
+
+
 class AlbumTagsRequest(BaseModel):
     album: str | None = None
     album_artist: str | None = None
@@ -1771,6 +1779,19 @@ def create_app(
     # Batch variant for album rename: suppress all moved pairs, then one scan.
     # Signature: (pairs: list[tuple[Path, Path]]) -> None
     app.state.on_album_tracks_moved = None
+    # KAMP-838: after Re-check rewrites tags in place. An in-place write fires
+    # no library-watcher event, so the daemon wires this to suppress + one
+    # scan_now(). Signature: (paths: list[Path]) -> None
+    app.state.on_tags_rewritten = None
+    # KAMP-838: called with the unit's files BEFORE Re-check writes them. A
+    # save that grows an MP3's tag rewrites the file, and the created + dir
+    # modified events would schedule a second, debounced scan; suppressing
+    # after the write is too late. Signature: (paths: list[Path]) -> None
+    app.state.before_tags_rewrite = None
+    # KAMP-838: runs a Re-check plan/apply, (op, unit, token=, locked=) ->
+    # JSON. None means the daemon's spawn worker (imported lazily: kamp_core
+    # must not import kamp_daemon at module level). Tests set an inline one.
+    app.state.recheck_runner = None
 
     # Pending debuff timer for last_played writes on skip endpoints (next/prev/skip-to).
     # Stored as a mutable cell so endpoint closures can replace it without nonlocal.
@@ -2541,6 +2562,98 @@ def create_app(
     def set_album_favorite(req: AlbumFavoriteRequest) -> dict[str, Any]:
         index.toggle_album_favorite(req.album_artist, req.album, req.favorite)
         return {"ok": True}
+
+    # ------------------------------------------------------------ Re-check
+    # KAMP-838. Sync handlers, so FastAPI runs them on its thread pool and the
+    # event loop never waits on the directory listing or the spawn child.
+    # One Re-check at a time: two applies over one unit would each pass the
+    # token check and race on the same files.
+    _recheck_lock = _threading.Lock()
+
+    def _recheck_run(op: str, unit: Any, **kwargs: Any) -> dict[str, Any]:
+        runner = app.state.recheck_runner
+        if runner is None:
+            from kamp_daemon.recheck_worker import run_recheck_in_subprocess
+
+            runner = run_recheck_in_subprocess
+        result: dict[str, Any] = runner(op, unit, **kwargs)
+        return result
+
+    def _recheck_unit(album_artist: str, album: str) -> Any:
+        from kamp_core.recheck import build_units, unit_for_album
+
+        unit = unit_for_album(build_units(index.recheck_rows()), album_artist, album)
+        if unit is not None:
+            return unit
+        if index.album_name_exists(album_artist, album):
+            raise HTTPException(
+                status_code=422, detail="Only local albums can be re-checked"
+            )
+        raise HTTPException(status_code=404, detail="Album not found")
+
+    def _recheck_locked_paths() -> list[str]:
+        """Files Re-check must not write: playing, or armed as the gapless next."""
+        tracks = (queue.current(), queue.peek_next())
+        return [str(t.file_path) for t in tracks if t is not None and not t.is_remote]
+
+    def _recheck_rescan(paths: list[Path]) -> None:
+        hook = getattr(app.state, "on_tags_rewritten", None)
+        if hook is not None:
+            try:
+                hook(paths)
+                return
+            except Exception:
+                logger.exception("on_tags_rewritten callback raised")
+        # No daemon hook (`kamp server`) or it failed: scan here, or the DB
+        # keeps the old tags until something else triggers a scan.
+        lib_path: Path | None = _state["library_path"]
+        if lib_path is not None:
+            from kamp_core.library import LibraryScanner
+
+            LibraryScanner(index).scan(lib_path)
+        _notify_library_changed()
+
+    @app.post("/api/v1/albums/recheck/preview")
+    def recheck_preview(album_artist: str, album: str) -> dict[str, Any]:
+        """What Re-check would change on this album's files. Writes nothing."""
+        if not _recheck_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Re-check is already running")
+        try:
+            return _recheck_run("plan", _recheck_unit(album_artist, album))
+        finally:
+            _recheck_lock.release()
+
+    @app.post("/api/v1/albums/recheck/apply")
+    def recheck_apply(req: RecheckApplyRequest) -> dict[str, Any]:
+        """Write the preview named by ``req.token``, then rescan once.
+
+        409 when the files changed since the preview (the user would get
+        writes they never saw) or another Re-check is running. The playing
+        and queued-next files are left alone and listed as skipped.
+        """
+        if not _recheck_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Re-check is already running")
+        try:
+            unit = _recheck_unit(req.album_artist, req.album)
+            before = getattr(app.state, "before_tags_rewrite", None)
+            if before is not None:
+                try:
+                    before([Path(unit.root) / rel for rel in unit.files])
+                except Exception:
+                    logger.exception("before_tags_rewrite callback raised")
+            result = _recheck_run(
+                "apply", unit, token=req.token, locked=_recheck_locked_paths()
+            )
+        finally:
+            _recheck_lock.release()
+        if result.get("status") == "stale":
+            raise HTTPException(
+                status_code=409, detail="Files changed since the preview"
+            )
+        if result.get("written"):
+            root = Path(result["root"])
+            _recheck_rescan([root / w["path"] for w in result["written"]])
+        return result
 
     @app.patch("/api/v1/albums/tags")
     def patch_album_tags(

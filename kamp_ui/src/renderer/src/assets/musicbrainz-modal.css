@@ -27,6 +27,57 @@
   gap: 16px;
 }
 
+/* Re-check tags (KAMP-838). The body caps its own height (max-height, not
+   flex-grow: a flex body collapses to 0 under a max-height-only parent). */
+.recheck-modal {
+  width: min(560px, 92vw);
+  padding: 24px;
+  gap: 16px;
+}
+
+.recheck-modal .modal-body {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.recheck-modal__banner,
+.recheck-modal__refused {
+  margin: 0 0 8px;
+}
+
+.recheck-modal__folder {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.recheck-modal__group ul,
+.recheck-modal__outcomes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recheck-modal__file {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+}
+
+.recheck-modal__name {
+  color: var(--text);
+}
+
+.recheck-modal__kept {
+  font-style: italic;
+}
+
+.recheck-modal__failed {
+  color: var(--text);
+}
+
 /* Merge-genre target picker (KAMP-607) */
 .merge-genre-filter {
   width: 100%;

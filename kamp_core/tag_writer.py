@@ -138,6 +138,37 @@ def _check(name: str, value: object) -> None:
         raise ValueError(f"compilation must be True, False or None, got {value!r}")
 
 
+def plan_track_fields(
+    current: TrackTags, fields: Mapping[str, PatchValue]
+) -> WriteResult:
+    """What :func:`write_track_fields` would do to a file that reads as *current*.
+
+    Pure (KAMP-838): Re-check previews with it and applies with the writer,
+    which calls it, so a preview can never promise a write the writer would
+    not make. Raises ``ValueError`` as the writer does.
+    """
+    for name, value in fields.items():
+        _check(name, value)
+    number = fields.get("track_number", current.track_number)
+    disc = fields.get("disc_number", current.disc_number)
+    unsatisfiable = []
+    if "track_total" in fields and not number:
+        unsatisfiable.append("track_total")
+    if "disc_total" in fields and not disc:
+        unsatisfiable.append("disc_total")
+    wanted = {
+        name
+        for name, value in fields.items()
+        if name not in unsatisfiable and getattr(current, name) != value
+    }
+    order = [n for n in WRITABLE_FIELDS if n in fields]
+    return WriteResult(
+        written=tuple(n for n in order if n in wanted),
+        unchanged=tuple(n for n in order if n not in wanted and n not in unsatisfiable),
+        unsatisfiable=tuple(n for n in order if n in unsatisfiable),
+    )
+
+
 def write_track_fields(path: Path, fields: Mapping[str, PatchValue]) -> WriteResult:
     """Write *fields* to *path*, touching only the ones that differ.
 
@@ -153,27 +184,10 @@ def write_track_fields(path: Path, fields: Mapping[str, PatchValue]) -> WriteRes
     current = read_track_tags(path, path.name)
     if not current.read_ok:
         raise TagWriteRefused(f"{path}: tags could not be read")
-
-    number = fields.get("track_number", current.track_number)
-    disc = fields.get("disc_number", current.disc_number)
-    unsatisfiable = []
-    if "track_total" in fields and not number:
-        unsatisfiable.append("track_total")
-    if "disc_total" in fields and not disc:
-        unsatisfiable.append("disc_total")
-    wanted = {
-        name: value
-        for name, value in fields.items()
-        if name not in unsatisfiable and getattr(current, name) != value
-    }
-    order = [n for n in WRITABLE_FIELDS if n in fields]
-    result = WriteResult(
-        written=tuple(n for n in order if n in wanted),
-        unchanged=tuple(n for n in order if n not in wanted and n not in unsatisfiable),
-        unsatisfiable=tuple(n for n in order if n in unsatisfiable),
-    )
-    if not wanted:
+    result = plan_track_fields(current, fields)
+    if not result.written:
         return result
+    wanted = {name: fields[name] for name in result.written}
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         _write_mp3(path, current, wanted)

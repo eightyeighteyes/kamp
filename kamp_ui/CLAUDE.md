@@ -54,6 +54,11 @@ Now Playing's "Copy Bandcamp link" read only the library album's `album_url`, so
 - **A context menu that renders nothing must not swallow the right-click.** Return before `preventDefault` when there is no target, as the handler already did.
 - **Stub `navigator.clipboard.writeText` over CDP and read back what it was given.** That checks the copied value, not just that a menu item exists, and it never touches the real clipboard.
 
+## Following an album the server renamed — KAMP-838
+Re-check can rename the open album: it strips "(Disc 1)" or joins an album artist. The page has to move to the new key, but only after the rescan lists it, because opening it earlier shows no tracks.
+- **There is no vitest.** `npm test` is `node --test` over `src/main` and `src/shared`. Put a component's decisions (grouping, button state, which album to follow) in `src/shared/<name>.ts` and test them there. The component keeps only rendering and fetches.
+- **Scope a "do it once the data arrives" effect with the key it started from, rather than clearing state in the effect.** `react-hooks/set-state-in-effect` is a lint error. Store `{ from, to }`, and act only while the open album is still `from`. Once the page moves, to the target or anywhere else, the effect can never fire again.
+
 ## Sandboxed iframes (community extensions)
 
 - **srcdoc iframes inherit the parent document's CSP** — even if the srcdoc has its own `<meta http-equiv=Content-Security-Policy>`, the parent's CSP overrides script-src. To allow an inline script, hash-whitelist it in the parent CSP (`'sha256-...'` in `src/renderer/index.html`). Recompute the hash every time the shim changes: `node -e "const s='...';console.log('sha256-'+require('crypto').createHash('sha256').update(s,'utf8').digest('base64'))"`.

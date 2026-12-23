@@ -9,6 +9,7 @@
 import { trackArtPath } from '../../../shared/wishlistTrack'
 import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
+import type { RecheckPlan, RecheckResult } from '../../../shared/recheck'
 
 // One way to obtain a track's bytes (KAMP-537). A track has one row per
 // delivery — a local file and/or a bandcamp stream.
@@ -1275,6 +1276,47 @@ export async function fetchMusicBrainzCandidates(
   }
   const data = (await res.json()) as { candidates: MusicBrainzCandidate[] }
   return data.candidates
+}
+
+// KAMP-838: Re-check tags. Local only (no MusicBrainz): the daemon plans a
+// repair from the album's own files and writes it back on Apply. The token
+// ties Apply to the files the preview read; a 409 means they changed.
+async function _recheckPost<T>(path: string, init: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: 'POST',
+    ...init,
+    headers: _authHeaders(init.body ? { 'Content-Type': 'application/json' } : undefined)
+  })
+  if (!res.ok) {
+    let message = `${res.status} ${res.statusText}`
+    try {
+      const json = (await res.json()) as { detail?: string }
+      if (json.detail && typeof json.detail === 'string') message = json.detail
+    } catch {
+      // ignore: keep the status line
+    }
+    throw new Error(message)
+  }
+  return (await res.json()) as T
+}
+
+export function recheckAlbumPreview(
+  albumArtist: string,
+  album: string,
+  signal?: AbortSignal
+): Promise<RecheckPlan> {
+  const params = new URLSearchParams({ album_artist: albumArtist, album })
+  return _recheckPost(`/api/v1/albums/recheck/preview?${params}`, { signal })
+}
+
+export function recheckAlbumApply(
+  albumArtist: string,
+  album: string,
+  token: string
+): Promise<RecheckResult> {
+  return _recheckPost('/api/v1/albums/recheck/apply', {
+    body: JSON.stringify({ album_artist: albumArtist, album, token })
+  })
 }
 
 export async function fetchMusicBrainzRelease(

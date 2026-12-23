@@ -21,6 +21,7 @@ from kamp_core.tag_reader import read_track_tags
 from kamp_core.tag_writer import (
     TagWriteRefused,
     apply_patches_to_files,
+    plan_track_fields,
     write_track_fields,
 )
 
@@ -310,3 +311,56 @@ def _set_disc_number(path: Path, disc: int) -> None:
         mp4.save()
     else:
         _vorbis(path, {"DISCNUMBER": str(disc)})
+
+
+# ------------------------------------------------- KAMP-838: plan, then write
+
+#: Field sets that exercise every branch of the writer's decision: written,
+#: already right, and unsatisfiable totals.
+_PLAN_CASES: list[dict[str, Any]] = [
+    {"album": "Kid A", "date": "2000"},
+    {"track_total": 9},
+    {"disc_total": 2},
+    {"track_number": 4, "track_total": 9},
+    {"disc_number": 2, "disc_total": 2},
+    {"album": "Same", "compilation": None},
+]
+
+
+@pytest.mark.parametrize("suffix", FORMATS)
+@pytest.mark.parametrize("fields", _PLAN_CASES)
+def test_plan_track_fields_predicts_exactly_what_the_write_does(
+    tmp_path: Path, make_audio: MakeAudio, suffix: str, fields: dict[str, Any]
+) -> None:
+    # Re-check (KAMP-838) previews with plan_track_fields and applies with
+    # write_track_fields, so "apply = preview" holds only if they agree.
+    path = make_audio(tmp_path / f"a{suffix}")
+    write_track_fields(path, {"album": "Same"})
+    before = path.read_bytes()
+    planned = plan_track_fields(read_track_tags(path, path.name), fields)
+    assert path.read_bytes() == before  # planning writes nothing
+    assert write_track_fields(path, fields) == planned
+
+
+def test_plan_track_fields_validates_like_the_writer() -> None:
+    from kamp_core.album_tags import TrackTags
+
+    with pytest.raises(ValueError):
+        plan_track_fields(TrackTags(rel_path="a.mp3"), {"title": "x"})
+
+
+def test_an_id3v23_file_is_saved_as_v24_when_a_field_is_written(
+    tmp_path: Path, make_audio: MakeAudio
+) -> None:
+    # Pinned for KAMP-838 (Re-check spreads this across a library): the
+    # writer always saves ID3 v2.4, so a v2.3 file it touches is converted.
+    # A file it does not need to write keeps its version (no save at all).
+    path = make_audio(tmp_path / "a.mp3")
+    tags = id3.ID3(str(path))
+    tags.add(id3.TALB(encoding=1, text=["Old"]))
+    tags.save(str(path), v2_version=3)
+    assert id3.ID3(str(path)).version[:2] == (2, 3)
+    write_track_fields(path, {"album": "Old"})
+    assert id3.ID3(str(path)).version[:2] == (2, 3)
+    write_track_fields(path, {"album": "New"})
+    assert id3.ID3(str(path)).version[:2] == (2, 4)

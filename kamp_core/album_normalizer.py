@@ -346,14 +346,21 @@ def title_disc_marker(album: str) -> tuple[str, int] | None:
     return None
 
 
-def _folder_disc(folder: str) -> int | None:
-    """The disc a folder's own (leaf) name gives, or None."""
+def folder_disc(folder: str) -> int | None:
+    """The disc a folder's own (leaf) name gives, or None.
+
+    Public since KAMP-838: Re-check folds a library album's "Disc N" folders
+    into one album folder by the same rule the normaliser uses.
+    """
     match = _DISC_FOLDER.match(folder.rsplit("/", 1)[-1])
     return _disc_token(match.group("n")) if match else None
 
 
-def _junk_path(rel_path: str) -> bool:
-    """macOS zip debris (``__MACOSX/``, ``._01.mp3``) and hidden folders."""
+def junk_path(rel_path: str) -> bool:
+    """macOS zip debris (``__MACOSX/``, ``._01.mp3``) and hidden folders.
+
+    Public since KAMP-838, which ignores the same debris in library folders.
+    """
     parts = rel_path.replace("\\", "/").split("/")
     return any(p == "__MACOSX" or p.startswith(".") for p in parts)
 
@@ -427,11 +434,11 @@ class _Pass:
 
     def disc_folders(self) -> None:
         """Rule 1a: discs from "Disc N" folders, for untagged tracks only."""
-        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        census = [t for t in self.tracks if not junk_path(t.rel_path)]
         folders = {_folder(t.rel_path) for t in census}
         if not census or "" in folders:
             return  # audio at the item root: not a disc-folder layout
-        discs = {f: _folder_disc(f) for f in folders}
+        discs = {f: folder_disc(f) for f in folders}
         numbers = set(discs.values())
         if None in numbers or len(numbers) != len(folders):
             return  # "Bonus", "Part A", two "CD1" folders: no guess
@@ -467,7 +474,7 @@ class _Pass:
         titles stay as they are, and the album rule's own disc-marker guard
         keeps them apart.
         """
-        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        census = [t for t in self.tracks if not junk_path(t.rel_path)]
         marked = {
             t.rel_path: m for t in census for m in [title_disc_marker(t.album)] if m
         }

@@ -11941,6 +11941,16 @@ def extract_art(path: Path) -> tuple[bytes, str] | None:
 # ---------------------------------------------------------------------------
 
 
+def _is_io_failure(exc: BaseException) -> bool:
+    """True when *exc* is (or wraps) an OS-level read failure (KAMP-798).
+
+    mutagen's file loaders re-raise an ``OSError`` such as ``PermissionError``
+    as ``MutagenError(oserror)``, so the original sits in ``args`` rather than
+    in the class hierarchy. Parse errors never carry an ``OSError``.
+    """
+    return isinstance(exc, OSError) or any(isinstance(a, OSError) for a in exc.args)
+
+
 def _parse_num(value: str) -> int:
     """Parse "5" or "5/12" into 5; return 0 on failure."""
     try:
@@ -11950,9 +11960,19 @@ def _parse_num(value: str) -> int:
 
 
 def _read_mp3_tags(path: Path) -> Track:
+    # KAMP-798: a failed read means "unknown", never "empty". OSError (a locked
+    # or momentarily unavailable file, e.g. cloud-synced) propagates so the
+    # scanner indexes nothing and retries next scan; a blank row would store the
+    # file's mtime and never be re-read. A 0-byte file (sync placeholder) also
+    # has no ID3 header but is not "untagged", so it is treated the same way.
+    # Parse errors keep the blank fallback so a playable but odd file still shows.
+    if path.stat().st_size == 0:
+        raise OSError(f"empty file, tags not readable yet: {path}")
     try:
         tags = id3.ID3(str(path))
-    except Exception:
+    except Exception as exc:
+        if _is_io_failure(exc):
+            raise
         tags = id3.ID3()
 
     # mutagen.mp3.MP3 parses the MPEG stream (required for duration); kept
@@ -12002,7 +12022,10 @@ def _read_m4a_tags(path: Path) -> Track:
     try:
         audio = mutagen.mp4.MP4(str(path))
         tags = audio.tags or {}
-    except Exception:
+    except Exception as exc:
+        # KAMP-798: unreadable is not untagged; see _read_mp3_tags.
+        if _is_io_failure(exc):
+            raise
         tags = {}
 
     try:
@@ -12065,7 +12088,10 @@ def _read_vorbis_tags(path: Path, *, is_flac: bool) -> Track:
             for k, v in dict(audio.tags or {}).items()
         }
         pictures = getattr(audio, "pictures", [])
-    except Exception:
+    except Exception as exc:
+        # KAMP-798: unreadable is not untagged; see _read_mp3_tags.
+        if _is_io_failure(exc):
+            raise
         tags = {}
         pictures = []
 
@@ -12359,6 +12385,9 @@ def _read_tags(path: Path) -> Track | None:
     scanner can persist when each track first appeared on disk.
     """
     suffix = path.suffix.lower()
+    # KAMP-798: stat before the read. A file that changes mid-read then keeps
+    # the older mtime against the older tags, so the next scan re-reads it.
+    mtime = _get_mtime(path)
     try:
         if suffix == ".mp3":
             track = _read_mp3_tags(path)
@@ -12371,7 +12400,7 @@ def _read_tags(path: Path) -> Track | None:
         else:
             return None
         track.date_added = _get_date_added(path)
-        track.file_mtime = _get_mtime(path)
+        track.file_mtime = mtime
         return track
     except Exception:
         logger.warning("Could not read tags from %s", path, exc_info=True)

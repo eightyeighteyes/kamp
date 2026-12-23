@@ -3021,14 +3021,15 @@ class TestTagReaders:
         assert track.title == ""
         assert track.ext == "m4a"
 
-    def test_read_m4a_tags_raises_on_os_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+    def test_read_m4a_tags_raises_on_os_error(
+        self, tmp_path: Path, wrapped: bool
+    ) -> None:
         # KAMP-798: an I/O failure means "unknown", never "empty".
         m4a = tmp_path / "locked.m4a"
         m4a.write_bytes(b"\x00" * 8)
-        with patch(
-            "kamp_core.library.mutagen.mp4.MP4", side_effect=PermissionError("denied")
-        ):
-            with pytest.raises(OSError):
+        with patch("kamp_core.library.mutagen.mp4.MP4", side_effect=_io_error(wrapped)):
+            with pytest.raises((OSError, mutagen.MutagenError)):
                 _read_m4a_tags(m4a)
 
     def test_read_vorbis_tags_falls_back_on_parse_error(self, tmp_path: Path) -> None:
@@ -3042,9 +3043,10 @@ class TestTagReaders:
         assert track.title == ""
         assert track.ext == "ogg"
 
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
     @pytest.mark.parametrize("is_flac", [True, False])
     def test_read_vorbis_tags_raises_on_os_error(
-        self, tmp_path: Path, is_flac: bool
+        self, tmp_path: Path, is_flac: bool, wrapped: bool
     ) -> None:
         f = tmp_path / ("locked.flac" if is_flac else "locked.ogg")
         f.write_bytes(b"\x00" * 8)
@@ -3053,8 +3055,8 @@ class TestTagReaders:
             if is_flac
             else "kamp_core.library.mutagen.oggvorbis.OggVorbis"
         )
-        with patch(target, side_effect=OSError("io")):
-            with pytest.raises(OSError):
+        with patch(target, side_effect=_io_error(wrapped)):
+            with pytest.raises((OSError, mutagen.MutagenError)):
                 _read_vorbis_tags(f, is_flac=is_flac)
 
     def test_read_m4a_tags_without_tag_block_is_untagged(self, tmp_path: Path) -> None:
@@ -3088,15 +3090,18 @@ class TestTagReaders:
         assert track.title == ""
         assert track.duration == 3.0
 
-    def test_read_mp3_tags_raises_on_os_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+    def test_read_mp3_tags_raises_on_os_error(
+        self, tmp_path: Path, wrapped: bool
+    ) -> None:
         mp3 = tmp_path / "locked.mp3"
         _make_mp3(mp3, title="X")
         # Raise-once so the old catch-all's no-arg ``id3.ID3()`` fallback would
         # succeed: only a reader that lets the error out can pass.
         with patch(
-            "kamp_core.library.id3.ID3", _raise_once_on_read(PermissionError("denied"))
+            "kamp_core.library.id3.ID3", _raise_once_on_read(_io_error(wrapped))
         ):
-            with pytest.raises(OSError):
+            with pytest.raises((OSError, mutagen.MutagenError)):
                 _read_mp3_tags(mp3)
 
     def test_read_mp3_tags_raises_on_empty_file(self, tmp_path: Path) -> None:
@@ -3106,6 +3111,13 @@ class TestTagReaders:
         mp3.write_bytes(b"")
         with pytest.raises(OSError):
             _read_mp3_tags(mp3)
+
+
+def _io_error(wrapped: bool) -> Exception:
+    """A read failure as mutagen really raises it: the OSError wrapped in a
+    MutagenError (``chmod 000`` on an MP3 gives exactly this), or bare."""
+    err = PermissionError(13, "Permission denied")
+    return mutagen.MutagenError(err) if wrapped else err
 
 
 def _raise_once_on_read(exc: Exception) -> Any:
@@ -3141,7 +3153,7 @@ class TestFailedTagRead:
 
         with patch(
             "kamp_core.library.id3.ID3",
-            _raise_once_on_read(PermissionError("drive busy")),
+            _raise_once_on_read(_io_error(wrapped=True)),
         ):
             first = scanner.scan(lib)
         assert first.added == 0
@@ -3167,7 +3179,7 @@ class TestFailedTagRead:
         os.utime(mp3, (old_mtime + 100, old_mtime + 100))
         with patch(
             "kamp_core.library.id3.ID3",
-            _raise_once_on_read(PermissionError("drive busy")),
+            _raise_once_on_read(_io_error(wrapped=True)),
         ):
             scanner.scan(lib)
         assert index.indexed_paths_with_mtime()[mp3] == old_mtime
@@ -3213,7 +3225,7 @@ class TestFailedTagRead:
     ) -> None:
         lib, index, scanner = self._scan_env(tmp_path)
         (lib / name).write_bytes(b"\x00" * 32)
-        with patch(target, side_effect=PermissionError("denied")):
+        with patch(target, side_effect=_io_error(wrapped=True)):
             result = scanner.scan(lib)
         rows = index.all_tracks()
         index.close()
@@ -3249,7 +3261,7 @@ class TestFailedTagRead:
         _make_mp3(mp3, title="X")
         with caplog.at_level(logging.WARNING, logger="kamp_core.library"):
             with patch(
-                "kamp_core.library.id3.ID3", side_effect=PermissionError("denied")
+                "kamp_core.library.id3.ID3", side_effect=_io_error(wrapped=True)
             ):
                 assert _read_tags(mp3) is None
         assert any(str(mp3) in r.getMessage() for r in caplog.records)

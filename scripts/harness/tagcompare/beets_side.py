@@ -33,6 +33,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urlsplit
 
 from kamp_core.album_tags import TrackTags
 from kamp_core.tag_compare import diff_album, differing_fields
@@ -372,6 +373,10 @@ def run_beets(
     non-loopback, no DNS) stays on, and the child must refuse itself
     (exit 70) because its self-test reaches the parent's probe.
     """
+    if cache_port == urlsplit(_DEAD_PROXY).port:
+        # Allowing the dead proxy's port would let every proxied request
+        # through to a plain refusal, and the self-test would (rightly) fail.
+        raise ValueError(f"cache port {cache_port} is the dead proxy's port")
     env = beets_env(p)
     with ProbeListener() as probe:
         child_cfg = {

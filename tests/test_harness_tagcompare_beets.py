@@ -29,7 +29,7 @@ import pytest
 
 from kamp_core.album_tags import TrackTags
 from kamp_core.release_match import reference_tags
-from scripts.harness.isolation import REPO_ROOT
+from scripts.harness.isolation import REPO_ROOT, free_port
 from scripts.harness.tagcompare import beets_side
 from scripts.harness.tagcompare.beets_side import (
     CONTROL_USER_AGENT,
@@ -293,12 +293,14 @@ def _control_run(
     *,
     mutant: str = "",
     reader: Callable[..., TrackTags] = read_tags,
+    runner: beets_side.Runner | None = None,
+    beets_python: Path | None = None,
 ) -> tuple[list[tuple[bool, str]], list[tuple[bool, str]]]:
     originals, id_owner, refs, p = _control_setup(tmp_path)
     outcome = run_control_pass(
         p,
-        make_fake_beets(control_catalogue()),
-        tmp_path / "no-python",
+        runner or make_fake_beets(control_catalogue()),
+        beets_python or tmp_path / "no-python",
         cache_dir=tmp_path / "control-cache",
         mutant=mutant,
     )
@@ -480,6 +482,53 @@ def test_a_full_run_with_beets_reports_both_taggers(tmp_path: Path) -> None:
     assert len(summary["beets"]["controls"]) == len(CONTROLS)
 
 
+# ------------------------------------------- the real child, minus beets
+
+# The child's guard, self-test and marker run before it imports beets, so
+# Kamp's own interpreter (stdlib + requests, like the beets venv) can run
+# them for real. It then fails at `import beets`, which is the point: the
+# guard is proven in CI without beets ever being installed.
+_no_child_on_windows = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="child process runs are covered on macOS/Linux, as for Kamp's child",
+)
+
+
+@_no_child_on_windows
+def test_the_beets_child_guards_itself_before_importing_beets(
+    tmp_path: Path,
+) -> None:
+    p = BeetsPass("child", tmp_path / "c").create()
+    # Not 9: that is the dead proxy, and allowing it would let the
+    # self-test's TEST-NET probe "through" to a refusal that isn't ours
+    # (the self-test then rightly fails).
+    result = beets_side.run_beets(p, Path(sys.executable), free_port())
+    assert result.marker_ok, result.log[-2000:]
+    assert result.probe_connections == 0
+    assert not result.refused
+    assert result.exit_code not in (0, None)
+    assert "No module named 'beets'" in result.log
+    marker = next(p.markers.glob("beets-loaded.*"))
+    assert json.loads(marker.read_text())["guards"] == ["network", "port", "requests"]
+
+
+@_no_child_on_windows
+def test_positive_control_the_beets_child_without_its_port_guard_refuses_itself(
+    tmp_path: Path,
+) -> None:
+    # Layer 1 stays on, so the self-test reaches only the parent's loopback
+    # probe (and TEST-NET via the dead proxy on 127.0.0.1:9), never a real
+    # host. It must exit 70 before writing its marker.
+    p = BeetsPass("guard-off", tmp_path / "g").create()
+    result = beets_side.run_beets(
+        p, Path(sys.executable), free_port(), port_guard=False
+    )
+    assert result.refused, result.log[-2000:]
+    assert "network self-test failed" in result.log
+    assert result.probe_connections > 0
+    assert not result.marker_ok
+
+
 # ---------------------------------------------------------------- e2e
 
 _BEETS = os.environ.get("KAMP_BEETS_PYTHON", "")
@@ -492,26 +541,29 @@ needs_beets = pytest.mark.skipif(
 
 @pytest.mark.harness
 @needs_beets
-def test_e2e_real_beets_applies_every_control(tmp_path: Path) -> None:
-    originals, id_owner, refs, p = _control_setup(tmp_path)
-    outcome = run_control_pass(
-        p, beets_side.run_beets, Path(_BEETS), cache_dir=tmp_path / "cc"
+def test_e2e_real_beets_passes_the_pass_checks_and_the_controls(
+    tmp_path: Path,
+) -> None:
+    # The first run of this is where BEETS_FIELDS stop being hypotheses:
+    # a failure here is fixed in control_albums with a written reason.
+    pass_results, controls = _control_run(
+        tmp_path, runner=beets_side.run_beets, beets_python=Path(_BEETS)
     )
-    failed = [w for ok, w in pass_checks(outcome, sorted(originals)) if not ok]
-    assert failed == [], outcome.result.log[-3000:]
+    assert [w for ok, w in pass_results if not ok] == []
+    assert [w for ok, w in controls if not ok] == []
 
 
 @pytest.mark.harness
 @needs_beets
-def test_e2e_the_beets_child_without_its_port_guard_refuses_itself(
+def test_e2e_positive_control_real_beets_without_musicbrainz_fails(
     tmp_path: Path,
 ) -> None:
-    # Layer 1 stays on, so the self-test reaches only the parent's loopback
-    # probe (and TEST-NET via the dead proxy), never a real host.
-    p = BeetsPass("guard-off", tmp_path / "g").create()
-    beets_side.write_config(p, beets_config(p, 9))
-    result = beets_side.run_beets(p, Path(_BEETS), 9, port_guard=False)
-    assert result.refused, result.log[-2000:]
-    assert "network self-test failed" in result.log
-    assert result.probe_connections > 0
-    assert not result.marker_ok
+    pass_results, controls = _control_run(
+        tmp_path,
+        runner=beets_side.run_beets,
+        beets_python=Path(_BEETS),
+        mutant="no-musicbrainz",
+    )
+    failed = [w for ok, w in pass_results if not ok]
+    assert any("beets made no MusicBrainz request" in w for w in failed)
+    assert sum(not ok for ok, _ in controls) == len(CONTROLS)

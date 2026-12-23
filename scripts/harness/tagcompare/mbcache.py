@@ -52,6 +52,10 @@ MAX_ATTEMPTS = 3
 #: Statuses that are answers, so they are cached.
 _CACHED_STATUSES = (200, 404)
 
+#: serve_forever's poll: shutdown() waits up to one interval, and the
+#: default 0.5 s per server added seconds to every harness test (KAMP-854).
+_POLL = {"poll_interval": 0.05}
+
 
 class CacheLocked(RuntimeError):
     """Another run holds this cache directory."""
@@ -330,7 +334,9 @@ class CacheServer:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:

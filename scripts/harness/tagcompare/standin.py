@@ -50,6 +50,9 @@ _NS = (
 
 _DISC_SUFFIX = re.compile(r" (?:disc|disk|cd) ?\d{1,2}$")
 
+#: serve_forever's poll: shutdown() waits up to one interval (mbcache._POLL).
+_POLL = {"poll_interval": 0.05}
+
 
 def _norm(value: str) -> str:
     text = unicodedata.normalize("NFC", value).casefold()
@@ -487,7 +490,9 @@ class StandInMusicBrainz:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -534,7 +539,9 @@ class ProbeListener:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:

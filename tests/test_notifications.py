@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from mutagen import id3
 
 from kamp_daemon.config import (
     ArtworkConfig,
@@ -161,6 +162,11 @@ class TestPipelineImplNotifications:
         config.paths.watch_folder.mkdir(parents=True)
         path = config.paths.watch_folder / "my-album"
         path.mkdir()
+        # The tag writers refuse a missing file (KAMP-789/836); before that,
+        # the MusicBrainz write silently created this track as a stub.
+        track = path / "track.mp3"
+        track.write_bytes(b"\xff\xfb" * 64)
+        id3.ID3().save(str(track))
         return path, config
 
     def _patches(self) -> list[Any]:

@@ -908,3 +908,40 @@ def test_derivable_damage_is_fully_repaired_in_the_834_metrics() -> None:
     assert missing_track_numbers(after) == 0
     assert len(distinct_years(after)) == 1
     assert player_split_groups(after) == 0
+
+
+# ---------------------------------------------------------------- import (836)
+
+
+def test_import_drops_every_date_patch_when_the_item_may_hold_two_albums() -> None:
+    # KAMP-836 guard 1: the year rule has no merge guard, so a drop holding
+    # two albums would otherwise get the bigger album's year everywhere.
+    first = album(5, album="First", date="2001")
+    second = [
+        track(i, album="Second", date="1995", stem=f"{i:02d} - B{i}") for i in (1, 2, 3)
+    ]
+    result = assess_album(first + second)
+    assert coded(result, an.WOULD_MERGE_TWO_ALBUMS, "album")
+    assert patched(result, "date")  # the normaliser alone would flatten
+    kept = an.patches_for_import(result, file_count=8)
+    assert not [p for p in kept if p.field in ("date", "album")]
+
+
+def test_import_keeps_date_patches_for_one_album() -> None:
+    tracks = album(5)
+    edit(tracks, 1, date="1987")
+    result = assess_album(tracks)
+    assert an.patches_for_import(result, file_count=5) == result.patches
+
+
+def test_import_drops_a_file_count_total_for_a_single_file() -> None:
+    result = assess_album([track(1, track_total=None)])
+    assert patched(result, "track_total") == {"01 - Song 1.mp3": 1}
+    assert an.patches_for_import(result, file_count=1) == ()
+
+
+def test_effective_release_date_never_flattens_a_full_date() -> None:
+    assert an.effective_release_date("2026-07-21", "2026") == "2026-07-21"
+    assert an.effective_release_date("2026", "2026-07-21") == "2026-07-21"
+    assert an.effective_release_date("2019", "2026") == "2026"
+    assert an.effective_release_date("2019", "") == "2019"

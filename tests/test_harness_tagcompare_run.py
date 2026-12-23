@@ -143,12 +143,16 @@ def test_online_then_offline_runs_agree_and_controls_pass(
 
     summary = _summary(tmp_path, "run1")
     assert summary["albums"] == 3
-    assert len(summary["controls"]) == 4
+    assert len(summary["controls"]) == 6
     assert summary["reference"]["matched"] == 2
     assert summary["reference"]["unmatched_albums"] == [
         {"album": "003 - Untitled Rips", "reason": "no album tag"}
     ]
     assert summary["kamp_outcomes"]["tagged"] == 2
+    # KAMP-836: every real album went through the local repair (the clean
+    # album's missing totals become the file count, before MusicBrainz).
+    repair = _run_info(tmp_path, "run1")["kamp_local_repair"]
+    assert repair["not_logged"] == 0 and repair["albums_changed"] >= 1
     # The two-disc album's disc-2 tracks get disc-1 metadata from Kamp
     # (F6), so two files land on the same library path and one overwrites
     # the other: the harness must report that, not hide it.
@@ -284,7 +288,8 @@ def test_a_diff_that_sees_nothing_fails_the_controls(
     )
     assert code == 1
     failed = _run_info(tmp_path, "blind")["checks_failed"]
-    assert sum("control" in f for f in failed) == 3  # every damaged variant
+    # Every damaged variant: its damage can no longer be seen in the original.
+    assert sum("control" in f for f in failed) == 5
 
 
 def test_a_lost_harness_id_mapping_fails_the_controls(
@@ -313,7 +318,7 @@ def test_a_lost_harness_id_mapping_fails_the_controls(
     )
     assert code == 1
     failed = _run_info(tmp_path, "nomap")["checks_failed"]
-    assert sum("control" in f and "lost=4" in f for f in failed) == 4
+    assert sum("control" in f and "lost=4" in f for f in failed) == 6
 
 
 def test_manifests_see_content_and_mtime_changes(tmp_path: Path, source: Path) -> None:

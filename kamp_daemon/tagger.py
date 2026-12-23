@@ -17,6 +17,7 @@ import mutagen.id3 as id3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from kamp_core.tag_writer import require_existing_file
 from kamp_daemon.ext.types import TrackMetadata
 
 logger = logging.getLogger(__name__)
@@ -341,6 +342,9 @@ def write_tags_from_track_metadata(
         disc_number: Disc number (default 1).
         total_discs: Total disc count (default 1).
     """
+    # KAMP-789/836: the MP3 branch falls back to ID3() + save(), which would
+    # mint a tag-only file at a vanished path.
+    require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         _write_mp3_tags_from_metadata(
@@ -544,6 +548,7 @@ def write_sale_item_id(path: Path, sale_item_id: str) -> None:
     """
     if not sale_item_id:
         return
+    require_existing_file(path)  # KAMP-789/836: never mint a file
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         try:

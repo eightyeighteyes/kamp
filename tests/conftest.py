@@ -1,12 +1,16 @@
 """Shared pytest fixtures.
 
-Two jobs: keep the test suite away from the developer's real macOS keychain,
-and give every test a credential store that actually works.
+Keep the test suite away from the developer's real macOS keychain, give
+every test a credential store that actually works, and make small real
+audio containers for tag round trips.
 """
 
 from __future__ import annotations
 
-from typing import Iterator
+import shutil
+import struct
+from pathlib import Path
+from typing import Callable, Iterator
 
 import keyring
 import keyring.errors
@@ -129,3 +133,44 @@ def no_real_keychain(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             monkeypatch.setattr(macos_keychain, name, _absent)
 
     yield
+
+
+_AUDIO_FIXTURES = Path(__file__).parent / "fixtures" / "audio"
+
+
+def _write_fake_flac(path: Path) -> None:
+    """A FLAC header with only a STREAMINFO block (mutagen reads and saves it)."""
+    packed = (44100 << 44) | (1 << 41) | (15 << 36) | 44100
+    info = struct.pack(">HH", 4096, 4096) + b"\x00" * 6 + struct.pack(">Q", packed)
+    info += b"\x00" * 16
+    path.write_bytes(b"fLaC" + bytes([0x80]) + len(info).to_bytes(3, "big") + info)
+
+
+def _write_audio(path: Path) -> Path:
+    """A small, tag-free, real container for *path*'s suffix.
+
+    MP3 is the root CLAUDE.md fake (no MPEG frames); FLAC a bare STREAMINFO;
+    OGG and M4A are 0.2 s of silence made once with ffmpeg and committed
+    (``tests/fixtures/audio``), since mutagen can't create those containers
+    and CI has no encoder. Real containers, so a tag write is a real write.
+    """
+    import mutagen.id3 as id3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = path.suffix.lower()
+    if suffix == ".mp3":
+        path.write_bytes(b"\xff\xfb" * 64)
+        id3.ID3().save(str(path))
+    elif suffix == ".flac":
+        _write_fake_flac(path)
+    elif suffix in (".ogg", ".m4a"):
+        shutil.copyfile(_AUDIO_FIXTURES / f"blank{suffix}", path)
+    else:
+        raise ValueError(f"no audio fixture for {suffix}")
+    return path
+
+
+@pytest.fixture
+def make_audio() -> Callable[[Path], Path]:
+    """``make_audio(path)`` writes a tag-free real container and returns it."""
+    return _write_audio

@@ -1,23 +1,33 @@
-"""Positive-control albums that travel the real path of every run (KAMP-834).
+"""Positive-control albums that travel the real path of every run (KAMP-834/836).
 
-Four synthetic albums are tagged exactly as the reference would tag them,
-then three are damaged in one known way. They go through the same copy,
+Six synthetic albums are tagged exactly as the reference would tag them,
+then five are damaged in one known way. They go through the same copy,
 stamp, Kamp child, scans, reader and diff as the real albums. Each carries
-a release MBID, so Kamp leaves its tags alone ("already tagged") and the
-diff against the reference must report exactly the damage:
+a release MBID, so Kamp skips MusicBrainz ("already tagged"), and since
+KAMP-836 it first repairs what it can locally. Each control says two
+things: which fields the damage shows in the *original* files, and which
+must still differ from the reference after *Kamp*:
 
-- ``untouched``: no field.
+- ``untouched``: none, none.
 - ``no-numbers``: ``track_number`` and ``track_total`` (one TRCK frame
-  holds both), and missing numbers on every track.
+  holds both); Kamp restores both (numbered file names, total = file
+  count), so none after.
 - ``year``: ``date`` on one track, to a year that is neither the release
-  date nor the original date, so no divergence rule can absorb it (and the
-  album carries more than one year).
-- ``artist``: ``album_artist`` on half the tracks (and a player split).
+  date nor the original date; Kamp patches it back to the album's year.
+- ``artist``: ``album_artist`` on half the tracks: a 2:2 tie, which Kamp
+  refuses to break (``no_dominant_value``), so it still differs after.
+- ``unnumbered``: numbers stripped and file names unnumbered: Kamp must
+  not invent a number, nor a total with no number beside it.
+- ``bandcamp``: the ``year`` damage plus a ``KAMP_SALE_ITEM_ID`` stamp:
+  Bandcamp-owned, so Kamp leaves the stray year alone.
 
-Every damaged field must come out ``kamp_differs``. A broken library ->
-harness-id mapping, a broken reader on moved files or a broken child fails
-these, not only a broken diff. The files are fake MP3s, so no encoder is
-needed and nothing about them depends on the machine.
+Every field still differing after Kamp must come out ``kamp_differs``. A
+broken library -> harness-id mapping, a broken reader on moved files, a
+broken child or a Kamp that no longer repairs fails these, not only a
+broken diff. The files are fake MP3s, so no encoder is needed and nothing
+about them depends on the machine. No control exercises a MusicBrainz
+overwrite: they all skip MusicBrainz, and its precedence policy is
+deferred (KAMP-836 follow-up).
 """
 
 from __future__ import annotations
@@ -42,13 +52,17 @@ from .standin import Catalogue
 DAMAGED_YEAR = "1987"
 
 _TITLES = ("Control One", "Control Two", "Control Three", "Control Four")
+_NUMBERS = frozenset({"track_number", "track_total"})
 
 
 @dataclass(frozen=True)
 class ControlSpec:
     variant: str
     number: int
-    expected_fields: frozenset[str]
+    #: Fields that differ from the reference in the original files.
+    original_fields: frozenset[str]
+    #: Fields that must still differ from the reference after Kamp.
+    kamp_fields: frozenset[str]
 
     @property
     def release_id(self) -> str:
@@ -65,11 +79,13 @@ class ControlSpec:
 
 
 CONTROLS: tuple[ControlSpec, ...] = (
-    ControlSpec("untouched", 1, frozenset()),
+    ControlSpec("untouched", 1, frozenset(), frozenset()),
     # TRCK holds "n/N", so stripping the number takes the total with it.
-    ControlSpec("no-numbers", 2, frozenset({"track_number", "track_total"})),
-    ControlSpec("year", 3, frozenset({"date"})),
-    ControlSpec("artist", 4, frozenset({"album_artist"})),
+    ControlSpec("no-numbers", 2, _NUMBERS, frozenset()),
+    ControlSpec("year", 3, frozenset({"date"}), frozenset()),
+    ControlSpec("artist", 4, frozenset({"album_artist"}), frozenset({"album_artist"})),
+    ControlSpec("unnumbered", 5, _NUMBERS, _NUMBERS),
+    ControlSpec("bandcamp", 6, frozenset({"date"}), frozenset({"date"})),
 )
 
 
@@ -128,29 +144,34 @@ def build_controls(dest: Path) -> list[ControlSpec]:
         tags = reference_tags(stubs, release)
         for i, t in enumerate(tags):
             drop: tuple[str, ...] = ()
-            if spec.variant == "no-numbers":
+            name = f"{i + 1:02d} - {t.title}.mp3"
+            if spec.variant in ("no-numbers", "unnumbered"):
                 drop = ("track_number",)
-            elif spec.variant == "year" and i == 1:
+            if spec.variant == "unnumbered":
+                name = f"{t.title}.mp3"
+            if spec.variant in ("year", "bandcamp") and i == 1:
                 t = replace(t, date=DAMAGED_YEAR)
-            elif spec.variant == "artist" and i < len(tags) // 2:
+            if spec.variant == "bandcamp" and i == 2:
+                t = replace(t, sale_item_id="1000001")
+            if spec.variant == "artist" and i < len(tags) // 2:
                 t = replace(t, album_artist="Harness Control Band & Guest")
-            path = dest / spec.key / f"{i + 1:02d} - {t.title}.mp3"
+            path = dest / spec.key / name
             write_fake_mp3(path)
             write_mp3_tags(path, t, drop=drop)
     return list(CONTROLS)
 
 
 def metric_problems(spec: ControlSpec, kamp: list[TrackTags]) -> list[str]:
-    """The metric each damage must also show up in, checked on Kamp's state."""
+    """The metric each damage left after Kamp must show up in."""
     problems: list[str] = []
     missing = missing_track_numbers(kamp)
     years = distinct_years(kamp)
     splits = player_split_groups(kamp)
-    want_missing = len(kamp) if spec.variant == "no-numbers" else 0
+    want_missing = len(kamp) if "track_number" in spec.kamp_fields else 0
     if missing != want_missing:
         problems.append(f"missing track numbers {missing}, expected {want_missing}")
-    if (len(years) > 1) != (spec.variant == "year"):
+    if (len(years) > 1) != ("date" in spec.kamp_fields):
         problems.append(f"years {sorted(years)}")
-    if (splits > 0) != (spec.variant == "artist"):
+    if (splits > 0) != ("album_artist" in spec.kamp_fields):
         problems.append(f"player splits {splits}")
     return problems

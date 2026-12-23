@@ -150,6 +150,25 @@ def _index_to_tags(
     return out
 
 
+def _repair_counts(repairs: dict[str, str]) -> dict[str, int]:
+    """KAMP-836's local repair over the real albums, from the child's records.
+
+    ``not_logged`` counts items with no "Local repair" line: a Kamp tree
+    from before KAMP-836, a repair that failed, or an item that never got
+    that far (extraction failed, no audio files).
+    """
+    counts = {"albums_changed": 0, "fields_changed": 0, "exempt": 0, "not_logged": 0}
+    for value in repairs.values():
+        if value == "exempt":
+            counts["exempt"] += 1
+        elif not value:
+            counts["not_logged"] += 1
+        elif int(value):
+            counts["albums_changed"] += 1
+            counts["fields_changed"] += int(value)
+    return counts
+
+
 def run(opts: RunOptions) -> int:
     started = time.monotonic()
     # Named, not created: the guard runs before anything exists.
@@ -306,6 +325,9 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         (child.index_watch.get("tracks", []) if child else []), watch_ids
     )
     outcomes = {o["item"]: o["outcome"] for o in (child.outcomes if child else [])}
+    repairs = {
+        o["item"]: o.get("local_repair", "") for o in (child.outcomes if child else [])
+    }
 
     results: list[AlbumResult] = []
     for key in keys:
@@ -345,21 +367,29 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         if not result.control:
             continue
         spec = control_by_key[result.key]
+        # The damage must be visible in the original files (the diff can see
+        # it), and exactly the expected part of it must survive Kamp (KAMP-836:
+        # Kamp repairs some damage locally, and must leave the rest alone).
+        original = differing_fields(
+            diff_album(result.key, result.states, result.reference, subject="original")
+        )
         got = differing_fields(result.rows)
         bad_class = [
             f"{r.field}={r.cls}"
             for r in result.rows
-            if r.field in spec.expected_fields and r.cls != "kamp_differs"
+            if r.field in spec.kamp_fields and r.cls != "kamp_differs"
         ]
         problems = control_albums.metric_problems(spec, result.states["kamp"])
         checks.check(
-            got == set(spec.expected_fields)
+            original == set(spec.original_fields)
+            and got == set(spec.kamp_fields)
             and not bad_class
             and not problems
             and not result.lost
             and result.reference.matched,
-            f"control {spec.variant}: fields {sorted(got)} (expected"
-            f" {sorted(spec.expected_fields)}) {bad_class or ''}"
+            f"control {spec.variant}: original fields {sorted(original)} (expected"
+            f" {sorted(spec.original_fields)}), after Kamp {sorted(got)} (expected"
+            f" {sorted(spec.kamp_fields)}) {bad_class or ''}"
             f" {problems or ''} lost={len(result.lost)}",
         )
 
@@ -397,6 +427,9 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             "identity": identity,
         },
         "fixture_counts": counts,
+        "kamp_local_repair": _repair_counts(
+            {k: v for k, v in repairs.items() if k not in control_by_key}
+        ),
         "source_files_hashed": len(manifest_before),
         "source_changes": changes,
         "unstampable": unstampable,

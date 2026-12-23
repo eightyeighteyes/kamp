@@ -354,7 +354,7 @@ A run, in order:
    stay inside their album) twice: `original/` (never written) and
    `run/watch/` (the working copy). `.DS_Store`/`Thumbs.db` are skipped.
    The source is hashed again at the end; any change fails the run.
-3. **Controls.** Four synthetic albums, tagged as the reference would, three
+3. **Controls.** Six synthetic albums, tagged as the reference would, five
    damaged (see "Controls" below), join the real albums.
 4. **Original state** from `original/`; then each working copy is stamped
    with `KAMP_HARNESS_ID`, which is how moved files are traced back.
@@ -380,7 +380,10 @@ disagreeing track field), `controls.csv`, `summary.json`/`summary.md`
 (per-state metrics: player splits, missing track numbers and how many the
 reference can derive, albums with more than one year, Kamp key merges, Kamp
 outcomes, reference matched/unmatched) and `run.json` (cache counters and
-identity, tree SHA, durations, failed checks). Everything except `run.json`
+identity, tree SHA, durations, failed checks, and `kamp_local_repair`: how
+many real albums KAMP-836's import repair changed, how many fields, how many
+were Bandcamp-exempt, and `not_logged` for items with no "Local repair" log
+line, which is every item on a Kamp tree from before KAMP-836). Everything except `run.json`
 is deterministic: no timestamps, no paths, sorted rows. Album keys are
 `NNN - <album folder>`; uploader folder names never reach the report.
 
@@ -408,18 +411,30 @@ and requests against `bandcamp.com` and a probe port the parent listens on
 
 ### Controls
 
-| control | damage | must report |
-|---|---|---|
-| untouched | none | no field |
-| no-numbers | track numbers stripped | `track_number`, `track_total` (one TRCK frame), all tracks missing numbers |
-| year | one track's date set to 1987 (neither the release nor the original year) | `date`, more than one year |
-| artist | album artist changed on half the tracks | `album_artist`, a player split |
+| control | damage | original must report | after Kamp must report |
+|---|---|---|---|
+| untouched | none | no field | no field |
+| no-numbers | track numbers stripped (names numbered) | `track_number`, `track_total` (one TRCK frame) | no field: Kamp restores both |
+| year | one track's date set to 1987 (neither the release nor the original year) | `date` | no field: Kamp patches it back |
+| artist | album artist changed on half the tracks (a 2:2 tie) | `album_artist` | `album_artist`, a player split: a tie is not guessed |
+| unnumbered | track numbers stripped, names unnumbered | `track_number`, `track_total` | the same, every track missing a number: no number or total invented |
+| bandcamp | the year damage plus a `KAMP_SALE_ITEM_ID` stamp | `date` | `date`, more than one year: Bandcamp albums are never normalised |
 
-Every damaged field must be `kamp_differs`, no control file may be lost, and
-the reference must match each control. The controls carry release MBIDs, so
-Kamp skips them as already tagged: they test the harness, not Kamp. The test
-suite also breaks the diff (everything agrees) and the stamp mapping and
-shows both fail the run.
+Each control is checked twice: the damage must show in the original files
+(the diff can see it), and exactly the listed fields must still differ after
+Kamp. Every field left differing must be `kamp_differs`, no control file may
+be lost, and the reference must match each control. The controls carry
+release MBIDs, so Kamp skips MusicBrainz for them; since KAMP-836 it still
+repairs them locally first, so they test Kamp's repair as well as the
+harness. No control exercises a MusicBrainz overwrite. The test suite also
+breaks the diff (everything agrees) and the stamp mapping and shows both
+fail the run.
+
+A positive control for Kamp's repair: run against a tree from before
+KAMP-836 (`--code-dir` at a `controls.worktree` of an older commit). The
+`no-numbers` and `year` controls must fail there, and only those. The child
+must import nothing from a newer `kamp_core` for this to work, which is why
+it parses the repair from the log line.
 
 ### Limits
 

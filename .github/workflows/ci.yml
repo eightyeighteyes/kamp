@@ -116,8 +116,13 @@ jobs:
           $t = Measure-Command { 1..3 | ForEach-Object { & $py -c "import kamp_daemon, kamp_core" } }
           Write-Host ("probe-before 3 package imports seconds: " + $t.TotalSeconds)
 
-      - name: Run tests (no-cov)
-        run: poetry run pytest --no-cov --durations=300 --durations-min=0.5
+      # Measurement only (commit 4): xdist trial; pytest-xdist is installed
+      # into the CI venv only, pyproject.toml is untouched.
+      - name: Run tests (no-cov, xdist trial)
+        run: |
+          Write-Host ("NUMBER_OF_PROCESSORS: " + $env:NUMBER_OF_PROCESSORS)
+          poetry run pip install pytest-xdist
+          poetry run pytest --no-cov -n auto --durations=50 --durations-min=1
 
   sandbox-macos:
     runs-on: macos-latest

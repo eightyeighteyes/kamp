@@ -244,7 +244,9 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
     _damaged_album(item, mbid="")
     seen: list[list[TrackMetadata]] = []
 
-    def tag_release(_self: Any, tracks: list[TrackMetadata]) -> list[TrackMetadata]:
+    def tag_release(
+        _self: Any, tracks: list[TrackMetadata], **_kw: Any
+    ) -> list[TrackMetadata]:
         seen.append([dataclasses.replace(t) for t in tracks])
         return _enriched(5, artist="The Band", album="Real Album")
 
@@ -258,11 +260,13 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
         "",
         "",
     ]
-    assert [h.track_number for h in hints] == [1, 2, 0, 4, 5]
+    # KAMP-837: the query fields (artist, title, album) are as dropped; the
+    # position comes from the repaired file (track 3's number from its name).
+    assert [h.track_number for h in hints] == [1, 2, 3, 4, 5]
     tracks = _library_tags(config)
     assert {t.release_mbid for t in tracks} == {"rel-mb"}
-    # Today's MB write: disc forced to 1 (KAMP-837 owns that).
-    assert {t.disc_number for t in tracks} == {1}
+    # KAMP-837: no disc is forced to 1; unknown stays unwritten.
+    assert {t.disc_number for t in tracks} == {None}
 
 
 def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
@@ -596,7 +600,9 @@ def test_a_second_pass_over_the_output_writes_nothing(
 
 
 def test_the_extension_api_is_unchanged() -> None:
-    # Guard: KAMP-836 must not change what third-party taggers see.
+    # Guard: KAMP-836 must not change what third-party taggers see. KAMP-837
+    # appends four defaulted fields (disc, totals, original date) at the end,
+    # so positional construction of the first eleven is unchanged.
     assert [f.name for f in dataclasses.fields(TrackMetadata)] == [
         "title",
         "artist",
@@ -609,6 +615,10 @@ def test_the_extension_api_is_unchanged() -> None:
         "release_group_mbid",
         "genre",
         "label",
+        "disc_number",
+        "total_discs",
+        "total_tracks",
+        "original_date",
     ]
     assert BaseTagger.__abstractmethods__ == frozenset({"tag"})
     assert list(inspect.signature(BaseTagger.tag_release).parameters) == [

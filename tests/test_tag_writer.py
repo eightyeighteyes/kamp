@@ -34,6 +34,7 @@ _VALUES: dict[str, Any] = {
     "date": "2000-10-02",
     "track_number": 3,
     "track_total": 10,
+    "disc_number": 2,  # KAMP-837: from a "Disc 2" folder
     "compilation": True,
 }
 
@@ -74,6 +75,30 @@ def test_disc_total_is_written_beside_an_existing_disc_number(
     _set_disc_number(path, 2)
     result = write_track_fields(path, {"disc_total": 2})
     assert result.written == ("disc_total",)
+    t = read_track_tags(path, path.name)
+    assert (t.disc_number, t.disc_total) == (2, 2)
+
+
+@pytest.mark.parametrize("suffix", FORMATS)
+def test_a_disc_number_and_its_total_are_written_together(
+    tmp_path: Path, make_audio: MakeAudio, suffix: str
+) -> None:
+    # Red on main (disc_number was not a writable field). The total rides on
+    # the disc number written in the same call.
+    path = make_audio(tmp_path / f"a{suffix}")
+    result = write_track_fields(path, {"disc_number": 2, "disc_total": 2})
+    assert result.written == ("disc_number", "disc_total")
+    t = read_track_tags(path, path.name)
+    assert (t.disc_number, t.disc_total) == (2, 2)
+
+
+@pytest.mark.parametrize("suffix", FORMATS)
+def test_a_disc_number_keeps_an_existing_disc_total(
+    tmp_path: Path, make_audio: MakeAudio, suffix: str
+) -> None:
+    path = make_audio(tmp_path / f"a{suffix}")
+    write_track_fields(path, {"disc_number": 1, "disc_total": 2})
+    write_track_fields(path, {"disc_number": 2})
     t = read_track_tags(path, path.name)
     assert (t.disc_number, t.disc_total) == (2, 2)
 

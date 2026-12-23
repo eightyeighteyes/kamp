@@ -20,6 +20,18 @@ sees what an earlier one decided:
    ``pending_ingest`` ZIP is stamped later; pre-KAMP-523 downloads are
    linked by name). Unreadable tracks (``read_ok=False``) are never counted
    or patched.
+1a. **Disc folders** (KAMP-837): a track with no disc tag takes its disc
+   from its folder ("Disc 2", "CD1", "Disk One"), only when every track's
+   folder (leaf name; ``__MACOSX`` and dot paths ignored) names a distinct
+   disc and none sits at the item root. A disc tag that contradicts its
+   folder refuses the whole rule. The disc total is the folder count only
+   when the folders are exactly 1..N (N >= 2) and no track carries one.
+1b. **Disc markers in album titles** (KAMP-837): "Druqs [CD1]", "Album
+   (Disc 2)", "Album - Disc Three" lose the marker, and a track with no
+   disc tag takes its number. A number must follow the word ("Disc Wars"
+   is a title), and a title that is only a marker is kept. A marker that
+   contradicts a disc tag refuses the whole rule. The disc total is set as
+   for folders: every track marked, discs exactly 1..N.
 2. **Track numbers** from file names, only where the tag is missing (0 is
    missing), and only when every missing track on the disc yields a number,
    nothing collides, every number fits the disc, and every track that has
@@ -43,8 +55,9 @@ sees what an earlier one decided:
    the dominant carried value only.
 7. **Compilation** flag on a "Various Artists" album, where absent.
 
-Release and release-group MBIDs are not reconciled (deferred), and the
-original date is KAMP-837's.
+Release and release-group MBIDs are not reconciled (deferred). The
+original date is written by the MusicBrainz step only (KAMP-837): there is
+no local evidence for it.
 """
 
 from __future__ import annotations
@@ -63,6 +76,7 @@ PatchField = Literal[
     "date",
     "track_number",
     "track_total",
+    "disc_number",
     "disc_total",
     "compilation",
 ]
@@ -73,6 +87,7 @@ PATCH_FIELDS: tuple[PatchField, ...] = (
     "date",
     "track_number",
     "track_total",
+    "disc_number",
     "disc_total",
     "compilation",
 )
@@ -279,8 +294,76 @@ def _folder(rel_path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
-def _copy_key(rel_path: str) -> str:
-    """The path without its extension: FLAC and MP3 copies share it."""
+_NUMBER_WORDS = {
+    w: i
+    for i, w in enumerate(
+        ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+        start=1,
+    )
+}
+# "Disc 2", "CD1", "cd 01", "Disk One", "Disc 2 - Live". Not "CD1&2",
+# "CD 1-2" or "Disc 1 + 2" (one folder holding two discs), not bare "1",
+# and never the word alone ("Disc Wars"): a number must follow.
+_DISC_MARK = (
+    r"(?:cd|dis[ck])[\s._-]*(?P<n>\d{1,2}|" + "|".join(_NUMBER_WORDS) + r")\b"
+    r"(?!\s*(?:[&+,/]|-\s*\d|and\b))"
+)
+_DISC_FOLDER = re.compile(r"^\s*" + _DISC_MARK, re.IGNORECASE)
+# The same marker at the end of an album title: "Druqs [CD1]", "Album
+# (Disc 2)", "Album - Disc 3", "Album, Disc Two", "Album Disc 2".
+_TITLE_DISC_FORMS = tuple(
+    re.compile(r"^(?P<base>.*?)" + form + r"\s*$", re.IGNORECASE | re.DOTALL)
+    for form in (
+        r"\s*[\(\[]\s*" + _DISC_MARK + r"\s*[\)\]]",
+        r"\s*[-\u2013\u2014:,]\s*" + _DISC_MARK,
+        r"\s+" + _DISC_MARK,
+    )
+)
+_TRAILING_PUNCT = re.compile(r"[\s\-\u2013\u2014:,]+$")
+
+
+def _disc_token(token: str) -> int | None:
+    token = token.lower()
+    disc = _NUMBER_WORDS[token] if token in _NUMBER_WORDS else int(token)
+    return disc or None
+
+
+def title_disc_marker(album: str) -> tuple[str, int] | None:
+    """``(album without its disc marker, disc)`` or None (KAMP-837).
+
+    None when there is no trailing marker, when the marker has no number
+    ("Disc Wars"), or when stripping it would leave nothing ("CD 2").
+    """
+    for form in _TITLE_DISC_FORMS:
+        match = form.match(album)
+        if not match:
+            continue
+        disc = _disc_token(match.group("n"))
+        base = _TRAILING_PUNCT.sub("", _clean(match.group("base")))
+        if disc is None or not base:
+            return None
+        return base, disc
+    return None
+
+
+def _folder_disc(folder: str) -> int | None:
+    """The disc a folder's own (leaf) name gives, or None."""
+    match = _DISC_FOLDER.match(folder.rsplit("/", 1)[-1])
+    return _disc_token(match.group("n")) if match else None
+
+
+def _junk_path(rel_path: str) -> bool:
+    """macOS zip debris (``__MACOSX/``, ``._01.mp3``) and hidden folders."""
+    parts = rel_path.replace("\\", "/").split("/")
+    return any(p == "__MACOSX" or p.startswith(".") for p in parts)
+
+
+def copy_key(rel_path: str) -> str:
+    """The path without its extension: FLAC and MP3 copies share it.
+
+    Public since KAMP-837: the MusicBrainz matcher uses the same key to tell
+    one track in two formats from two tracks on one position.
+    """
     path = rel_path.replace("\\", "/").lower()
     stem, dot, _ = path.rpartition(".")
     return stem if dot else path
@@ -312,7 +395,8 @@ class _Pass:
         self.unknown = unknown
         self.rules: dict[tuple[str, PatchField], tuple[str, Basis]] = {}
         self.undecidable: dict[tuple[str, str], Undecidable] = {}
-        self.discs = self._disc_layout()
+        # Set by layout(), after the disc-folder rule has patched the view.
+        self.discs: dict[str, int] | None = None
 
     # -------------------------------------------------- bookkeeping
 
@@ -341,14 +425,93 @@ class _Pass:
 
     # -------------------------------------------------- discs and positions
 
+    def disc_folders(self) -> None:
+        """Rule 1a: discs from "Disc N" folders, for untagged tracks only."""
+        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        folders = {_folder(t.rel_path) for t in census}
+        if not census or "" in folders:
+            return  # audio at the item root: not a disc-folder layout
+        discs = {f: _folder_disc(f) for f in folders}
+        numbers = set(discs.values())
+        if None in numbers or len(numbers) != len(folders):
+            return  # "Bonus", "Part A", two "CD1" folders: no guess
+        if any(
+            t.disc_number and t.disc_number != discs[_folder(t.rel_path)]
+            for t in census
+        ):
+            self.refuse(DISC_ASSIGNMENT_UNKNOWN, "disc_number", "folder contradicts")
+            return
+        count = len(numbers)
+        # {1, 3} could be a set missing disc 2; only 1..N says "N discs".
+        total = (
+            count
+            if count >= 2
+            and numbers == set(range(1, count + 1))
+            and not any(t.disc_total for t in census)
+            else None
+        )
+        for t in census:
+            disc = discs[_folder(t.rel_path)]
+            assert disc is not None
+            if not t.disc_number:
+                self.set(t.rel_path, "disc_number", disc, "disc.folder", "heuristic")
+            if total:
+                self.set(t.rel_path, "disc_total", total, "disc.folder", "heuristic")
+
+    def disc_titles(self) -> None:
+        """Rule 1b: strip a trailing disc marker from the album (KAMP-837).
+
+        "Druqs [CD1]" / "Druqs [CD2]" become one "Druqs", and the marker is
+        the disc of a track with no disc tag. A marker that contradicts a
+        disc tag (or a folder disc from rule 1a) refuses the whole rule: the
+        titles stay as they are, and the album rule's own disc-marker guard
+        keeps them apart.
+        """
+        census = [t for t in self.tracks if not _junk_path(t.rel_path)]
+        marked = {
+            t.rel_path: m for t in census for m in [title_disc_marker(t.album)] if m
+        }
+        if not marked:
+            return
+        if any(
+            t.disc_number and t.disc_number != marked[t.rel_path][1]
+            for t in census
+            if t.rel_path in marked
+        ):
+            self.refuse(DISC_ASSIGNMENT_UNKNOWN, "disc_number", "title contradicts")
+            return
+        numbers = {disc for _, disc in marked.values()}
+        count = len(numbers)
+        # As for folders: only every track marked, and discs exactly 1..N.
+        total = (
+            count
+            if count >= 2
+            and len(marked) == len(census)
+            and numbers == set(range(1, count + 1))
+            and not any(t.disc_total for t in census)
+            else None
+        )
+        for t in census:
+            if t.rel_path not in marked:
+                continue
+            base, disc = marked[t.rel_path]
+            self.set(t.rel_path, "album", base, "album.disc_marker", "heuristic")
+            if not t.disc_number:
+                self.set(t.rel_path, "disc_number", disc, "disc.title", "heuristic")
+            if total:
+                self.set(t.rel_path, "disc_total", total, "disc.title", "heuristic")
+
+    def layout(self) -> None:
+        self.discs = self._disc_layout()
+
     def _disc_layout(self) -> dict[str, int] | None:
         """Each track's disc, or None when it can't be told.
 
         A track without a disc number is on disc 1 only when no track says
-        disc 2+ and the files are not spread over several folders (disc
-        subfolders without disc tags are KAMP-837's).
+        disc 2+ and the files are not spread over several folders. Reads the
+        patched view, so discs from the disc-folder rule count (KAMP-837).
         """
-        tracks = list(self.original.values())
+        tracks = self.tracks
         untagged = [t for t in tracks if not t.disc_number]
         if untagged and (
             any((t.disc_number or 0) > 1 for t in tracks)
@@ -594,7 +757,7 @@ class _Pass:
         """Why the files on a disc can't be counted as its tracks, or ""."""
         if self.unknown:
             return UNKNOWN_TRACKS_PRESENT
-        if len({_copy_key(t.rel_path) for t in members}) < len(members):
+        if len({copy_key(t.rel_path) for t in members}) < len(members):
             return DUPLICATE_AUDIO_COPIES
         if len(set(numbers)) < len(numbers):
             return DUPLICATE_TRACK_NUMBERS
@@ -705,6 +868,9 @@ def assess_album(
             exempt=reason, field_stats=stats, filename_numbering=numbering
         )
     p = _Pass(known, unknown)
+    p.disc_folders()
+    p.disc_titles()
+    p.layout()
     p.track_numbers()
     p.dominant_text("album")
     # A folder that holds two albums gets no common album artist either.

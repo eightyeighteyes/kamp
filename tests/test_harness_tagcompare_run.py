@@ -143,7 +143,7 @@ def test_online_then_offline_runs_agree_and_controls_pass(
 
     summary = _summary(tmp_path, "run1")
     assert summary["albums"] == 3
-    assert len(summary["controls"]) == 6
+    assert len(summary["controls"]) == 8
     assert summary["reference"]["matched"] == 2
     assert summary["reference"]["unmatched_albums"] == [
         {"album": "003 - Untitled Rips", "reason": "no album tag"}
@@ -153,12 +153,25 @@ def test_online_then_offline_runs_agree_and_controls_pass(
     # album's missing totals become the file count, before MusicBrainz).
     repair = _run_info(tmp_path, "run1")["kamp_local_repair"]
     assert repair["not_logged"] == 0 and repair["albums_changed"] >= 1
-    # The two-disc album's disc-2 tracks get disc-1 metadata from Kamp
-    # (F6), so two files land on the same library path and one overwrites
-    # the other: the harness must report that, not hide it.
-    assert any(
+    # KAMP-837 flipped this (it asserted the loss before): the two-disc
+    # album's disc-2 tracks used to get disc-1 metadata (F6), so they
+    # overwrote disc 1 in the library. Now every file is kept, on its disc,
+    # and the library index shows one album.
+    assert not any(
         x.startswith("002 - Two Disc Set") for x in summary["files_lost_after_kamp"]
     )
+    (index_file,) = (tmp_path / "run1").rglob("index_library.json")
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    two = [t for t in index["tracks"] if t["album"] == "Two Disc Set"]
+    assert sorted((t["disc_number"], t["track_number"], t["title"]) for t in two) == [
+        (1, 1, "Disc One Start"),
+        (1, 2, "Middle Piece"),
+        (1, 3, "Disc One End"),
+        (2, 1, "Disc Two Start"),
+        (2, 2, "Middle Piece Reprise"),
+        (2, 3, "Disc Two End"),
+    ]
+    assert [a["album"] for a in index["albums"]].count("Two Disc Set") == 1
 
     second = run(
         _opts(
@@ -289,7 +302,7 @@ def test_a_diff_that_sees_nothing_fails_the_controls(
     assert code == 1
     failed = _run_info(tmp_path, "blind")["checks_failed"]
     # Every damaged variant: its damage can no longer be seen in the original.
-    assert sum("control" in f for f in failed) == 5
+    assert sum("control" in f for f in failed) == 7
 
 
 def test_a_lost_harness_id_mapping_fails_the_controls(
@@ -318,7 +331,7 @@ def test_a_lost_harness_id_mapping_fails_the_controls(
     )
     assert code == 1
     failed = _run_info(tmp_path, "nomap")["checks_failed"]
-    assert sum("control" in f and "lost=4" in f for f in failed) == 6
+    assert sum("control" in f and "lost=4" in f for f in failed) == 8
 
 
 def test_manifests_see_content_and_mtime_changes(tmp_path: Path, source: Path) -> None:

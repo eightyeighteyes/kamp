@@ -35,10 +35,11 @@ from .tag_reader import read_track_tags
 logger = logging.getLogger(__name__)
 
 #: The fields this writer knows, in write order: exactly the normaliser's.
-#: KAMP-837 extends the table (original date, disc number).
+#: KAMP-837 added the disc number (from disc folders); the original date is
+#: written by the MusicBrainz step only, so it is not a patch field.
 WRITABLE_FIELDS: tuple[str, ...] = PATCH_FIELDS
 _TEXT_FIELDS = ("album", "album_artist", "date")
-_NUMBER_FIELDS = ("track_number", "track_total", "disc_total")
+_NUMBER_FIELDS = ("track_number", "track_total", "disc_number", "disc_total")
 
 
 class TagWriteRefused(Exception):
@@ -154,10 +155,11 @@ def write_track_fields(path: Path, fields: Mapping[str, PatchValue]) -> WriteRes
         raise TagWriteRefused(f"{path}: tags could not be read")
 
     number = fields.get("track_number", current.track_number)
+    disc = fields.get("disc_number", current.disc_number)
     unsatisfiable = []
     if "track_total" in fields and not number:
         unsatisfiable.append("track_total")
-    if "disc_total" in fields and not current.disc_number:
+    if "disc_total" in fields and not disc:
         unsatisfiable.append("disc_total")
     wanted = {
         name: value
@@ -186,13 +188,18 @@ def write_track_fields(path: Path, fields: Mapping[str, PatchValue]) -> WriteRes
 
 def _final_numbers(
     current: TrackTags, wanted: Mapping[str, Any]
-) -> tuple[int | None, int | None, int | None]:
-    """(track number, track total, disc total) after this write."""
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """(track number, track total, disc number, disc total) after this write."""
     return (
         wanted.get("track_number", current.track_number),
         wanted.get("track_total", current.track_total),
+        wanted.get("disc_number", current.disc_number),
         wanted.get("disc_total", current.disc_total),
     )
+
+
+def _disc_changed(wanted: Mapping[str, Any]) -> bool:
+    return "disc_number" in wanted or "disc_total" in wanted
 
 
 def _pair(n: int | None, total: int | None) -> str:
@@ -208,13 +215,13 @@ def _write_mp3(path: Path, current: TrackTags, wanted: Mapping[str, Any]) -> Non
             tags.delall(key)
             if wanted[name]:
                 tags.add(frame(encoding=3, text=[wanted[name]]))
-    number, total, disc_total = _final_numbers(current, wanted)
+    number, total, disc, disc_total = _final_numbers(current, wanted)
     if "track_number" in wanted or "track_total" in wanted:
         tags.delall("TRCK")
         tags.add(id3.TRCK(encoding=3, text=[_pair(number, total)]))
-    if "disc_total" in wanted:
+    if _disc_changed(wanted):
         tags.delall("TPOS")
-        tags.add(id3.TPOS(encoding=3, text=[_pair(current.disc_number, disc_total)]))
+        tags.add(id3.TPOS(encoding=3, text=[_pair(disc, disc_total)]))
     if "compilation" in wanted:
         tags.delall("TCMP")
         if wanted["compilation"] is not None:
@@ -248,17 +255,11 @@ def _write_vorbis(path: Path, current: TrackTags, wanted: Mapping[str, Any]) -> 
             put("ALBUM ARTIST", wanted["album_artist"])
     if "date" in wanted:
         put("DATE", wanted["date"])
-    number, total, disc_total = _final_numbers(current, wanted)
+    number, total, disc, disc_total = _final_numbers(current, wanted)
     if "track_number" in wanted or "track_total" in wanted:
         _vorbis_pair(tags, "TRACKNUMBER", ("TRACKTOTAL", "TOTALTRACKS"), number, total)
-    if "disc_total" in wanted:
-        _vorbis_pair(
-            tags,
-            "DISCNUMBER",
-            ("DISCTOTAL", "TOTALDISCS"),
-            current.disc_number,
-            disc_total,
-        )
+    if _disc_changed(wanted):
+        _vorbis_pair(tags, "DISCNUMBER", ("DISCTOTAL", "TOTALDISCS"), disc, disc_total)
     if "compilation" in wanted:
         comp = wanted["compilation"]
         put("COMPILATION", "" if comp is None else ("1" if comp else "0"))
@@ -303,11 +304,11 @@ def _write_m4a(path: Path, current: TrackTags, wanted: Mapping[str, Any]) -> Non
                 tags[atom] = [wanted[name]]
             elif atom in tags:
                 del tags[atom]
-    number, total, disc_total = _final_numbers(current, wanted)
+    number, total, disc, disc_total = _final_numbers(current, wanted)
     if "track_number" in wanted or "track_total" in wanted:
         tags["trkn"] = [(number or 0, total or 0)]
-    if "disc_total" in wanted:
-        tags["disk"] = [(current.disc_number or 0, disc_total or 0)]
+    if _disc_changed(wanted):
+        tags["disk"] = [(disc or 0, disc_total or 0)]
     if "compilation" in wanted:
         if wanted["compilation"] is None:
             if "cpil" in tags:

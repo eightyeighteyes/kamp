@@ -269,8 +269,13 @@ class KampGround:
 
         Args:
             mbid: MusicBrainz recording ID of the track to update.
-            fields: Mapping of field names to new values. Allowed keys match
-                TrackMetadata field names (e.g. ``"title"``, ``"artist"``).
+            fields: Mapping of field names to new values. Allowed keys are
+                the library's writable track fields: ``title``, ``artist``,
+                ``album_artist``, ``album``, ``release_date``,
+                ``track_number``, ``disc_number`` and ``mb_release_id``. Not
+                every TrackMetadata field is one (``total_discs``,
+                ``total_tracks``, ``original_date``, ``genre``, ``label``
+                are not); the host rejects an update naming any other key.
 
         Raises:
             PermissionError: If ``library.write`` is not in this extension's
@@ -278,7 +283,9 @@ class KampGround:
 
         Example::
 
-            ctx.update_metadata(track.mbid, {"title": "Alright", "year": "2015"})
+            ctx.update_metadata(
+                track.mbid, {"title": "Alright", "release_date": "2015-03-15"}
+            )
         """
         if "library.write" not in self.permissions:
             raise PermissionError(

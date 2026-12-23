@@ -1,7 +1,7 @@
 """Positive-control albums that travel the real path of every run (KAMP-834/836).
 
-Six synthetic albums are tagged exactly as the reference would tag them,
-then five are damaged in one known way. They go through the same copy,
+Eight synthetic albums are tagged exactly as the reference would tag them,
+then seven are damaged in one known way. They go through the same copy,
 stamp, Kamp child, scans, reader and diff as the real albums. Each carries
 a release MBID, so Kamp skips MusicBrainz ("already tagged"), and since
 KAMP-836 it first repairs what it can locally. Each control says two
@@ -20,6 +20,15 @@ must still differ from the reference after *Kamp*:
   not invent a number, nor a total with no number beside it.
 - ``bandcamp``: the ``year`` damage plus a ``KAMP_SALE_ITEM_ID`` stamp:
   Bandcamp-owned, so Kamp leaves the stray year alone.
+- ``disc-folders`` (KAMP-837): a two-disc release, files in ``Disc 1/``
+  and ``Disc 2/`` with every disc tag stripped: ``disc_number`` and
+  ``disc_total`` differ in the original; Kamp takes them from the folders,
+  so none after. Before KAMP-837 both still differ (the control fails).
+- ``disc-titles`` (KAMP-837): the same two discs in one folder, with the
+  disc only in the album title ("... (Disc 2)") and no disc tags:
+  ``album``, ``disc_number`` and ``disc_total`` differ in the original;
+  Kamp strips the marker and takes the disc from it, so none after (and
+  no player split).
 
 Every field still differing after Kamp must come out ``kamp_differs``. A
 broken library -> harness-id mapping, a broken reader on moved files, a
@@ -86,11 +95,48 @@ CONTROLS: tuple[ControlSpec, ...] = (
     ControlSpec("artist", 4, frozenset({"album_artist"}), frozenset({"album_artist"})),
     ControlSpec("unnumbered", 5, _NUMBERS, _NUMBERS),
     ControlSpec("bandcamp", 6, frozenset({"date"}), frozenset({"date"})),
+    ControlSpec(
+        "disc-folders", 7, frozenset({"disc_number", "disc_total"}), frozenset()
+    ),
+    ControlSpec(
+        "disc-titles",
+        8,
+        frozenset({"album", "disc_number", "disc_total"}),
+        frozenset(),
+    ),
 )
+
+#: Controls laid out as two discs of two tracks.
+_TWO_DISCS = frozenset({"disc-folders", "disc-titles"})
+
+
+def _disc_of(spec: ControlSpec, i: int) -> tuple[int, int]:
+    """(disc, position) of the *i*-th title (1-based)."""
+    if spec.variant in _TWO_DISCS:
+        return (i + 1) // 2, 2 - i % 2
+    return 1, i
+
+
+def _media(spec: ControlSpec) -> list[dict[str, Any]]:
+    base = spec.number * 10
+    media: dict[int, list[dict[str, Any]]] = {}
+    for i, title in enumerate(_TITLES, start=1):
+        disc, position = _disc_of(spec, i)
+        media.setdefault(disc, []).append(
+            {
+                "number": str(position),
+                "title": title,
+                "length": 120000 + i * 1000,
+                "recording_id": f"00000000-0000-4000-9000-{base + i:012d}",
+            }
+        )
+    return [
+        {"position": d, "format": "Digital Media", "tracks": tracks}
+        for d, tracks in sorted(media.items())
+    ]
 
 
 def _release(spec: ControlSpec) -> dict[str, Any]:
-    base = spec.number * 10
     return {
         "id": spec.release_id,
         "title": spec.album,
@@ -109,21 +155,7 @@ def _release(spec: ControlSpec) -> dict[str, Any]:
             "primary_type": "Album",
             "first_release_date": "2009",
         },
-        "media": [
-            {
-                "position": 1,
-                "format": "Digital Media",
-                "tracks": [
-                    {
-                        "number": str(i),
-                        "title": title,
-                        "length": 120000 + i * 1000,
-                        "recording_id": f"00000000-0000-4000-9000-{base + i:012d}",
-                    }
-                    for i, title in enumerate(_TITLES, start=1)
-                ],
-            }
-        ],
+        "media": _media(spec),
     }
 
 
@@ -144,7 +176,16 @@ def build_controls(dest: Path) -> list[ControlSpec]:
         tags = reference_tags(stubs, release)
         for i, t in enumerate(tags):
             drop: tuple[str, ...] = ()
-            name = f"{i + 1:02d} - {t.title}.mp3"
+            name = f"{t.track_number:02d} - {t.title}.mp3"
+            if spec.variant in _TWO_DISCS:
+                # TPOS holds "d/D", so stripping the disc takes its total.
+                drop = ("disc_number",)
+            if spec.variant == "disc-folders":
+                name = f"Disc {t.disc_number}/{name}"
+            if spec.variant == "disc-titles":
+                # One folder: the disc is only in the album title.
+                name = f"{t.disc_number}-{name}"
+                t = replace(t, album=f"{t.album} (Disc {t.disc_number})")
             if spec.variant in ("no-numbers", "unnumbered"):
                 drop = ("track_number",)
             if spec.variant == "unnumbered":

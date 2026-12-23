@@ -67,6 +67,34 @@ def test_track_metadata_pickle_roundtrip() -> None:
     assert pickle.loads(pickle.dumps(original)) == original
 
 
+def test_track_metadata_disc_fields_default_to_unknown() -> None:
+    # KAMP-837: four trailing fields, 0/"" = unknown, so an extension that
+    # builds TrackMetadata with the original seven positional arguments
+    # keeps working and never has disc 1 forced on it.
+    t = TrackMetadata("T", "A", "Al", "AA", "2001", 3, "rec")
+    assert (t.disc_number, t.total_discs, t.total_tracks, t.original_date) == (
+        0,
+        0,
+        0,
+        "",
+    )
+    full = TrackMetadata(
+        "T",
+        "A",
+        "Al",
+        "AA",
+        "2001",
+        3,
+        "rec",
+        disc_number=2,
+        total_discs=2,
+        total_tracks=9,
+        original_date="1999-04-01",
+    )
+    assert pickle.loads(pickle.dumps(full)) == full
+    assert full != t  # the new fields take part in equality
+
+
 def test_artwork_query_pickle_roundtrip() -> None:
     original = ArtworkQuery(
         mbid="m1",

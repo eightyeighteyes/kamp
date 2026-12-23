@@ -1,0 +1,258 @@
+"""KAMP-837: the builtin MusicBrainz tagger matches files by (disc, track).
+
+Pure: ``lookup_release_from_tracks`` is replaced with a fixed ReleaseInfo,
+so nothing here reaches MusicBrainz.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from kamp_daemon.ext.builtin.musicbrainz import (
+    KampMusicBrainzTagger,
+    match_release_tracks,
+)
+from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
+from kamp_daemon.ext.types import TrackMetadata
+from kamp_daemon.pipeline_impl import _mb_tags_conflict
+from kamp_daemon.tagger import ReleaseInfo, TrackInfo
+
+
+def _release(
+    media: list[list[str]],
+    *,
+    artist: str = "Duo Example",
+    title: str = "Two Disc Set",
+    original_date: str = "1999-04-01",
+) -> ReleaseInfo:
+    tracks = {}
+    for disc, titles in enumerate(media, start=1):
+        for n, t in enumerate(titles, start=1):
+            tracks[f"{disc}-{n}"] = TrackInfo(
+                number=n,
+                disc=disc,
+                title=t,
+                recording_mbid=f"rec-{disc}-{n}",
+                total_tracks=len(titles),
+            )
+    return ReleaseInfo(
+        mbid="rel",
+        release_group_mbid="rg",
+        title=title,
+        artist=artist,
+        album_artist=artist,
+        release_date="2001-10-22",
+        tracks=tracks,
+        original_date=original_date,
+        total_discs=len(media),
+    )
+
+
+TWO_DISCS = _release([["One A", "One B", "One C"], ["Two A", "Two B"]])
+ONE_DISC = _release([["Solo A", "Solo B", "Solo C"]], title="Solo")
+
+
+def _hint(n: int, disc: int = 0, **kw: Any) -> TrackMetadata:
+    base: dict[str, Any] = {
+        "title": kw.pop("title", f"file {disc}-{n}"),
+        "artist": "Duo Example",
+        "album": "Two Disc Set",
+        "album_artist": "Duo Example",
+        "release_date": "",
+        "track_number": n,
+        "mbid": "",
+        "disc_number": disc,
+    }
+    base.update(kw)
+    return TrackMetadata(**base)
+
+
+def _tag(
+    tracks: list[TrackMetadata],
+    release: ReleaseInfo,
+    copy_keys: list[str] | None = None,
+) -> list[TrackMetadata]:
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+        return KampMusicBrainzTagger(ctx).tag_release(tracks, copy_keys=copy_keys)
+
+
+def _keys(matches: list[TrackInfo | None]) -> list[str | None]:
+    return [f"{m.disc}-{m.number}" if m else None for m in matches]
+
+
+# ---------------------------------------------------------------- red
+
+
+def test_a_disc_two_track_takes_disc_two_metadata() -> None:
+    # Red on main: disc 2's track 1 took disc 1's title and recording id.
+    out = _tag([_hint(1, 1), _hint(1, 2), _hint(2, 2)], TWO_DISCS)
+    assert [t.title for t in out] == ["One A", "Two A", "Two B"]
+    assert [t.mbid for t in out] == ["rec-1-1", "rec-2-1", "rec-2-2"]
+    assert [t.disc_number for t in out] == [1, 2, 2]
+    assert [t.total_discs for t in out] == [2, 2, 2]
+    # Per-disc totals, from the release medium.
+    assert [t.total_tracks for t in out] == [3, 2, 2]
+
+
+def test_a_disc_the_release_does_not_have_stays_unmatched() -> None:
+    # Red on main (fell back to any disc with that number).
+    (out,) = _tag([_hint(1, 3, title="Bonus")], TWO_DISCS)
+    assert (out.title, out.mbid, out.disc_number, out.track_number) == (
+        "Bonus",
+        "",
+        3,
+        1,
+    )
+    # Unknown: the file keeps its own totals (never "3/2").
+    assert (out.total_tracks, out.total_discs) == (0, 0)
+
+
+def test_repeated_numbers_without_discs_are_left_unmatched() -> None:
+    # Red on main: both files numbered 1 took disc 1's "One A". With no disc
+    # to tell them apart, a wrong title is worse than none.
+    out = _tag([_hint(1, title="x"), _hint(1, title="y")], TWO_DISCS)
+    assert [(t.title, t.mbid) for t in out] == [("x", ""), ("y", "")]
+    assert [t.disc_number for t in out] == [0, 0]
+    assert [t.total_discs for t in out] == [0, 0]
+
+
+def test_two_files_resolving_to_one_release_track_are_both_unmatched() -> None:
+    # Red on main: both took "Solo A". Two different files on one release
+    # position means at least one is wrong, and we can't tell which.
+    out = _tag([_hint(1, title="a"), _hint(1, title="b")], ONE_DISC)
+    assert [(t.title, t.mbid) for t in out] == [("a", ""), ("b", "")]
+
+
+def test_the_release_supplies_original_date_and_totals() -> None:
+    # Red on main: neither was carried past the extension boundary.
+    (out,) = _tag([_hint(2, 1)], ONE_DISC)
+    assert out.original_date == "1999-04-01"
+    assert (out.total_tracks, out.total_discs, out.disc_number) == (3, 1, 1)
+
+
+# ---------------------------------------------------------------- guards
+
+
+def test_a_single_disc_rip_against_a_two_disc_release_keeps_disc_one() -> None:
+    # Guard (passes on main): no file says a disc and the numbers are unique,
+    # so this is the old disc-1 mapping (release choice is sprint 2's).
+    out = _tag([_hint(1), _hint(2), _hint(3)], TWO_DISCS)
+    assert [t.title for t in out] == ["One A", "One B", "One C"]
+    # New (main never set a disc): the matched disc is carried.
+    assert [t.disc_number for t in out] == [1, 1, 1]
+    assert _keys(match_release_tracks([_hint(1), _hint(2)], TWO_DISCS)) == [
+        "1-1",
+        "1-2",
+    ]
+
+
+def test_an_odd_disc_tag_on_a_single_medium_release_still_matches() -> None:
+    # Guard for the title (passes on main); new: the disc becomes the
+    # release's disc 1 instead of the file's stray 2.
+    (out,) = _tag([_hint(2, 2)], ONE_DISC)
+    assert out.title == "Solo B"
+    assert out.disc_number == 1
+
+
+def test_flac_and_mp3_copies_of_one_track_both_match() -> None:
+    # Guard (passes on main): copies share a path stem, so they are one
+    # track twice, not two tracks claiming one position.
+    hints = [_hint(1), _hint(1), _hint(2)]
+    out = _tag(hints, ONE_DISC, copy_keys=["01 a", "01 a", "02 b"])
+    assert [t.title for t in out] == ["Solo A", "Solo A", "Solo B"]
+    # Without the copy keys the same input is a duplicate.
+    assert _keys(match_release_tracks(hints, ONE_DISC)) == [None, None, "1-2"]
+
+
+def test_an_unnumbered_track_is_never_matched_by_title() -> None:
+    # Guard (passes on main): title-only matching is deferred.
+    (out,) = _tag([_hint(0, title="Solo B")], ONE_DISC)
+    assert (out.mbid, out.track_number) == ("", 0)
+
+
+def test_the_track_artist_is_still_the_release_artist() -> None:
+    # Guard (passes on main): the VA per-track-artist rule is deferred, so
+    # MusicBrainz's artist output is exactly what it was.
+    va = _release([["A", "B"]], artist="Various Artists", title="Mix")
+    out = _tag([_hint(1, artist="Alpha Act"), _hint(2, artist="Beta Act")], va)
+    assert {t.artist for t in out} == {"Various Artists"}
+    assert {t.album_artist for t in out} == {"Various Artists"}
+
+
+def test_copy_keys_must_line_up_with_the_tracks() -> None:
+    with pytest.raises(ValueError):
+        match_release_tracks([_hint(1)], ONE_DISC, copy_keys=["a", "b"])
+
+
+# ---------------------------------------------------------------- the gate
+
+
+def _old_apply_release(original: TrackMetadata, release: ReleaseInfo) -> TrackMetadata:
+    """The pre-837 ``_apply_release``, frozen."""
+    track_info = release.tracks.get(f"1-{original.track_number}")
+    if track_info is None:
+        for info in release.tracks.values():
+            if info.number == original.track_number:
+                track_info = info
+                break
+    return dataclasses.replace(
+        original,
+        title=track_info.title if track_info and track_info.title else original.title,
+        artist=release.artist,
+        album=release.title,
+        album_artist=release.album_artist,
+        release_date=release.release_date,
+        track_number=track_info.number if track_info else original.track_number,
+        mbid=track_info.recording_mbid if track_info else "",
+        release_mbid=release.mbid,
+        release_group_mbid=release.release_group_mbid,
+    )
+
+
+def _old_gate(original: list[TrackMetadata], enriched: list[TrackMetadata]) -> bool:
+    """The pre-837 ``_mb_tags_conflict``, frozen."""
+    if not original or not enriched:
+        return False
+    orig, enr = original[0], enriched[0]
+
+    def _norm(s: str) -> str:
+        return s.strip().lower()
+
+    if orig.artist and enr.artist and _norm(orig.artist) != _norm(enr.artist):
+        return True
+    if orig.album and enr.album and _norm(orig.album) != _norm(enr.album):
+        return True
+    return False
+
+
+VA = _release([["A", "B", "C"]], artist="Various Artists", title="Mix")
+GATE_CASES = {
+    "single artist, same names": ([_hint(1, 1), _hint(1, 2)], TWO_DISCS),
+    "single artist, other album": ([_hint(1, album="Else")], ONE_DISC),
+    "single artist, other artist": ([_hint(1, artist="Someone")], ONE_DISC),
+    "tagged compilation": (
+        [_hint(1, artist="Alpha Act", album="Mix"), _hint(2, artist="Beta Act")],
+        VA,
+    ),
+    "compilation, blank track-1 artist": (
+        [_hint(1, artist="", album="Mix"), _hint(2, artist="Beta Act")],
+        VA,
+    ),
+    "empty tags": ([_hint(1, artist="", album="")], ONE_DISC),
+    "no tracks": ([], ONE_DISC),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GATE_CASES))
+def test_the_conflict_gate_decides_exactly_as_before(name: str) -> None:
+    # Guard: MusicBrainz precedence is the user's policy (KAMP-836). Old
+    # matcher + old gate against new matcher + today's gate, end to end.
+    hints, release = GATE_CASES[name]
+    old = _old_gate(hints, [_old_apply_release(t, release) for t in hints])
+    new = _mb_tags_conflict(hints, _tag(hints, release))
+    assert new == old

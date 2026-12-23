@@ -379,6 +379,8 @@ class MyTagger(BaseTagger):
         return track
 ```
 
+`TrackMetadata` fields: `title`, `artist`, `album`, `album_artist`, `release_date`, `track_number`, `mbid` (recording MBID), then the defaulted `release_mbid`, `release_group_mbid`, `genre`, `label`, and (KAMP-837) `disc_number`, `total_discs`, `total_tracks` (tracks on this disc) and `original_date`. The KAMP-837 fields are appended last, so positional construction of the first seven still works. `0`/`""` means unknown. A library track handed to an extension carries the disc the scanner stored, which is `1` when the file had none. Only `update_metadata` changes the library, and it accepts the library's writable fields (`disc_number` yes; `total_discs`, `total_tracks` and `original_date` are not writable and raise `ValueError`).
+
 **Audit log and rollback:**
 
 Every mutation is logged to `extension_audit_log`. To revert all changes by an extension:

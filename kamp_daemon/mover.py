@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import unicodedata
 from pathlib import Path
 
 import mutagen.flac
@@ -11,11 +12,13 @@ import mutagen.id3 as _id3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from kamp_core.album_tags import TrackTags, normalize_text
 from kamp_core.path_utils import (
     make_path_vars,
     render_destination,
     sanitize_path_component as _sanitize,
 )
+from kamp_core.tag_reader import read_track_tags
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +41,15 @@ def move_to_library(
     destinations: list[Path] = []
     errors: list[str] = []
 
+    planned: list[tuple[Path, Path]] = []
     for src in audio_files:
         try:
-            dest = _destination(src, library_root, path_template)
+            planned.append((src, _destination(src, library_root, path_template)))
+        except Exception as exc:
+            errors.append(f"{src}: {exc}")
+
+    for src, dest in _unique_within_batch(planned):
+        try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), dest)
             logger.info("Moved %s → %s", src, dest)
@@ -53,6 +62,92 @@ def move_to_library(
 
     _cleanup_watch_folder(watch_dir)
     return destinations
+
+
+def _path_key(path: Path) -> str:
+    """One key per file the filesystem would see as the same name.
+
+    APFS and NTFS (the defaults) are case-insensitive, and macOS stores
+    names decomposed, so "Intro" / "INTRO" / an NFD "Café" are one file.
+    """
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+#: Two reads of one recording: encoders and padding differ by well under this.
+SAME_SONG_SECONDS = 2.0
+
+
+def _same_song(existing: TrackTags, incoming: TrackTags) -> bool:
+    """Whether *incoming* may replace *existing* at one library path (KAMP-837).
+
+    Narrow on purpose, because a wrong "yes" deletes a song. The same
+    recording MBID when both carry one. Otherwise the same artist and
+    title (case, spacing and NFC aside), and lengths within
+    :data:`SAME_SONG_SECONDS`, or both unreadable. An unreadable file or a
+    blank title is never the same song.
+    """
+    if not (existing.read_ok and incoming.read_ok):
+        return False
+    if existing.recording_mbid and incoming.recording_mbid:
+        return existing.recording_mbid.lower() == incoming.recording_mbid.lower()
+    title = normalize_text(incoming.title)
+    if not title or title != normalize_text(existing.title):
+        return False
+    if normalize_text(existing.artist or existing.album_artist) != normalize_text(
+        incoming.artist or incoming.album_artist
+    ):
+        return False
+    if existing.duration is None or incoming.duration is None:
+        return existing.duration is None and incoming.duration is None
+    return abs(existing.duration - incoming.duration) <= SAME_SONG_SECONDS
+
+
+def _unique_within_batch(
+    planned: list[tuple[Path, Path]],
+) -> list[tuple[Path, Path]]:
+    """Give a source a " (2)", " (3)" name instead of overwriting another song.
+
+    KAMP-837: the default template has no ``{disc}``, so "01 - Intro" on
+    disc 1 and disc 2 rendered to one path and the second move overwrote
+    the first. Two files of one batch never share a path. A file already in
+    the library is replaced only when it is the same song
+    (:func:`_same_song`, the user's rule: a re-import overwrites as it
+    always has); a different or unreadable one is kept and the newcomer
+    takes the next free suffix. Re-importing a suffixed song lands on its
+    own earlier copy, so a repeat import adds nothing. Sources keep their
+    order, so the names are deterministic.
+    """
+    seen: set[str] = set()
+    out = []
+    for src, dest in planned:
+        final, n = dest, 1
+        incoming: TrackTags | None = None
+        while True:
+            if _path_key(final) not in seen:
+                if not final.exists():
+                    break
+                if incoming is None:
+                    incoming = read_track_tags(src)
+                if _same_song(read_track_tags(final), incoming):
+                    break
+            n += 1
+            final = dest.with_name(_sanitize(f"{dest.stem} ({n})") + dest.suffix)
+        if final != dest:
+            logger.warning(
+                "%s renders to the same library path as %s (%s); moving it to %s"
+                " instead",
+                src,
+                (
+                    "an earlier file of this import"
+                    if _path_key(dest) in seen
+                    else "a different song already in the library"
+                ),
+                dest.name,
+                final.name,
+            )
+        seen.add(_path_key(final))
+        out.append((src, final))
+    return out
 
 
 def _destination(src: Path, library_root: Path, path_template: str) -> Path:

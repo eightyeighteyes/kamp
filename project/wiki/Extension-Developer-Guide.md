@@ -466,6 +466,8 @@ from kamp_daemon.ext.types import TrackMetadata, ArtworkQuery, ArtworkResult
 
 Receives a `TrackMetadata`, enriches it, and returns an updated copy. The host writes results to disk — taggers never touch audio files.
 
+`TrackMetadata` fields: `title`, `artist`, `album`, `album_artist`, `release_date`, `track_number`, `mbid` (recording MBID), then the defaulted `release_mbid`, `release_group_mbid`, `genre`, `label`, `disc_number`, `total_discs`, `total_tracks` (tracks on this disc) and `original_date`. The last four were appended in KAMP-837, so building one positionally from the first seven still works. `0` / `""` means unknown. A library track offered to your tagger carries the disc number Kamp stored, which is `1` when the file had none. Return an updated copy with `dataclasses.replace(track, ...)` so fields you don't set keep their values.
+
 ```python
 class MyTagger(BaseTagger):
     kampground_permissions = ["network.fetch"]
@@ -589,7 +591,9 @@ Extensions never write to the database directly. Queue mutations through the con
 
 ```python
 # Update metadata fields
-ctx.update_metadata(track.mbid, {"title": "Alright", "year": "2015"})
+ctx.update_metadata(track.mbid, {"title": "Alright", "release_date": "2015-03-15"})
+# Writable keys: title, artist, album_artist, album, release_date,
+# track_number, disc_number, mb_release_id. Any other key is rejected.
 
 # Set artwork
 ctx.set_artwork(track.mbid, ArtworkResult(image_bytes=b"...", mime_type="image/jpeg"))
@@ -702,18 +706,24 @@ class AcmeMetadataTagger(BaseTagger):
         if resp.status_code != 200:
             return track  # return unchanged on failure
 
+        import dataclasses
         import json
         data = json.loads(resp.body)
-        return TrackMetadata(
+        # replace() keeps every field the API doesn't answer for, including
+        # ones added in later Kamp versions (disc_number, original_date, ...).
+        return dataclasses.replace(
+            track,
             title=data.get("title", track.title),
             artist=data.get("artist", track.artist),
             album=data.get("album", track.album),
             album_artist=data.get("album_artist", track.album_artist),
-            year=data.get("year", track.year),
+            release_date=data.get("release_date", track.release_date),
             track_number=data.get("track_number", track.track_number),
             mbid=data.get("mbid", track.mbid),
         )
 ```
+
+(An earlier version of this example passed `year=`, a field `TrackMetadata` does not have (it is `release_date`), so it raised `TypeError`.)
 
 `pyproject.toml`:
 ```toml

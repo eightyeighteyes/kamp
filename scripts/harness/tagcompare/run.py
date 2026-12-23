@@ -12,6 +12,7 @@ refused child...); 2 a usage error; 3 the guard refused.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -31,7 +32,7 @@ from ..isolation import (
     ScratchLayout,
     port_in_use,
 )
-from . import control_albums
+from . import control_albums, recheck_stage
 from .fixture import (
     DEFAULT_SOURCE,
     FIXTURE_IDENTITY,
@@ -87,6 +88,14 @@ class RunOptions:
     #: ``module:function`` for the ``--states original,transform`` mode
     #: (KAMP-835); see transform.py.
     transform: str = ""
+    #: KAMP-838: after the import, run Re-check (``code_dir``) over the
+    #: imported library and an in-place copy of the drops; see recheck_stage.
+    recheck: bool = False
+    #: Plan only: Re-check must leave every file byte-identical.
+    recheck_preview: bool = False
+    #: The tree the import child runs (a pre-836 worktree for --recheck, so
+    #: the library is still damaged); None means ``code_dir``.
+    import_code_dir: Path | None = None
 
 
 @dataclass
@@ -167,6 +176,127 @@ def _repair_counts(repairs: dict[str, str]) -> dict[str, int]:
             counts["albums_changed"] += 1
             counts["fields_changed"] += int(value)
     return counts
+
+
+def _recheck(
+    opts: RunOptions,
+    scratch: Path,
+    layout: ScratchLayout,
+    checks: _Checks,
+    results: list[AlbumResult],
+    originals: dict[str, list[TrackTags]],
+    id_owner: dict[str, str],
+    control_by_key: dict[str, control_albums.ControlSpec],
+) -> dict[str, Any]:
+    """KAMP-838: Re-check both scratch libraries; check and summarise."""
+    inplace = scratch / "inplace"
+    libraries = [
+        {
+            "name": "imported",
+            "library": str(layout.library),
+            "db": str(layout.state / "library.db"),
+        },
+        {
+            "name": "inplace",
+            "library": str(inplace),
+            "db": str(layout.state / "inplace.db"),
+        },
+    ]
+    hashes = {
+        lib["name"]: recheck_stage.tree_hashes(Path(lib["library"]))
+        for lib in libraries
+    }
+    child = recheck_stage.run_recheck_child(
+        layout, opts.code_dir, libraries, preview=opts.recheck_preview
+    )
+    checks.check(child.marker_ok, "Re-check child ran under the harness guard")
+    checks.check(
+        child.probe_connections == 0, "Re-check: no connection reached the probe"
+    )
+    checks.check(
+        child.exit_code == 0,
+        f"Re-check child exited 0 (got {child.exit_code})"
+        + (f"\n{child.log[-1500:]}" if child.exit_code else ""),
+    )
+    befores = {
+        "imported": {r.key: r.states["kamp"] for r in results},
+        "inplace": originals,
+    }
+    real_keys = [r.key for r in results if not r.control]
+    summary: dict[str, Any] = {"libraries": {}, "controls": []}
+    for lib in libraries:
+        name = lib["name"]
+        data = child.libraries.get(name, {})
+        roots = [Path(lib["library"])]
+        if name == "imported":
+            roots.append(layout.watch)  # quarantined albums stay there
+        after = recheck_stage.read_state(roots, id_owner, originals)
+        lost = sorted(
+            f"{k}: {t.rel_path}"
+            for k in befores[name]
+            for t in befores[name][k]
+            if t.harness_id not in {a.harness_id for a in after.get(k, [])}
+        )
+        checks.check(
+            not data.get("musicbrainzngs_loaded", True),
+            f"{name}: Re-check never loaded musicbrainzngs",
+        )
+        checks.check(not lost, f"{name}: no file lost to Re-check {lost[:5]}")
+        if not opts.recheck_preview:  # a preview leaves every change pending
+            checks.check(
+                data.get("second_pass_changes") == 0,
+                f"{name}: a second Re-check proposes nothing"
+                f" ({data.get('second_pass_changes')})",
+            )
+        checks.check(
+            bool(data.get("db_stable_after_mtime_bump")),
+            f"{name}: tracks and albums unchanged by an mtime bump + rescan",
+        )
+        checks.check(
+            data.get("empty_albums_after") == 0,
+            f"{name}: no zero-track album after Re-check"
+            f" ({data.get('empty_albums_after')})",
+        )
+        if opts.recheck_preview:
+            checks.check(
+                recheck_stage.tree_hashes(Path(lib["library"])) == hashes[name],
+                f"{name}: preview left every file byte-identical",
+            )
+        summary["libraries"][name] = {
+            "metrics": recheck_stage.metrics_table(real_keys, befores[name], after),
+            "unit_outcomes": recheck_stage.unit_outcomes(data),
+            "refusals": recheck_stage.refusals(data),
+            "files_written": recheck_stage.files_written(data),
+            "second_pass_changes": data.get("second_pass_changes"),
+            "db_stable_after_mtime_bump": data.get("db_stable_after_mtime_bump"),
+            "albums_before": data.get("albums_before"),
+            "albums_after": data.get("albums_after"),
+            "empty_albums_after": data.get("empty_albums_after"),
+            "files_lost": lost,
+        }
+        if name != "imported":
+            continue
+        for result in results:
+            if not result.control:
+                continue
+            spec = control_by_key[result.key]
+            expected = (
+                recheck_stage.IMPORT_FIELDS
+                if opts.recheck_preview
+                else recheck_stage.RECHECK_FIELDS
+            )[spec.variant]
+            states = {**result.states, "kamp": after.get(result.key, [])}
+            got = differing_fields(diff_album(result.key, states, result.reference))
+            ok = got == set(expected) and len(states["kamp"]) == len(
+                originals[result.key]
+            )
+            summary["controls"].append(f"{spec.variant} {'ok' if ok else 'FAIL'}")
+            checks.check(
+                ok,
+                f"recheck control {spec.variant}: after Re-check {sorted(got)}"
+                f" (expected {sorted(expected)})",
+            )
+    return summary
 
 
 def run(opts: RunOptions) -> int:
@@ -257,6 +387,10 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             id_owner[hid] = key
         originals[key] = tracks
 
+    if opts.recheck:
+        # Before the import consumes the drops: a library Kamp never moved.
+        recheck_stage.copy_inplace(layout.watch, scratch / "inplace")
+
     # ---- reference + Kamp, behind one cache
     references: dict[str, AlbumReference] = {}
     with (
@@ -282,7 +416,7 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         if not cache.aborted.is_set():
             child = run_child(
                 layout,
-                opts.code_dir,
+                opts.import_code_dir or opts.code_dir,
                 cache_port=server.port,
                 items=sorted(keys),
                 abort=cache.aborted,
@@ -367,6 +501,9 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         if not result.control:
             continue
         spec = control_by_key[result.key]
+        if opts.recheck:
+            # A pre-836 import repairs nothing (recheck_stage.IMPORT_FIELDS).
+            spec = replace(spec, kamp_fields=recheck_stage.IMPORT_FIELDS[spec.variant])
         # The damage must be visible in the original files (the diff can see
         # it), and exactly the expected part of it must survive Kamp (KAMP-836:
         # Kamp repairs some damage locally, and must leave the rest alone).
@@ -379,7 +516,13 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             for r in result.rows
             if r.field in spec.kamp_fields and r.cls != "kamp_differs"
         ]
-        problems = control_albums.metric_problems(spec, result.states["kamp"])
+        # The metric rules assume a split is an album-artist split; a pre-836
+        # import also leaves disc-title splits, so --recheck checks fields only.
+        problems = (
+            []
+            if opts.recheck
+            else control_albums.metric_problems(spec, result.states["kamp"])
+        )
         checks.check(
             original == set(spec.original_fields)
             and got == set(spec.kamp_fields)
@@ -391,6 +534,12 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             f" {sorted(spec.original_fields)}), after Kamp {sorted(got)} (expected"
             f" {sorted(spec.kamp_fields)}) {bad_class or ''}"
             f" {problems or ''} lost={len(result.lost)}",
+        )
+
+    recheck_summary: dict[str, Any] | None = None
+    if opts.recheck:
+        recheck_summary = _recheck(
+            opts, scratch, layout, checks, results, originals, id_owner, control_by_key
         )
 
     # ---- source unchanged, production unchanged
@@ -448,6 +597,18 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         if str(a.get("album", "")).lower() not in control_names
     )
     summary = write_report(out, results, kamp_index_albums, run_info)
+    if recheck_summary is not None:
+        (out / "recheck.json").write_text(
+            json.dumps(recheck_summary, indent=1, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        (out / "recheck.md").write_text(
+            recheck_stage.markdown(recheck_summary), encoding="utf-8"
+        )
+    if opts.recheck:
+        checks.check(
+            stats.upstream_calls == 0, f"no upstream calls ({stats.upstream_calls})"
+        )
     print(
         f"  report: {out} ({summary['albums']} albums,"
         f" reference matched {summary['reference']['matched']},"

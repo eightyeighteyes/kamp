@@ -89,7 +89,30 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="module:function, e.g. kamp_core.album_normalizer:harness_transform",
     )
+    r.add_argument(
+        "--recheck",
+        action="store_true",
+        help="KAMP-838: after the import, Re-check the library with --code-dir",
+    )
+    r.add_argument(
+        "--recheck-preview",
+        action="store_true",
+        help="with --recheck: plan only; every file must stay byte-identical",
+    )
+    r.add_argument(
+        "--import-code-dir",
+        type=Path,
+        default=None,
+        help="the tree the import runs (with --recheck: a pre-836 worktree)",
+    )
     args = parser.parse_args(argv)
+    if (args.recheck_preview or args.import_code_dir) and not args.recheck:
+        print("usage: --recheck-preview and --import-code-dir need --recheck")
+        return 2
+    if args.recheck and args.import_code_dir is None:
+        # The controls' expectations assume a library nothing repaired yet.
+        print("usage: --recheck needs --import-code-dir (a pre-836 tree)")
+        return 2
 
     states = tuple(s.strip() for s in args.states.split(","))
     if states == TRANSFORM_STATES:
@@ -130,6 +153,11 @@ def main(argv: list[str] | None = None) -> int:
             production_watch=args.production_watch,
             code_dir=args.code_dir.resolve(),
             compare_with=args.compare_with,
+            recheck=args.recheck,
+            recheck_preview=args.recheck_preview,
+            import_code_dir=(
+                args.import_code_dir.resolve() if args.import_code_dir else None
+            ),
         )
     )
 

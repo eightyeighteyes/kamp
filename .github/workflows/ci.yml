@@ -66,6 +66,9 @@ jobs:
           end=$(date +%s.%N)
           echo "probe 3 package imports seconds: $(awk "BEGIN{print $end - $start}")"
 
+      - name: IO and CPU probe
+        run: poetry run python scripts/probe_829.py
+
       - name: Run tests
         run: poetry run pytest --durations=50 --durations-min=1
 
@@ -116,13 +119,10 @@ jobs:
           $t = Measure-Command { 1..3 | ForEach-Object { & $py -c "import kamp_daemon, kamp_core" } }
           Write-Host ("probe-before 3 package imports seconds: " + $t.TotalSeconds)
 
-      # Measurement only (commit 4): xdist trial; pytest-xdist is installed
-      # into the CI venv only, pyproject.toml is untouched.
-      - name: Run tests (no-cov, xdist trial)
-        run: |
-          Write-Host ("NUMBER_OF_PROCESSORS: " + $env:NUMBER_OF_PROCESSORS)
-          poetry run pip install pytest-xdist
-          poetry run pytest --no-cov -n auto --durations=50 --durations-min=1
+      # Measurement only (commit 5): fsync and CPU-scaling probe in place of
+      # the test run.
+      - name: IO and CPU probe
+        run: poetry run python scripts/probe_829.py
 
   sandbox-macos:
     runs-on: macos-latest

@@ -8,7 +8,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import MagicMock, patch
 
 import keyring.errors
@@ -192,6 +192,8 @@ def _add_album_with_track(
 
 
 class TestLibraryIndex:
+    # Pins the journal pragma itself, so it runs at production's synchronous mode.
+    @pytest.mark.sqlite_synchronous_full
     def test_wal_journal_mode_enabled(self, tmp_path: Path) -> None:
         index = LibraryIndex(tmp_path / "library.db")
         # _conn is the current thread's connection; WAL is set on every new conn.
@@ -5621,10 +5623,10 @@ class TestRecordTrackStarted:
         assert before <= track.last_played <= after
 
     def test_last_played_sort_reflects_record_track_started(
-        self, tmp_path: Path
+        self, tmp_path: Path, ticking_clock: Callable[[], float]
     ) -> None:
-        import time
-
+        # A sleep(0.01) between plays is shorter than Windows' 15.6 ms clock
+        # tick, so the two stamps could tie (KAMP-853); the clock ticks instead.
         index = LibraryIndex(tmp_path / "library.db")
         p1 = tmp_path / "a.mp3"
         p2 = tmp_path / "b.mp3"
@@ -5650,7 +5652,6 @@ class TestRecordTrackStarted:
             )
 
         index.record_track_started(p1)
-        time.sleep(0.01)
         index.record_track_started(p2)
 
         albums = index.albums(sort="last_played")
@@ -6126,6 +6127,8 @@ class TestSessionManagement:
         index.clear_session("bandcamp")  # must not raise
         index.close()
 
+    # Reads the raw -wal file size, so it runs at production's synchronous mode.
+    @pytest.mark.sqlite_synchronous_full
     def test_clear_session_truncates_wal(
         self, tmp_path: Path, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -10895,6 +10898,9 @@ class TestDownloadQueueStateMachine:
         assert self._states(index) == [("a", "downloading")]
         index.close()
 
+    # A reopen test: kept at production's synchronous mode for the ticket's rule
+    # that durability-flavoured tests are never weakened (it passes under OFF).
+    @pytest.mark.sqlite_synchronous_full
     def test_persistence_survives_reopen(self, tmp_path: Path) -> None:
         db_path = tmp_path / "library.db"
         index = LibraryIndex(db_path)
@@ -13246,7 +13252,10 @@ class TestPlaylists:
 
         assert result == fake_jpeg
 
-    def test_set_playlist_cover_bumps_updated_at(self, tmp_path: Path) -> None:
+    def test_set_playlist_cover_bumps_updated_at(
+        self, tmp_path: Path, ticking_clock: Callable[[], float]
+    ) -> None:
+        # Strict `>`: the wall clock ties on Windows' 15.6 ms tick (KAMP-853).
         index = LibraryIndex(tmp_path / "library.db")
         pl = index.create_playlist("Timestamp Test")
         original_updated_at = pl["updated_at"]

@@ -361,6 +361,7 @@ class TestIdempotence:
             index.close()
 
 
+@pytest.mark.sqlite_synchronous_full  # reads raw db/-wal bytes (KAMP-853)
 class TestByteLevelErasure:
     """The row must leave the FILES, not just the query results.
 

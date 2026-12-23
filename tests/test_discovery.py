@@ -617,18 +617,26 @@ class TestDiggingHistory:
         index.record_discovery_event(item, "previewed")
         assert index.discovery_stats()["previewed"] == 1
 
-    def test_wishlisting_and_un_wishlisting_nets_out(self, index: LibraryIndex) -> None:
+    def test_wishlisting_and_un_wishlisting_nets_out(
+        self, index: LibraryIndex, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The count is what is on your wishlist NOW.
 
         Counting 'wishlisted' events would score 3 for one record toggled on, off
         and on again — KAMP-653 made that reachable and this story predates it.
         """
+        # discovery_stats compares MAX(at) strictly, and `at` defaults to
+        # time.time(), whose tick is ~15.6 ms on Windows. Once fsync stopped
+        # spacing commits out (KAMP-853) the second toggle shared a tick with
+        # the first and the count read 0. A frozen clock reproduces that on any
+        # OS; explicit, increasing `at=` is the fix, the assertion is unchanged.
+        monkeypatch.setattr("kamp_core.library._time.time", lambda: 1000.0)
         item = self._dig(index, 1, 0, "a")
-        index.record_discovery_event(item, "wishlisted")
-        index.record_discovery_event(item, "unwishlisted")
+        index.record_discovery_event(item, "wishlisted", at=1.0)
+        index.record_discovery_event(item, "unwishlisted", at=2.0)
         assert index.discovery_stats()["wishlisted"] == 0
 
-        index.record_discovery_event(item, "wishlisted")
+        index.record_discovery_event(item, "wishlisted", at=3.0)
         assert index.discovery_stats()["wishlisted"] == 1
 
     def test_a_wishlisted_record_that_was_bought_still_counts_as_both(

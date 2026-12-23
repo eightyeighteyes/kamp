@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import unicodedata
 from pathlib import Path
 
 import mutagen.flac
@@ -38,9 +39,15 @@ def move_to_library(
     destinations: list[Path] = []
     errors: list[str] = []
 
+    planned: list[tuple[Path, Path]] = []
     for src in audio_files:
         try:
-            dest = _destination(src, library_root, path_template)
+            planned.append((src, _destination(src, library_root, path_template)))
+        except Exception as exc:
+            errors.append(f"{src}: {exc}")
+
+    for src, dest in _unique_within_batch(planned):
+        try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), dest)
             logger.info("Moved %s → %s", src, dest)
@@ -53,6 +60,46 @@ def move_to_library(
 
     _cleanup_watch_folder(watch_dir)
     return destinations
+
+
+def _path_key(path: Path) -> str:
+    """One key per file the filesystem would see as the same name.
+
+    APFS and NTFS (the defaults) are case-insensitive, and macOS stores
+    names decomposed, so "Intro" / "INTRO" / an NFD "Café" are one file.
+    """
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def _unique_within_batch(
+    planned: list[tuple[Path, Path]],
+) -> list[tuple[Path, Path]]:
+    """Give later sources a " (2)", " (3)" name when one batch shares a path.
+
+    KAMP-837: the default template has no ``{disc}``, so "01 - Intro" on
+    disc 1 and disc 2 rendered to one path and the second move overwrote
+    the first. Only collisions inside the batch are renamed; a file already
+    in the library is still replaced, as a re-import has always done.
+    Sources keep their order, so the names are deterministic.
+    """
+    seen: set[str] = set()
+    out = []
+    for src, dest in planned:
+        final, n = dest, 1
+        while _path_key(final) in seen:
+            n += 1
+            final = dest.with_name(_sanitize(f"{dest.stem} ({n})") + dest.suffix)
+        if final != dest:
+            logger.warning(
+                "%s renders to the same library path as an earlier file of this"
+                " import (%s); moving it to %s instead",
+                src,
+                dest.name,
+                final.name,
+            )
+        seen.add(_path_key(final))
+        out.append((src, final))
+    return out
 
 
 def _destination(src: Path, library_root: Path, path_template: str) -> Path:

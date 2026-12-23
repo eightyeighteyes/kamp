@@ -155,6 +155,27 @@ def test_disc_folders_are_repaired_when_musicbrainz_is_skipped(
     ] * 2
 
 
+def test_same_named_tracks_on_two_discs_are_both_kept(
+    config: Config,  # noqa: F811
+) -> None:
+    # Red on main: "01 - Intro" on both discs rendered to one library path
+    # (the template has no {disc}) and the second move replaced the first.
+    assert config.paths.watch_folder is not None
+    item = config.paths.watch_folder / "Two Disc Set"
+    for d in (1, 2):
+        _mp3(
+            item / f"CD{d}" / "01 - Intro.mp3",
+            album="Two Disc Set",
+            artist="Duo Example",
+            title="Intro",
+            trck="1",
+            mbid="rel-2cd",
+        )
+    run(item, config)
+    tracks = _library(config)
+    assert [(t.disc_number, t.title) for t in tracks] == [(1, "Intro"), (2, "Intro")]
+
+
 def test_discs_read_back_into_one_album_across_a_double_scan(
     tmp_path: Path, config: Config, mb: Any  # noqa: F811
 ) -> None:

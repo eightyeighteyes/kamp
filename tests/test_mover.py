@@ -410,6 +410,53 @@ class TestMoveToLibrary:
             with pytest.raises(MoveError, match="disk full"):
                 move_to_library([mp3], watch_dir, library, TEMPLATE)
 
+    def _pair(self, tmp_path: Path, title_a: str, title_b: str) -> list[Path]:
+        """Disc 1 and Disc 2 track 1, both rendering to one template path."""
+        files = []
+        for d, title in ((1, title_a), (2, title_b)):
+            path = tmp_path / "item" / f"Disc {d}" / "01.mp3"
+            path.parent.mkdir(parents=True)
+            _make_mp3(
+                path,
+                album_artist="Artist",
+                album="Album",
+                release_date="2021",
+                track="1",
+                title=title,
+            )
+            files.append(path)
+        return files
+
+    def test_two_files_of_one_batch_on_one_path_both_survive(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Red on main: the second move overwrote the first (KAMP-837: the
+        # default template has no {disc}, and both discs open with "Intro").
+        files = self._pair(tmp_path, "Intro", "Intro")
+        contents = [f.read_bytes() for f in files]
+        library = tmp_path / "library"
+        with caplog.at_level("WARNING", logger="kamp_daemon.mover"):
+            dests = move_to_library(files, tmp_path / "item", library, TEMPLATE)
+        assert [d.name for d in dests] == ["01 - Intro.mp3", "01 - Intro (2).mp3"]
+        assert [d.read_bytes() for d in dests] == contents
+        assert "same library path" in caplog.text
+
+    def test_a_case_only_difference_is_the_same_path(self, tmp_path: Path) -> None:
+        # Red on main. APFS and NTFS fold case (and macOS normalises NFD), so
+        # "Intro" and "INTRO" are one file there.
+        files = self._pair(tmp_path, "Intro", "INTRO")
+        library = tmp_path / "library"
+        dests = move_to_library(files, tmp_path / "item", library, TEMPLATE)
+        assert [d.name for d in dests] == ["01 - Intro.mp3", "01 - INTRO (2).mp3"]
+        assert all(d.exists() for d in dests)
+
+    def test_no_suffix_without_a_collision(self, tmp_path: Path) -> None:
+        # Guard (passes on main).
+        files = self._pair(tmp_path, "Intro", "Outro")
+        library = tmp_path / "library"
+        dests = move_to_library(files, tmp_path / "item", library, TEMPLATE)
+        assert [d.name for d in dests] == ["01 - Intro.mp3", "01 - Outro.mp3"]
+
     def test_template_error_raises_move_error(self, tmp_path: Path) -> None:
         """_destination raises MoveError when the template references a missing key."""
         mp3 = tmp_path / "01.mp3"

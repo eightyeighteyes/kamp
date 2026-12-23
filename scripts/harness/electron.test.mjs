@@ -12,11 +12,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
+import { pathToFileURL } from 'node:url'
 
 import {
   DEFAULT_PORT,
   EXIT,
   HarnessRefused,
+  connectCdp,
   electronArgs,
   proveHarnessDaemon,
   readHandoff,
@@ -260,6 +262,240 @@ test('the proof is refused when the daemon pid has died since the handoff', asyn
   )
   assert.match(verdict, /^refused/)
   assert.equal(asked, 0, 'no request is sent for a dead daemon')
+})
+
+// ------------------------------------------------------------------ CDP client
+
+/** localStorage as Chromium exposes it, over a Map that survives reloads. */
+function fakeStorage(store) {
+  return {
+    get length() {
+      return store.size
+    },
+    key: (i) => [...store.keys()][i] ?? null,
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k)
+  }
+}
+
+/**
+ * A page target speaking just enough CDP: Runtime.evaluate/callFunctionOn
+ * run the given source against a stub global, Page.reload swaps in a new
+ * document (globals gone, localStorage kept). `opts.drop` names methods that
+ * never get a reply; `opts.throwFirst` makes the first N evaluates fail the
+ * way a mid-reload context does.
+ */
+class FakePage {
+  constructor(opts = {}) {
+    this.opts = opts
+    this.store = new Map()
+    this.selectors = new Set(opts.selectors ?? [])
+    this.reloads = 0
+    this.evaluates = 0
+    this.sent = []
+    this.newDocument()
+  }
+
+  newDocument() {
+    const selectors = this.selectors
+    this.global = {
+      localStorage: fakeStorage(this.store),
+      document: { readyState: 'complete', querySelector: (s) => (selectors.has(s) ? {} : null) }
+    }
+  }
+
+  run(source, args = []) {
+    const g = this.global
+    const fn = new Function('globalThis', 'localStorage', 'document', `return (${source})`)
+    const value = fn(g, g.localStorage, g.document)
+    return typeof value === 'function' ? value(...args) : value
+  }
+
+  async handle({ method, params }) {
+    this.sent.push(method)
+    if ((this.opts.drop ?? []).includes(method)) return undefined
+    if (method === 'Runtime.evaluate') {
+      if (params.expression === 'globalThis') return { result: { type: 'object', objectId: 'g1' } }
+      if (this.evaluates++ < (this.opts.throwFirst ?? 0)) throw new Error('Cannot find context with specified id')
+      return this.reply(() => this.run(params.expression))
+    }
+    if (method === 'Runtime.callFunctionOn') {
+      return this.reply(() =>
+        this.run(
+          params.functionDeclaration,
+          params.arguments.map((a) => a.value)
+        )
+      )
+    }
+    if (method === 'Page.reload') {
+      this.reloads++
+      setTimeout(() => this.newDocument(), 50) // the new document commits later
+      return {}
+    }
+    return {}
+  }
+
+  async reply(fn) {
+    try {
+      return { result: { type: 'object', value: await fn() } }
+    } catch (e) {
+      return { result: { type: 'object' }, exceptionDetails: { text: `Uncaught ${e.message}` } }
+    }
+  }
+}
+
+function fakeSocketFor(page, opened = []) {
+  return class FakeWebSocket {
+    constructor(url) {
+      opened.push(url)
+      setTimeout(() => this.onopen?.({}), 0)
+    }
+    send(raw) {
+      const msg = JSON.parse(raw)
+      page.handle(msg).then(
+        (result) => result !== undefined && this.onmessage?.({ data: JSON.stringify({ id: msg.id, result }) }),
+        (e) => this.onmessage?.({ data: JSON.stringify({ id: msg.id, error: { message: e.message } }) })
+      )
+    }
+    close() {
+      setTimeout(() => this.onclose?.({}), 0)
+    }
+  }
+}
+
+const UI_DIR = join(tmpdir(), 'kamp-817-ui', 'kamp_ui')
+const KAMP_URL = pathToFileURL(join(UI_DIR, 'out', 'renderer', 'index.html')).href
+
+function targetsFetch(targets) {
+  return async (url) => {
+    assert.match(url, /\/json\/list$/)
+    return { ok: true, json: async () => targets }
+  }
+}
+
+async function connectFake(page, extra = {}) {
+  const opened = []
+  const cdp = await connectCdp(9999, {
+    uiDir: UI_DIR,
+    WebSocketImpl: fakeSocketFor(page, opened),
+    fetchImpl: targetsFetch([
+      { type: 'page', url: 'devtools://devtools/bundled/inspector.html', webSocketDebuggerUrl: 'ws://devtools' },
+      { type: 'page', url: 'file:///elsewhere/out/renderer/index.html', webSocketDebuggerUrl: 'ws://other' },
+      { type: 'page', url: `${KAMP_URL}#/library`, webSocketDebuggerUrl: 'ws://kamp' }
+    ]),
+    timeoutMs: 1000,
+    log: () => {},
+    ...extra
+  })
+  return { cdp, opened }
+}
+
+test('connectCdp drives only this tree’s Kamp page, not devtools or another app', async () => {
+  const { cdp, opened } = await connectFake(new FakePage())
+  assert.deepEqual(opened, ['ws://kamp'])
+  cdp.close()
+})
+
+test('connectCdp refuses when no page is this tree’s renderer', async () => {
+  await assert.rejects(
+    connectCdp(9999, {
+      uiDir: UI_DIR,
+      WebSocketImpl: fakeSocketFor(new FakePage()),
+      fetchImpl: targetsFetch([
+        { type: 'page', url: 'file:///elsewhere/out/renderer/index.html', webSocketDebuggerUrl: 'ws://other' }
+      ]),
+      timeoutMs: 300
+    }),
+    HarnessRefused
+  )
+})
+
+test('evaluate returns values and throws on a page exception', async () => {
+  const { cdp } = await connectFake(new FakePage())
+  assert.equal(await cdp.evaluate('1 + 2'), 3)
+  assert.deepEqual(await cdp.call((a, b) => [b, a], 'x', 'y'), ['y', 'x'])
+  await assert.rejects(cdp.evaluate('(() => { throw new Error("boom") })()'), /boom/)
+  cdp.close()
+})
+
+test('send times out when Chromium never replies', async () => {
+  const { cdp } = await connectFake(new FakePage({ drop: ['Page.navigate'] }))
+  const t0 = performance.now()
+  await assert.rejects(cdp.send('Page.navigate', {}, { timeoutMs: 200 }), /Page\.navigate.*timed out/)
+  // Tolerance of one Windows clock tick (~16 ms) below the deadline.
+  assert.ok(performance.now() - t0 >= 180)
+  cdp.close()
+})
+
+test('fire sends without waiting, which Browser.close needs', async () => {
+  const page = new FakePage({ drop: ['Browser.close'] })
+  const { cdp } = await connectFake(page)
+  assert.equal(cdp.fire('Browser.close'), undefined)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.ok(page.sent.includes('Browser.close'))
+  cdp.close()
+})
+
+test('a closed socket fails pending requests instead of hanging', async () => {
+  const { cdp } = await connectFake(new FakePage({ drop: ['Page.navigate'] }))
+  const pending = cdp.send('Page.navigate', {}, { timeoutMs: 10000 })
+  cdp.close()
+  await assert.rejects(pending, /closed/)
+})
+
+test('waitFor is false on timeout and survives a mid-reload error', async () => {
+  const { cdp } = await connectFake(new FakePage({ throwFirst: 2 }))
+  // The first two evaluates throw like a context torn down by a reload.
+  assert.equal(await cdp.waitFor('true', 'something true', 3000), true)
+  assert.equal(await cdp.waitFor('false', 'never', 300), false)
+  cdp.close()
+})
+
+test('waitForSelector passes the selector as an argument, not spliced source', async () => {
+  const page = new FakePage({ selectors: [".view-pane--active .x[data-k='1']"] })
+  const { cdp } = await connectFake(page)
+  assert.equal(await cdp.waitForSelector(".view-pane--active .x[data-k='1']", 'x', 1000), true)
+  assert.equal(await cdp.waitForSelector('.missing', 'missing', 300), false)
+  cdp.close()
+})
+
+test('storage snapshot and restore round-trip, an absent key restored as removed', async () => {
+  const page = new FakePage()
+  const { cdp } = await connectFake(page)
+  await cdp.storage.set('kamp:panel-layout', 'original')
+  const snap = await cdp.storage.snapshot(['kamp:panel-layout', 'kamp:absent'])
+  assert.deepEqual(snap, { 'kamp:panel-layout': 'original', 'kamp:absent': null })
+
+  await cdp.storage.set('kamp:panel-layout', 'legacy')
+  await cdp.storage.set('kamp:absent', 'now present')
+  assert.equal(await cdp.storage.get('kamp:absent'), 'now present')
+
+  await cdp.storage.restore(snap)
+  assert.equal(await cdp.storage.get('kamp:panel-layout'), 'original')
+  assert.equal(await cdp.storage.get('kamp:absent'), null)
+  assert.equal(page.store.has('kamp:absent'), false)
+
+  await cdp.storage.remove('kamp:panel-layout')
+  assert.deepEqual(await cdp.storage.snapshot(), {})
+  cdp.close()
+})
+
+test('reload runs afterLoad once the new document is up', async () => {
+  const page = new FakePage()
+  const { cdp } = await connectFake(page)
+  await cdp.evaluate('(globalThis.tuned = true)')
+  let sawFreshDocument = null
+  await cdp.reload({
+    afterLoad: async () => {
+      // e.g. re-apply __kampGL.tune(): a reload drops page globals.
+      sawFreshDocument = (await cdp.evaluate('globalThis.tuned')) === undefined
+    },
+    timeoutMs: 2000
+  })
+  assert.equal(page.reloads, 1)
+  assert.equal(sawFreshDocument, true)
+  cdp.close()
 })
 
 test('path checks see through symlinks and case on case-insensitive platforms', () => {

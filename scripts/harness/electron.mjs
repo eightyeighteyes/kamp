@@ -16,6 +16,7 @@
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, basename, isAbsolute, join, relative, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 if (typeof WebSocket === 'undefined') {
   throw new Error('scripts/harness/electron.mjs needs Node 22+ (global WebSocket)')
@@ -221,6 +222,226 @@ export async function proveHarnessDaemon(
     throw new HarnessRefused(
       `port ${_port} answered a request without a token with ${without}, not 401: not a token-checking Kamp daemon`
     )
+  }
+}
+
+// ------------------------------------------------------------------ CDP client
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * True when *url* is this tree's packaged renderer (`out/renderer/index.html`
+ * under *uiDir*, as `loadFile` opens it). Hash and query are ignored. This is
+ * what keeps a driver off another Chromium that happens to expose CDP.
+ */
+export function isKampPage(url, uiDir, platform = process.platform) {
+  let u
+  try {
+    u = new URL(url)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'file:') return false
+  u.hash = ''
+  u.search = ''
+  const expected = canonical(join(uiDir, 'out', 'renderer', 'index.html'), platform)
+  return canonical(fileURLToPath(u), platform) === expected
+}
+
+/**
+ * Connect to this tree's Kamp page on *port* and return a small client.
+ *
+ * Every request has a timeout: Chromium drops some replies (it closes the
+ * socket before answering Browser.close), and a hung await looks like a stuck
+ * check. `fire` is for exactly those fire-and-forget commands.
+ */
+export async function connectCdp(
+  port,
+  {
+    uiDir,
+    WebSocketImpl = WebSocket,
+    fetchImpl = fetch,
+    timeoutMs = 60000,
+    sendTimeoutMs = 30000,
+    log = console.log
+  } = {}
+) {
+  const end = Date.now() + timeoutMs
+  let page = null
+  let seen = []
+  while (!page && Date.now() < end) {
+    try {
+      const r = await fetchImpl(`http://127.0.0.1:${port}/json/list`)
+      seen = (await r.json()).filter((t) => t.type === 'page')
+      page = seen.find((t) => isKampPage(t.url, uiDir)) ?? null
+    } catch {
+      // Chromium not answering yet
+    }
+    if (!page) await sleep(250)
+  }
+  if (!page) {
+    throw new HarnessRefused(
+      `no CDP page on port ${port} is ${uiDir}'s renderer (pages: ${seen.map((t) => t.url).join(', ') || 'none'})`
+    )
+  }
+
+  const ws = new WebSocketImpl(page.webSocketDebuggerUrl)
+  await new Promise((res, rej) => {
+    ws.onopen = res
+    ws.onerror = () => rej(new Error(`could not open ${page.webSocketDebuggerUrl}`))
+  })
+  let nextId = 0
+  let closed = false
+  const pending = new Map()
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data)
+    const p = msg.id !== undefined && pending.get(msg.id)
+    if (!p) return
+    pending.delete(msg.id)
+    clearTimeout(p.timer)
+    if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`))
+    else p.resolve(msg.result)
+  }
+  const failAll = () => {
+    closed = true
+    for (const p of pending.values()) {
+      clearTimeout(p.timer)
+      p.reject(new Error(`${p.method}: CDP socket closed`))
+    }
+    pending.clear()
+  }
+  ws.onclose = failAll
+  ws.onerror = failAll
+
+  const send = (method, params = {}, { timeoutMs: ms = sendTimeoutMs } = {}) =>
+    new Promise((resolve, reject) => {
+      if (closed) return reject(new Error(`${method}: CDP socket closed`))
+      const id = ++nextId
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`${method} timed out after ${ms} ms`))
+      }, ms)
+      pending.set(id, { resolve, reject, timer, method })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
+
+  const fire = (method, params = {}) => {
+    if (!closed) ws.send(JSON.stringify({ id: ++nextId, method, params }))
+  }
+
+  const unwrap = (r, what) => {
+    if (r?.exceptionDetails) {
+      const d = r.exceptionDetails
+      throw new Error(`${what}: ${d.exception?.description ?? d.text}`)
+    }
+    return r?.result?.value
+  }
+
+  const evaluate = async (expression) =>
+    unwrap(await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }), expression)
+
+  // Run *fn* in the page with *args* as real CDP arguments, never spliced
+  // into source text, so values from the API can't become code.
+  const call = async (fn, ...args) => {
+    // A fresh handle per call: object ids die on every reload.
+    const g = await send('Runtime.evaluate', { expression: 'globalThis' })
+    const objectId = g?.result?.objectId
+    if (!objectId) throw new Error('no page global to call on')
+    const r = await send('Runtime.callFunctionOn', {
+      objectId,
+      functionDeclaration: fn.toString(),
+      arguments: args.map((value) => ({ value })),
+      awaitPromise: true,
+      returnByValue: true
+    })
+    return unwrap(r, `call ${fn.name || 'function'}`)
+  }
+
+  const poll = async (probe, what, ms) => {
+    const until = Date.now() + ms
+    while (Date.now() < until) {
+      try {
+        if (await probe()) return true
+      } catch {
+        // mid-reload: the context is gone until the new document commits
+      }
+      await sleep(100)
+    }
+    log(`      timed out waiting for ${what}`)
+    return false
+  }
+  const waitFor = (expression, what = expression, ms = 15000) => poll(() => evaluate(expression), what, ms)
+  const waitForSelector = (selector, what = selector, ms = 15000) =>
+    poll(() => call((s) => !!document.querySelector(s), selector), what, ms)
+
+  const storage = {
+    get: (key) => call((k) => localStorage.getItem(k), key),
+    set: (key, value) =>
+      call(
+        (k, v) => {
+          localStorage.setItem(k, v)
+          return true
+        },
+        key,
+        value
+      ),
+    remove: (key) =>
+      call((k) => {
+        localStorage.removeItem(k)
+        return true
+      }, key),
+    /** `{key: value | null}` for *keys* (all keys when omitted). */
+    snapshot: (keys = null) =>
+      call((ks) => {
+        const all = ks ?? Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+        return Object.fromEntries(all.map((k) => [k, localStorage.getItem(k)]))
+      }, keys),
+    /** Put a snapshot back; a key that was absent (null) is removed. */
+    restore: (snap) =>
+      call((s) => {
+        for (const [k, v] of Object.entries(s)) {
+          if (v === null) localStorage.removeItem(k)
+          else localStorage.setItem(k, v)
+        }
+        return true
+      }, snap)
+  }
+
+  /**
+   * Reload and wait for the new document. A reload drops every page global
+   * (`__kampGL.tune()` included), so *afterLoad* is where to re-apply them.
+   */
+  const reload = async ({ afterLoad, timeoutMs: ms = 30000 } = {}) => {
+    await call((m) => {
+      globalThis.__kampHarnessDoc = m
+      return true
+    }, `${Date.now()}`)
+    await send('Page.reload', {})
+    const fresh = await waitFor(
+      "globalThis.__kampHarnessDoc === undefined && document.readyState === 'complete'",
+      'the reloaded document',
+      ms
+    )
+    if (!fresh) throw new Error('the page did not reload')
+    if (afterLoad) await afterLoad()
+  }
+
+  await send('Page.enable').catch(() => {})
+  return {
+    ws,
+    url: page.url,
+    send,
+    fire,
+    evaluate,
+    call,
+    waitFor,
+    waitForSelector,
+    storage,
+    reload,
+    close: () => {
+      if (!closed) ws.close()
+      failAll()
+    }
   }
 }
 

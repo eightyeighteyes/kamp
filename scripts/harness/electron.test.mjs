@@ -7,10 +7,10 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 
@@ -18,11 +18,17 @@ import {
   DEFAULT_PORT,
   EXIT,
   HarnessRefused,
+  check,
   connectCdp,
   electronArgs,
+  finish,
+  killTree,
+  launchKamp,
   proveHarnessDaemon,
   readHandoff,
+  resetChecks,
   scrubEnv,
+  waitForLocalStorage,
   withKamp
 } from './electron.mjs'
 
@@ -496,6 +502,263 @@ test('reload runs afterLoad once the new document is up', async () => {
   assert.equal(page.reloads, 1)
   assert.equal(sawFreshDocument, true)
   cdp.close()
+})
+
+// ------------------------------------------------------------------ processes
+
+function pidGone(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (e) {
+    return e.code === 'ESRCH'
+  }
+}
+
+async function eventually(probe, ms = 10000) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (probe()) return true
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  return probe()
+}
+
+test('killTree takes the child and its sleeping grandchild', async () => {
+  // Spawned the way launchKamp spawns electron-vite: detached on POSIX.
+  const script =
+    "const { spawn } = require('child_process');" +
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });" +
+    'console.log(g.pid); setInterval(() => {}, 1000)'
+  const child = spawn(process.execPath, ['-e', script], {
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true
+  })
+  const grandchild = await new Promise((res) => child.stdout.once('data', (d) => res(Number(String(d).trim()))))
+  // Positive control: both really run before the kill.
+  assert.equal(pidGone(child.pid), false)
+  assert.equal(pidGone(grandchild), false)
+
+  await killTree(child)
+
+  assert.ok(await eventually(() => pidGone(child.pid)), 'child survived')
+  assert.ok(await eventually(() => pidGone(grandchild)), 'grandchild survived')
+})
+
+test('waitForLocalStorage refuses when Chromium never writes the scratch profile', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kamp-817-ud-'))
+  await assert.rejects(waitForLocalStorage(dir, 300), HarnessRefused)
+})
+
+test('waitForLocalStorage resolves once Local Storage appears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kamp-817-ud-'))
+  setTimeout(() => mkdirSync(join(dir, 'Local Storage')), 150)
+  await waitForLocalStorage(dir, 3000)
+})
+
+// ------------------------------------------------------------------ launch
+
+/**
+ * Every seam launchKamp has, faked and recorded in *events*. The fake
+ * "Electron" behaves like Chromium about its profile: it writes Local
+ * Storage into the dir named by --user-data-dir, and nowhere the test can see
+ * without it (the real default profile).
+ */
+function launchSeams(handoff, events, over = {}) {
+  let cdpUp = false
+  const child = { pid: 424242, exitCode: null, signalCode: null }
+  return {
+    child,
+    opts: {
+      platform: 'linux',
+      cdpPort: 45678,
+      cdpTimeoutMs: 2000,
+      localStorageTimeoutMs: 500,
+      log: () => {},
+      prove: async () => events.push('prove'),
+      listening: async (port) => {
+        events.push(`listening?${port}`)
+        return cdpUp
+      },
+      spawnImpl: (cmd, args, options) => {
+        events.push('spawn')
+        Object.assign(child, { cmd, args, options })
+        const flag = args.find((a) => a.startsWith('--user-data-dir='))
+        setTimeout(() => {
+          cdpUp = true
+          if (flag) mkdirSync(join(flag.slice('--user-data-dir='.length), 'Local Storage'), { recursive: true })
+        }, 50)
+        return child
+      },
+      connect: async (port) => {
+        events.push(`connect:${port}`)
+        return { fire: (m) => events.push(`fire:${m}`), close: () => events.push('cdp.close') }
+      },
+      pidsOf: async () => [777],
+      killTreeImpl: async (c) => {
+        events.push('kill')
+        c.exitCode = 0
+        cdpUp = false
+      },
+      ...over
+    }
+  }
+}
+
+const compact = (events) => events.filter((e, i) => !(e.startsWith('listening?') && events[i - 1] === e))
+
+test('launchKamp: prove, CDP port free, spawn, pid file, CDP, Local Storage, connect, prove', async () => {
+  const { handoff, env } = fixture()
+  const events = []
+  const { opts, child } = launchSeams(handoff, events)
+  const app = await launchKamp(handoff, { ...opts, env: { ...env, ELECTRON_RUN_AS_NODE: '1', HOME: '/scratch/home' } })
+  assert.deepEqual(compact(events), [
+    'prove',
+    'listening?45678',
+    'spawn',
+    'listening?45678',
+    'connect:45678',
+    'prove'
+  ])
+  // electron-vite's own .js through this Node, not a .cmd shim.
+  assert.equal(child.cmd, process.execPath)
+  assert.match(child.args[0], /electron-vite[\\/]bin[\\/]electron-vite\.js$/)
+  assert.ok(child.args.includes(`--user-data-dir=${handoff.user_data_dir}`))
+  assert.ok(child.args.includes('--remote-debugging-port=45678'))
+  assert.equal(child.options.cwd, handoff.ui_dir)
+  assert.equal(child.options.detached, true)
+  assert.equal(child.options.env.ELECTRON_RUN_AS_NODE, undefined)
+  assert.equal(child.options.env.KAMP_HARNESS_HANDOFF, env.KAMP_HARNESS_HANDOFF)
+  assert.equal(child.options.env.HOME, '/scratch/home')
+  const pids = JSON.parse(readFileSync(handoff.electron_pid_file, 'utf8'))
+  assert.deepEqual(pids, { launcher_pid: 424242, pgid: 424242, cdp_port: 45678, electron_pids: [777] })
+
+  events.length = 0
+  await app.close()
+  // Browser.close is fired, never awaited; then the tree is killed and the
+  // CDP port waited free; the pid file goes once nothing is left.
+  assert.deepEqual(compact(events), ['fire:Browser.close', 'cdp.close', 'kill', 'listening?45678'])
+  assert.equal(existsSync(handoff.electron_pid_file), false)
+})
+
+test('launchKamp: a launch without --user-data-dir is refused before connecting', async () => {
+  // Positive control for the profile guard: with the flag dropped, the fake
+  // Chromium writes the "real" profile, scratch never gets Local Storage, and
+  // nothing is driven.
+  const { handoff, env } = fixture()
+  const events = []
+  const { opts } = launchSeams(handoff, events, {
+    argsImpl: (a) => electronArgs(a).filter((x) => !x.startsWith('--user-data-dir='))
+  })
+  await assert.rejects(launchKamp(handoff, { ...opts, env }), (e) => {
+    assert.ok(e instanceof HarnessRefused)
+    assert.match(e.message, /Local Storage/)
+    return true
+  })
+  assert.ok(!events.some((e) => e.startsWith('connect')), 'connected despite the guard')
+  assert.ok(events.includes('kill'), 'the launched tree was not killed')
+})
+
+test('launchKamp: a refused proof spawns nothing', async () => {
+  const { handoff, env } = fixture()
+  const events = []
+  const { opts } = launchSeams(handoff, events, {
+    prove: async () => {
+      throw new HarnessRefused('not ours')
+    }
+  })
+  await assert.rejects(launchKamp(handoff, { ...opts, env }), HarnessRefused)
+  assert.ok(!events.includes('spawn'))
+  assert.equal(existsSync(handoff.electron_pid_file), false)
+})
+
+test('launchKamp: a busy CDP port spawns nothing', async () => {
+  const { handoff, env } = fixture()
+  const events = []
+  const { opts } = launchSeams(handoff, events, { listening: async () => true })
+  await assert.rejects(launchKamp(handoff, { ...opts, env }), /CDP port 45678/)
+  assert.ok(!events.includes('spawn'))
+})
+
+test('launchKamp: the second proof failing closes the app', async () => {
+  const { handoff, env } = fixture()
+  const events = []
+  let proofs = 0
+  const { opts } = launchSeams(handoff, events, {
+    prove: async () => {
+      if (++proofs === 2) throw new HarnessRefused('the port changed hands')
+    }
+  })
+  await assert.rejects(launchKamp(handoff, { ...opts, env }), HarnessRefused)
+  assert.ok(events.includes('kill'))
+})
+
+// ------------------------------------------------------------------ withKamp / check / finish
+
+test('withKamp records checks to the results file, closes the app, and finish exits 1 on a FAIL', async () => {
+  resetChecks()
+  const { handoff, env } = fixture()
+  let closed = 0
+  let code = null
+  await withKamp(
+    async () => {
+      check(true, 'first')
+      check(false, 'second', 'detail here')
+    },
+    { env, launch: async () => ({ close: async () => closed++ }), exit: (c) => (code = c), log: () => {} }
+  )
+  assert.equal(code, null, 'withKamp itself exits only on an error')
+  assert.equal(closed, 1)
+  const lines = readFileSync(handoff.results_file, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.deepEqual(lines, [
+    { name: 'first', result: 'PASS', detail: '' },
+    { name: 'second', result: 'FAIL', detail: 'detail here' }
+  ])
+  let finished = null
+  finish({ exit: (c) => (finished = c), log: () => {} })
+  assert.equal(finished, EXIT.fail)
+})
+
+test('finish exits 0 when all pass and 2 when nothing was checked', () => {
+  resetChecks()
+  let code = null
+  finish({ exit: (c) => (code = c), log: () => {} })
+  assert.equal(code, EXIT.error)
+  check(true, 'only')
+  finish({ exit: (c) => (code = c), log: () => {} })
+  assert.equal(code, EXIT.pass)
+  resetChecks()
+})
+
+test('a driver that throws exits 2 (never a FAIL) and still closes the app', async () => {
+  resetChecks()
+  const { env } = fixture()
+  let closed = 0
+  let code = null
+  await withKamp(
+    async () => {
+      throw new Error('selector typo')
+    },
+    { env, launch: async () => ({ close: async () => closed++ }), exit: (c) => (code = c), log: () => {} }
+  )
+  assert.equal(code, EXIT.error)
+  assert.equal(closed, 1)
+})
+
+test('a refusal during launch exits 3', async () => {
+  resetChecks()
+  const { env } = fixture()
+  let code = null
+  await withKamp(async () => {}, {
+    env,
+    launch: async () => {
+      throw new HarnessRefused('Local Storage never appeared')
+    },
+    exit: (c) => (code = c),
+    log: () => {}
+  })
+  assert.equal(code, EXIT.refused)
 })
 
 test('path checks see through symlinks and case on case-insensitive platforms', () => {

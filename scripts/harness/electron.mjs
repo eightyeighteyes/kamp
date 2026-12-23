@@ -14,7 +14,19 @@
 //
 // Plain ESM with no dependencies (Node 22+: global fetch and WebSocket).
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { createConnection, createServer as createNetServer } from 'node:net'
 import { dirname, basename, isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -445,24 +457,314 @@ export async function connectCdp(
   }
 }
 
+// ------------------------------------------------------------------ processes
+
+/** True if something accepts TCP connections on 127.0.0.1:*port*. */
+export function portListening(port) {
+  return new Promise((res) => {
+    const s = createConnection({ port, host: '127.0.0.1' })
+    s.once('connect', () => (s.destroy(), res(true)))
+    s.once('error', () => res(false))
+  })
+}
+
+/** A port nothing listens on right now (the OS picks it). Never 9222. */
+export function freePort() {
+  return new Promise((res, rej) => {
+    const s = createNetServer()
+    s.once('error', rej)
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address()
+      s.close(() => res(port))
+    })
+  })
+}
+
+async function until(probe, what, ms, interval = 200) {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    if (await probe()) return
+    await sleep(interval)
+  }
+  throw new Error(`timed out after ${ms} ms waiting for ${what}`)
+}
+
+function groupAlive(pid) {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (e) {
+    return e.code === 'EPERM'
+  }
+}
+
+/**
+ * Take down *child* and everything it started: electron-vite, Electron and
+ * Chromium's helpers. POSIX: the child was spawned `detached`, so it leads
+ * its own process group; SIGTERM the group, then SIGKILL it, then wait until
+ * the group is empty. Windows has no group signal: `taskkill /T /F` walks the
+ * parent/child tree.
+ */
+export async function killTree(child, platform = process.platform, { graceMs = 3000, timeoutMs = 15000 } = {}) {
+  if (!child?.pid) return
+  const exited = () => child.exitCode !== null || child.signalCode !== null
+  if (platform === 'win32') {
+    if (!exited()) spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true })
+    await until(async () => !pidAlive(child.pid), `pid ${child.pid} to exit`, timeoutMs, 100)
+    return
+  }
+  const signalGroup = (sig) => {
+    try {
+      process.kill(-child.pid, sig)
+    } catch {
+      // the group is already gone
+    }
+  }
+  signalGroup('SIGTERM')
+  const end = Date.now() + graceMs
+  while (groupAlive(child.pid) && Date.now() < end) await sleep(100)
+  // Always follow with SIGKILL: the leader may have exited while a Chromium
+  // helper ignored SIGTERM.
+  signalGroup('SIGKILL')
+  await until(async () => !groupAlive(child.pid), `process group ${child.pid} to empty`, timeoutMs, 100)
+}
+
+/**
+ * Wait for Chromium to create `Local Storage` in the scratch profile. If it
+ * never does, Electron ignored --user-data-dir and is writing the user's real
+ * profile, so refuse before a single localStorage write is driven (KAMP-795).
+ */
+export async function waitForLocalStorage(userDataDir, ms = 60000) {
+  const dir = join(userDataDir, 'Local Storage')
+  try {
+    await until(async () => existsSync(dir), dir, ms)
+  } catch {
+    throw new HarnessRefused(
+      `Chromium did not create ${dir} within ${ms} ms: Electron may have ignored --user-data-dir,` +
+        ' so nothing is driven (the real localStorage must not be touched)'
+    )
+  }
+}
+
+/** Pids of Electron's own processes, from the browser endpoint (best effort). */
+async function browserPids(port, { fetchImpl = fetch, WebSocketImpl = WebSocket, timeoutMs = 5000 } = {}) {
+  const version = await (await fetchImpl(`http://127.0.0.1:${port}/json/version`)).json()
+  const ws = new WebSocketImpl(version.webSocketDebuggerUrl)
+  try {
+    return await new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('SystemInfo.getProcessInfo timed out')), timeoutMs)
+      ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'SystemInfo.getProcessInfo' }))
+      ws.onerror = () => rej(new Error('browser endpoint refused'))
+      ws.onmessage = (m) => {
+        const msg = JSON.parse(m.data)
+        if (msg.id !== 1) return
+        clearTimeout(timer)
+        res((msg.result?.processInfo ?? []).map((p) => p.id).filter(Number.isInteger))
+      }
+    })
+  } finally {
+    ws.close()
+  }
+}
+
+function writePidFile(handoff, record) {
+  writeFileSync(handoff.electron_pid_file, JSON.stringify(record))
+}
+
+// ------------------------------------------------------------------ launch
+
+/**
+ * Launch this tree's Kamp against the proven harness daemon and connect.
+ *
+ * Order matters, and the tests pin it: prove the daemon, check the CDP port
+ * is free, spawn, record the pids (Python kills them if this process dies
+ * hard), wait for CDP, wait for scratch `Local Storage`, connect to the Kamp
+ * page, then prove the daemon again now the page is up. A refusal before the
+ * spawn means nothing was started; after it, the app is closed first.
+ */
+export async function launchKamp(handoff, opts = {}) {
+  const {
+    env = process.env,
+    platform = process.platform,
+    spawnImpl = spawn,
+    prove = () => proveHarnessDaemon(handoff, opts),
+    listening = portListening,
+    connect = (port) => connectCdp(port, { uiDir: handoff.ui_dir, ...opts }),
+    pidsOf = (port) => browserPids(port, opts),
+    killTreeImpl = killTree,
+    argsImpl = electronArgs,
+    cdpTimeoutMs = 120000,
+    localStorageTimeoutMs = 60000,
+    log = console.log
+  } = opts
+
+  await prove()
+  const cdpPort = opts.cdpPort ?? (await freePort())
+  if (await listening(cdpPort)) throw new HarnessRefused(`CDP port ${cdpPort} already has a listener`)
+
+  const electronVite = join(handoff.ui_dir, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js')
+  if (!opts.spawnImpl && !existsSync(electronVite)) {
+    throw new Error(`${electronVite} not found: run npm ci in ${handoff.ui_dir}`)
+  }
+  mkdirSync(handoff.logs, { recursive: true })
+  const out = openSync(join(handoff.logs, 'electron.out'), 'a')
+  // process.execPath + the .js entry, not node_modules/.bin's .cmd shim, which
+  // Windows can only start through a shell.
+  const child = spawnImpl(
+    process.execPath,
+    [electronVite, ...argsImpl({ cdpPort, userDataDir: handoff.user_data_dir, platform })],
+    {
+      cwd: handoff.ui_dir,
+      env: scrubEnv(env),
+      detached: platform !== 'win32', // its own process group, killed as one
+      stdio: ['ignore', out, out],
+      windowsHide: true
+    }
+  )
+  closeSync(out)
+  const record = { launcher_pid: child.pid, pgid: platform === 'win32' ? null : child.pid, cdp_port: cdpPort, electron_pids: [] }
+  writePidFile(handoff, record)
+  log(`electron-vite pid ${child.pid}, CDP port ${cdpPort}, profile ${handoff.user_data_dir}`)
+
+  let cdp = null
+  let closed = false
+  const close = async () => {
+    if (closed) return
+    closed = true
+    if (cdp) {
+      // Never await Browser.close: Chromium drops the socket before replying.
+      try {
+        cdp.fire('Browser.close')
+      } catch {
+        // already gone; the kill below does the work
+      }
+      await sleep(1000)
+      cdp.close()
+    }
+    await killTreeImpl(child, platform)
+    if (platform === 'win32') {
+      for (const pid of record.electron_pids) {
+        if (pidAlive(pid)) spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true })
+      }
+    }
+    await until(async () => !(await listening(cdpPort)), `CDP port ${cdpPort} to free`, 15000)
+    rmSync(handoff.electron_pid_file, { force: true })
+  }
+
+  try {
+    const exited = () => child.exitCode !== null && child.exitCode !== undefined
+    await until(
+      async () => {
+        if (exited()) throw new Error(`electron-vite exited with ${child.exitCode}; see ${join(handoff.logs, 'electron.out')}`)
+        return listening(cdpPort)
+      },
+      `Electron's CDP port ${cdpPort}`,
+      cdpTimeoutMs
+    )
+    await waitForLocalStorage(handoff.user_data_dir, localStorageTimeoutMs)
+    cdp = await connect(cdpPort)
+    try {
+      record.electron_pids = await pidsOf(cdpPort)
+      writePidFile(handoff, record)
+    } catch (e) {
+      log(`note: Electron's own pids unknown (${e.message}); teardown relies on the process tree`)
+    }
+    await prove()
+  } catch (e) {
+    await close().catch((err) => log(`teardown after a failed launch: ${err.message}`))
+    throw e
+  }
+
+  return {
+    ...cdp,
+    handoff,
+    cdpPort,
+    child,
+    /** The harness daemon's API with the scratch token: `{status, body}`. */
+    api: async (path, init = {}) => {
+      const r = await fetch(`http://127.0.0.1:${DEFAULT_PORT}${path}`, {
+        ...init,
+        headers: { 'Content-Type': 'application/json', 'X-Kamp-Token': readToken(handoff), ...(init.headers ?? {}) }
+      })
+      const json = r.headers.get('content-type')?.includes('json')
+      return { status: r.status, body: json ? await r.json() : null }
+    },
+    close
+  }
+}
+
+// ------------------------------------------------------------------ checks
+
+const checks = { file: null, passed: 0, failed: 0 }
+
+/** Test seam: forget recorded checks and the results file. */
+export function resetChecks() {
+  Object.assign(checks, { file: null, passed: 0, failed: 0 })
+}
+
+/**
+ * Record one check: print PASS/FAIL and append it to the handoff's results
+ * file, which Python reads back as an Outcome. Names must be unique and
+ * stable: a control pins them.
+ */
+export function check(ok, name, detail = '') {
+  const result = ok ? 'PASS' : 'FAIL'
+  console.log(`${result}  ${name}${detail ? `  (${detail})` : ''}`)
+  if (ok) checks.passed++
+  else checks.failed++
+  if (checks.file) appendFileSync(checks.file, `${JSON.stringify({ name, result, detail: String(detail) })}\n`)
+}
+
+/** Exit 0 if every check passed, 1 if any failed, 2 if none ran at all. */
+export function finish({ exit = (c) => process.exit(c), log = console.log } = {}) {
+  const total = checks.passed + checks.failed
+  if (total === 0) {
+    log('HARNESS ERROR: no checks were recorded')
+    return exit(EXIT.error)
+  }
+  log(checks.failed ? `\n${checks.failed} CHECK(S) FAILED` : `\nALL ${total} CHECKS PASSED`)
+  return exit(checks.failed ? EXIT.fail : EXIT.pass)
+}
+
 // ------------------------------------------------------------------ entry point
 
 /**
  * Run *fn(app)* against a freshly launched Kamp, then always close it.
  *
  * Never throws: a refusal exits 3 and any other error exits 2, after the
- * app is closed, so neither can be mistaken for a check that FAILed.
- * `opts` carries test seams (env, fetchImpl, exit, log) and launch options.
+ * app is closed, so neither can be mistaken for a check that FAILed. SIGINT
+ * and SIGTERM close the app too, so a stopped run leaves nothing holding the
+ * CDP port. `opts` carries test seams (env, fetchImpl, exit, log, launch)
+ * and launch options (cdpPort, timeouts).
  */
 export async function withKamp(fn, opts = {}) {
-  const { env = process.env, exit = (c) => process.exit(c), log = console.error } = opts
+  const { env = process.env, exit = (c) => process.exit(c), log = console.error, launch = launchKamp } = opts
+  let app = null
   let code = null
+  const onSignal = (sig) => {
+    log(`${sig}: closing Kamp`)
+    Promise.resolve(app?.close())
+      .catch(() => {})
+      .finally(() => exit(EXIT.error))
+  }
+  const signals = opts.signals === false ? [] : ['SIGINT', 'SIGTERM']
+  for (const sig of signals) process.on(sig, onSignal)
   try {
-    readHandoff(env, opts)
-    throw new Error('launch is not implemented yet')
+    const handoff = readHandoff(env, opts)
+    checks.file = handoff.results_file
+    app = await launch(handoff, opts)
+    await fn(app)
   } catch (e) {
     code = e instanceof HarnessRefused ? EXIT.refused : EXIT.error
-    log(`${e instanceof HarnessRefused ? 'REFUSED' : 'HARNESS ERROR'}: ${e.message}`)
+    log(`${e instanceof HarnessRefused ? 'REFUSED' : 'HARNESS ERROR'}: ${e.stack ?? e.message}`)
+  } finally {
+    try {
+      await app?.close()
+    } catch (e) {
+      log(`HARNESS ERROR: teardown: ${e.message}`)
+      code = code ?? EXIT.error
+    }
+    for (const sig of signals) process.off(sig, onSignal)
   }
   if (code !== null) exit(code)
 }

@@ -108,6 +108,11 @@ def _tree_sha(code_dir: Path) -> str:
 def _production(opts: RunOptions) -> ProductionPaths:
     if opts.production is not None:
         return opts.production
+    if opts.production_library and opts.production_watch:
+        # Both given: the production database is not read at all.
+        return ProductionPaths(
+            PRODUCTION_STATE_DIR, opts.production_library, opts.production_watch
+        )
     work = Path(tempfile.gettempdir()) / f"kamp-tagcompare-settings-{os.getpid()}"
     library, watch = read_production_paths(PRODUCTION_STATE_DIR, work)
     return ProductionPaths(

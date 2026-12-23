@@ -17,6 +17,7 @@ import pytest
 
 from kamp_core.album_tags import TrackTags
 from scripts.harness.tagcompare import run as run_mod
+from scripts.harness.tagcompare.__main__ import main
 from scripts.harness.tagcompare.fixture import (
     copy_album,
     find_albums,
@@ -186,6 +187,31 @@ def test_online_without_a_user_agent_is_a_usage_error(
     tmp_path: Path, source: Path, production: ProductionPaths
 ) -> None:
     assert run(_opts(tmp_path, "noua", production=production)) == 2
+
+
+def test_the_cli_with_both_production_paths_never_reads_the_database(
+    tmp_path: Path, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_read(*_: object) -> None:
+        raise AssertionError("read the production database")
+
+    monkeypatch.setattr(run_mod, "read_production_paths", no_read)
+    code = main(
+        [
+            "run",
+            "--fixture",
+            str(source),
+            "--scratch",
+            str(tmp_path / "cli"),
+            "--cache",
+            str(tmp_path / "cache"),
+            "--production-library",
+            str(tmp_path / "prod-lib"),
+            "--production-watch",
+            str(tmp_path / "prod-watch"),
+        ]
+    )
+    assert code == 2  # online without --user-agent: usage, after the guard
 
 
 def test_the_guard_refuses_before_creating_anything(

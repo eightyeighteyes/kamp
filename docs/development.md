@@ -273,6 +273,11 @@ port, with the keychain, Bandcamp and the production library out of reach.
 script a ticket's harness against it, see
 [scripts/harness/README.md](../scripts/harness/README.md).
 
+Renderer behaviour gets the same treatment: `python -m scripts.harness electron
+-- node <driver.mjs>` runs a Node driver over CDP against real Electron on a
+scratch profile and a harness daemon on 47483. It refuses while your own Kamp
+holds that port (see the README's Electron section).
+
 
 ## Frontend extensions
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import keyring.errors
+import mutagen
 import mutagen.id3 as id3
 import pytest
 from pytest_mock import MockerFixture
@@ -3007,23 +3009,262 @@ class TestTagReaders:
         assert track.ext == "mp3"
 
     def test_read_m4a_tags_falls_back_on_parse_error(self, tmp_path: Path) -> None:
+        # An unparsable (not unreadable) file keeps the blank-row fallback so a
+        # playable-but-odd file never vanishes from the library (KAMP-798).
         m4a = tmp_path / "bad.m4a"
         m4a.write_bytes(b"\x00" * 8)
-        with patch("kamp_core.library.mutagen.mp4.MP4", side_effect=Exception("bad")):
+        with patch(
+            "kamp_core.library.mutagen.mp4.MP4",
+            side_effect=mutagen.MutagenError("bad"),
+        ):
             track = _read_m4a_tags(m4a)
         assert track.title == ""
         assert track.ext == "m4a"
+
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+    def test_read_m4a_tags_raises_on_os_error(
+        self, tmp_path: Path, wrapped: bool
+    ) -> None:
+        # KAMP-798: an I/O failure means "unknown", never "empty".
+        m4a = tmp_path / "locked.m4a"
+        m4a.write_bytes(b"\x00" * 8)
+        with patch("kamp_core.library.mutagen.mp4.MP4", side_effect=_io_error(wrapped)):
+            with pytest.raises((OSError, mutagen.MutagenError)):
+                _read_m4a_tags(m4a)
 
     def test_read_vorbis_tags_falls_back_on_parse_error(self, tmp_path: Path) -> None:
         ogg = tmp_path / "bad.ogg"
         ogg.write_bytes(b"\x00" * 8)
         with patch(
             "kamp_core.library.mutagen.oggvorbis.OggVorbis",
-            side_effect=Exception("bad"),
+            side_effect=mutagen.MutagenError("bad"),
         ):
             track = _read_vorbis_tags(ogg, is_flac=False)
         assert track.title == ""
         assert track.ext == "ogg"
+
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+    @pytest.mark.parametrize("is_flac", [True, False])
+    def test_read_vorbis_tags_raises_on_os_error(
+        self, tmp_path: Path, is_flac: bool, wrapped: bool
+    ) -> None:
+        f = tmp_path / ("locked.flac" if is_flac else "locked.ogg")
+        f.write_bytes(b"\x00" * 8)
+        target = (
+            "kamp_core.library.mutagen.flac.FLAC"
+            if is_flac
+            else "kamp_core.library.mutagen.oggvorbis.OggVorbis"
+        )
+        with patch(target, side_effect=_io_error(wrapped)):
+            with pytest.raises((OSError, mutagen.MutagenError)):
+                _read_vorbis_tags(f, is_flac=is_flac)
+
+    def test_read_m4a_tags_without_tag_block_is_untagged(self, tmp_path: Path) -> None:
+        m4a = tmp_path / "untagged.m4a"
+        m4a.write_bytes(b"\x00" * 8)
+        fake = MagicMock()
+        fake.tags = None
+        fake.info.length = 12.5
+        with patch("kamp_core.library.mutagen.mp4.MP4", return_value=fake):
+            track = _read_m4a_tags(m4a)
+        assert track.title == ""
+        assert track.duration == 12.5
+
+    @pytest.mark.parametrize("is_flac", [True, False])
+    def test_read_vorbis_tags_without_tag_block_is_untagged(
+        self, tmp_path: Path, is_flac: bool
+    ) -> None:
+        f = tmp_path / ("untagged.flac" if is_flac else "untagged.ogg")
+        f.write_bytes(b"\x00" * 8)
+        fake = MagicMock()
+        fake.tags = None
+        fake.pictures = []
+        fake.info.length = 3.0
+        target = (
+            "kamp_core.library.mutagen.flac.FLAC"
+            if is_flac
+            else "kamp_core.library.mutagen.oggvorbis.OggVorbis"
+        )
+        with patch(target, return_value=fake):
+            track = _read_vorbis_tags(f, is_flac=is_flac)
+        assert track.title == ""
+        assert track.duration == 3.0
+
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["bare", "wrapped"])
+    def test_read_mp3_tags_raises_on_os_error(
+        self, tmp_path: Path, wrapped: bool
+    ) -> None:
+        mp3 = tmp_path / "locked.mp3"
+        _make_mp3(mp3, title="X")
+        # Raise-once so the old catch-all's no-arg ``id3.ID3()`` fallback would
+        # succeed: only a reader that lets the error out can pass.
+        with patch(
+            "kamp_core.library.id3.ID3", _raise_once_on_read(_io_error(wrapped))
+        ):
+            with pytest.raises((OSError, mutagen.MutagenError)):
+                _read_mp3_tags(mp3)
+
+    def test_read_mp3_tags_raises_on_empty_file(self, tmp_path: Path) -> None:
+        # A 0-byte file (cloud-sync placeholder) also lacks an ID3 header, but
+        # it is not "untagged", it is not there yet (KAMP-798).
+        mp3 = tmp_path / "placeholder.mp3"
+        mp3.write_bytes(b"")
+        with pytest.raises(OSError):
+            _read_mp3_tags(mp3)
+
+
+def _io_error(wrapped: bool) -> Exception:
+    """A read failure as mutagen really raises it: the OSError wrapped in a
+    MutagenError (``chmod 000`` on an MP3 gives exactly this), or bare."""
+    err = PermissionError(13, "Permission denied")
+    return mutagen.MutagenError(err) if wrapped else err
+
+
+def _raise_once_on_read(exc: Exception) -> Any:
+    """Return an ``id3.ID3`` stand-in that raises *exc* on the first path read.
+
+    Delegates to the real class afterwards (and for the no-arg ``ID3()`` the
+    reader uses as its untagged fallback), so the scan runs real mutagen code.
+    """
+    real = id3.ID3
+    state = {"fired": False}
+
+    def fake(*args: Any, **kwargs: Any) -> Any:
+        if args and not state["fired"]:
+            state["fired"] = True
+            raise exc
+        return real(*args, **kwargs)
+
+    return fake
+
+
+class TestFailedTagRead:
+    """KAMP-798: a failed tag read is retried, never indexed as a blank track."""
+
+    def _scan_env(self, tmp_path: Path) -> tuple[Path, LibraryIndex, LibraryScanner]:
+        lib = tmp_path / "music"
+        lib.mkdir()
+        index = LibraryIndex(tmp_path / "library.db")
+        return lib, index, LibraryScanner(index)
+
+    def test_transient_failure_leaves_no_row_then_retries(self, tmp_path: Path) -> None:
+        lib, index, scanner = self._scan_env(tmp_path)
+        _make_mp3(lib / "01.mp3", title="Real Title", artist="Real Artist", track="3")
+
+        with patch(
+            "kamp_core.library.id3.ID3",
+            _raise_once_on_read(_io_error(wrapped=True)),
+        ):
+            first = scanner.scan(lib)
+        assert first.added == 0
+        assert index.indexed_paths_with_mtime() == {}
+        assert index.all_tracks() == []
+
+        second = scanner.scan(lib)
+        tracks = index.all_tracks()
+        index.close()
+        assert second.added == 1
+        assert [(t.title, t.artist, t.track_number) for t in tracks] == [
+            ("Real Title", "Real Artist", 3)
+        ]
+
+    def test_failed_reread_keeps_old_row_and_mtime(self, tmp_path: Path) -> None:
+        lib, index, scanner = self._scan_env(tmp_path)
+        mp3 = lib / "01.mp3"
+        _make_mp3(mp3, title="Old Title")
+        scanner.scan(lib)
+        old_mtime = index.indexed_paths_with_mtime()[mp3]
+
+        _make_mp3(mp3, title="New Title")
+        os.utime(mp3, (old_mtime + 100, old_mtime + 100))
+        with patch(
+            "kamp_core.library.id3.ID3",
+            _raise_once_on_read(_io_error(wrapped=True)),
+        ):
+            scanner.scan(lib)
+        assert index.indexed_paths_with_mtime()[mp3] == old_mtime
+        assert [t.title for t in index.all_tracks()] == ["Old Title"]
+
+        scanner.scan(lib)
+        titles = [t.title for t in index.all_tracks()]
+        index.close()
+        assert titles == ["New Title"]
+
+    def test_untagged_nonempty_mp3_still_indexes_blank(self, tmp_path: Path) -> None:
+        lib, index, scanner = self._scan_env(tmp_path)
+        (lib / "plain.mp3").write_bytes(b"\xff\xfb" * 64)
+        result = scanner.scan(lib)
+        tracks = index.all_tracks()
+        index.close()
+        assert result.added == 1
+        assert [t.title for t in tracks] == [""]
+
+    def test_empty_file_not_indexed_until_it_has_content(self, tmp_path: Path) -> None:
+        lib, index, scanner = self._scan_env(tmp_path)
+        mp3 = lib / "placeholder.mp3"
+        mp3.write_bytes(b"")
+        assert scanner.scan(lib).added == 0
+        assert index.all_tracks() == []
+
+        _make_mp3(mp3, title="Arrived")
+        assert scanner.scan(lib).added == 1
+        titles = [t.title for t in index.all_tracks()]
+        index.close()
+        assert titles == ["Arrived"]
+
+    @pytest.mark.parametrize(
+        "name,target",
+        [
+            ("a.m4a", "kamp_core.library.mutagen.mp4.MP4"),
+            ("a.flac", "kamp_core.library.mutagen.flac.FLAC"),
+            ("a.ogg", "kamp_core.library.mutagen.oggvorbis.OggVorbis"),
+        ],
+    )
+    def test_unreadable_non_mp3_leaves_no_row(
+        self, tmp_path: Path, name: str, target: str
+    ) -> None:
+        lib, index, scanner = self._scan_env(tmp_path)
+        (lib / name).write_bytes(b"\x00" * 32)
+        with patch(target, side_effect=_io_error(wrapped=True)):
+            result = scanner.scan(lib)
+        rows = index.all_tracks()
+        index.close()
+        assert result.added == 0
+        assert rows == []
+
+    def test_mtime_is_taken_before_the_read(self, tmp_path: Path) -> None:
+        # A file that changes mid-read must keep the pre-read mtime, so the
+        # next scan notices the change and re-reads it.
+        lib, index, scanner = self._scan_env(tmp_path)
+        mp3 = lib / "01.mp3"
+        _make_mp3(mp3, title="T")
+        before = mp3.stat().st_mtime
+
+        import kamp_core.library as lib_mod
+
+        real_reader = lib_mod._read_mp3_tags
+
+        def bump_then_read(path: Path) -> Track:
+            os.utime(path, (before + 100, before + 100))
+            return real_reader(path)
+
+        with patch("kamp_core.library._read_mp3_tags", bump_then_read):
+            scanner.scan(lib)
+        stored = index.indexed_paths_with_mtime()[mp3]
+        index.close()
+        assert stored == before
+
+    def test_failure_logs_warning_with_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        mp3 = tmp_path / "x.mp3"
+        _make_mp3(mp3, title="X")
+        with caplog.at_level(logging.WARNING, logger="kamp_core.library"):
+            with patch(
+                "kamp_core.library.id3.ID3", side_effect=_io_error(wrapped=True)
+            ):
+                assert _read_tags(mp3) is None
+        assert any(str(mp3) in r.getMessage() for r in caplog.records)
 
     def test_read_mp3_multi_value_genre(self, tmp_path: Path) -> None:
         # KAMP-586: a TCON with multiple values reads back as a genres list.

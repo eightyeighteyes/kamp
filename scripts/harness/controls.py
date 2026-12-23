@@ -216,6 +216,8 @@ def summarize(outcomes: Sequence[Outcome]) -> str:
 def check_controls(
     results: Mapping[str, Sequence[Outcome]],
     expected_failures: Mapping[str, Collection[str]],
+    *,
+    expected_names: Collection[str] | None = None,
 ) -> None:
     """Check every tree failed exactly what it should.
 
@@ -224,9 +226,15 @@ def check_controls(
     tree with a non-empty set is a positive control, and at least one is
     required.
 
+    *expected_names*, when given, is the full set of checks every tree must
+    report. Without it only the outcomes present are judged, so a run that
+    stopped after its first check (a crashed driver) could pass as "failed
+    exactly that one" (KAMP-817).
+
     Raises :class:`HarnessCannotFail` when a control passes everything, passes
     an expected failure, or skips one (a skip is not evidence). Raises
-    :class:`ControlMismatch` when any tree fails something it should pass.
+    :class:`ControlMismatch` when any tree fails something it should pass, or
+    is missing a name from *expected_names*.
     """
     if not any(expected_failures.values()):
         raise HarnessCannotFail(
@@ -236,6 +244,12 @@ def check_controls(
         if tree not in results:
             raise HarnessCannotFail(f"control {tree!r} never ran")
         outcomes = {o.name: o for o in results[tree]}
+        if expected_names is not None:
+            missing = set(expected_names) - set(outcomes)
+            if missing:
+                raise ControlMismatch(
+                    f"{tree}: stopped early, no outcome for {sorted(missing)}"
+                )
         unknown = set(expected) - set(outcomes)
         if unknown:
             raise ControlMismatch(f"{tree}: no outcome for {sorted(unknown)}")

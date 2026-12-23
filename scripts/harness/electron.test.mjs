@@ -637,9 +637,10 @@ test('launchKamp: prove, CDP port free, spawn, pid file, CDP, Local Storage, con
   events.length = 0
   await app.close()
   // Browser.close is fired, never awaited; then the tree is killed and the
-  // CDP port waited free; the pid file goes once nothing is left.
+  // CDP port waited free; the pid file is then marked closed, so Python's
+  // survivor cleanup kills nothing it lists.
   assert.deepEqual(compact(events), ['fire:Browser.close', 'cdp.close', 'kill', 'listening?45678'])
-  assert.equal(existsSync(handoff.electron_pid_file), false)
+  assert.equal(JSON.parse(readFileSync(handoff.electron_pid_file, 'utf8')).closed, true)
 })
 
 test('launchKamp: a launch without --user-data-dir is refused before connecting', async () => {

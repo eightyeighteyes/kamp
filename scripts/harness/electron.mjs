@@ -23,7 +23,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync
 } from 'node:fs'
 import { createConnection, createServer as createNetServer } from 'node:net'
@@ -648,7 +647,9 @@ export async function launchKamp(handoff, opts = {}) {
       }
     }
     await until(async () => !(await listening(cdpPort)), `CDP port ${cdpPort} to free`, 15000)
-    rmSync(handoff.electron_pid_file, { force: true })
+    // Kept, marked closed: Python still reads the CDP port to check it is
+    // free, but kills nothing it lists (those pids may have been reused).
+    writePidFile(handoff, { ...record, closed: true })
   }
 
   try {

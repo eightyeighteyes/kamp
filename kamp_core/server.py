@@ -1783,6 +1783,11 @@ def create_app(
     # no library-watcher event, so the daemon wires this to suppress + one
     # scan_now(). Signature: (paths: list[Path]) -> None
     app.state.on_tags_rewritten = None
+    # KAMP-838: called with the unit's files BEFORE Re-check writes them. A
+    # save that grows an MP3's tag rewrites the file, and the created + dir
+    # modified events would schedule a second, debounced scan; suppressing
+    # after the write is too late. Signature: (paths: list[Path]) -> None
+    app.state.before_tags_rewrite = None
     # KAMP-838: runs a Re-check plan/apply, (op, unit, token=, locked=) ->
     # JSON. None means the daemon's spawn worker (imported lazily: kamp_core
     # must not import kamp_daemon at module level). Tests set an inline one.
@@ -2630,6 +2635,12 @@ def create_app(
             raise HTTPException(status_code=409, detail="Re-check is already running")
         try:
             unit = _recheck_unit(req.album_artist, req.album)
+            before = getattr(app.state, "before_tags_rewrite", None)
+            if before is not None:
+                try:
+                    before([Path(unit.root) / rel for rel in unit.files])
+                except Exception:
+                    logger.exception("before_tags_rewrite callback raised")
             result = _recheck_run(
                 "apply", unit, token=req.token, locked=_recheck_locked_paths()
             )

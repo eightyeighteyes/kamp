@@ -178,6 +178,36 @@ def test_a_failing_hook_falls_back_to_a_scan(setup: Any) -> None:
     assert {t.release_date for t in db.tracks_for_album("B", "X")} == {"2001"}
 
 
+@pytest.mark.parametrize("broken", [False, True])
+def test_watcher_events_are_suppressed_before_the_write(
+    setup: Any, broken: bool
+) -> None:
+    # An MP3 whose tag grows is rewritten: its created + dir-modified events
+    # arrive during the write, so suppressing afterwards would be too late
+    # and the watcher would schedule a second scan (harness B found this).
+    client, app, _, files, _, _ = setup
+    order: list[str] = []
+
+    def before(paths: list[Path]) -> None:
+        order.append("suppress")
+        assert sorted(paths) == sorted(files)
+        if broken:
+            raise RuntimeError("watcher gone")
+
+    def runner(op: str, unit: RecheckUnit, **kw: Any) -> dict[str, Any]:
+        order.append(op)
+        return _inline(op, unit, **kw)
+
+    app.state.before_tags_rewrite = before
+    app.state.recheck_runner = runner
+    token = client.post(PREVIEW, params={"album_artist": "B", "album": "X"}).json()[
+        "token"
+    ]
+    resp = client.post(APPLY, json={"album_artist": "B", "album": "X", "token": token})
+    assert resp.status_code == 200 and resp.json()["written"]
+    assert order == ["plan", "suppress", "apply"]
+
+
 def test_the_default_runner_is_the_spawn_worker(setup: Any) -> None:
     client, app, _, _, _, _ = setup
     app.state.recheck_runner = None

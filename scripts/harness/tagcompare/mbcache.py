@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import IO, Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from .._site.sitecustomize import is_loopback_host
+from ..netguard import is_loopback_host
 
 #: The real service, used only when the user runs online without --upstream.
 MUSICBRAINZ_URL = "https://musicbrainz.org"

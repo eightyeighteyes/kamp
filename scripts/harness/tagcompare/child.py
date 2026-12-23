@@ -15,9 +15,14 @@ network further and proves it did before any Kamp code runs:
    non-fatal way, as ``ArtworkError``). The refusal is a
    ``requests.ConnectionError`` subclass, the one type ``artwork.py``
    catches.
-3. A self-test: urllib and requests must both be refused for
-   ``https://bandcamp.com/`` and for a loopback *probe* port the parent
-   listens on (never 47483). Anything else exits 70 before the pipeline.
+3. A self-test: urllib and requests must both be refused for a TEST-NET
+   literal (``192.0.2.1``, never routed) and for a loopback *probe* port the
+   parent listens on (never 47483). Anything else exits 70 before the
+   pipeline.
+
+The guards themselves live in ``scripts/harness/netguard.py`` (KAMP-854),
+loaded by path, so this child, Re-check's and the beets child share one
+copy.
 
 Then: scan the copied watch tree into scratch DB #1 (how Kamp would index
 the files as they are), run ``pipeline_impl.run`` on every item in order,
@@ -31,117 +36,46 @@ the harness).
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
 import re
-import socket
 import sys
 import traceback
-import urllib.request
 from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import urlsplit
+from types import ModuleType
+from typing import Any
 
 #: Same status the harness guard uses for "refused to start" (sitecustomize).
 FATAL_EXIT = 70
 
 
-class HarnessPortBlocked(ConnectionRefusedError):
-    """A connection to a loopback port other than the MusicBrainz cache."""
+def _load_netguard() -> ModuleType:
+    # By path: this script runs as a file, and scripts/ is not a package.
+    name = "kamp_harness_netguard"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parents[1] / "netguard.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_netguard: Any = _load_netguard()
+install_port_guard = _netguard.install_port_guard
+install_requests_guard = _netguard.install_requests_guard
+self_test = _netguard.self_test
+_refused = _netguard.refused
 
 
 def _fatal(message: str) -> None:
     sys.stderr.write(f"KAMP_HARNESS_FATAL: {message}\n")
     sys.stderr.flush()
     os._exit(FATAL_EXIT)
-
-
-def install_port_guard(allowed: set[int]) -> None:
-    inet = (socket.AF_INET, socket.AF_INET6)
-    connect = socket.socket.connect
-    connect_ex = socket.socket.connect_ex
-
-    def check(sock: socket.socket, address: Any) -> None:
-        if sock.family in inet and isinstance(address, tuple):
-            port = int(address[1])
-            if port not in allowed:
-                raise HarnessPortBlocked(
-                    f"harness blocked a connection to port {port}"
-                    " (only the MusicBrainz cache is allowed)"
-                )
-
-    def guarded_connect(self: socket.socket, address: Any) -> None:
-        check(self, address)
-        connect(self, address)
-
-    def guarded_connect_ex(self: socket.socket, address: Any) -> int:
-        check(self, address)
-        return connect_ex(self, address)
-
-    setattr(socket.socket, "connect", guarded_connect)
-    setattr(socket.socket, "connect_ex", guarded_connect_ex)
-
-
-def install_requests_guard(cache_port: int) -> None:
-    import requests
-
-    class HarnessRequestsBlocked(requests.ConnectionError):
-        """requests outside the MusicBrainz cache; a ConnectionError so
-        product code takes its offline path instead of crashing."""
-
-    original = requests.Session.request
-
-    def request(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
-        parts = urlsplit(str(url))
-        if parts.hostname == "127.0.0.1" and parts.port == cache_port:
-            return original(self, method, url, *args, **kwargs)
-        raise HarnessRequestsBlocked(f"harness blocked requests to {url}")
-
-    setattr(requests.Session, "request", request)
-
-
-def _refused(probe: Callable[[], object]) -> bool:
-    """True when *probe* raised and the harness is what refused it."""
-    try:
-        probe()
-    except Exception as exc:  # noqa: BLE001 - inspected below
-        seen: list[BaseException] = []
-        stack: list[BaseException | None] = [exc]
-        while stack:
-            e = stack.pop()
-            if e is None or e in seen:
-                continue
-            seen.append(e)
-            if "harness blocked" in str(e):
-                return True
-            stack.extend([e.__cause__, e.__context__])
-            stack.extend(
-                a for a in getattr(e, "args", ()) if isinstance(a, BaseException)
-            )
-            reason = getattr(e, "reason", None)
-            if isinstance(reason, BaseException):
-                stack.append(reason)
-        return False
-    return False
-
-
-def self_test(probe_port: int) -> list[str]:
-    """Names of the probes that were NOT refused; empty means guarded."""
-    import requests
-
-    probe_url = f"http://127.0.0.1:{probe_port}/"
-    probes: dict[str, Callable[[], object]] = {
-        "urllib bandcamp.com": lambda: urllib.request.urlopen(
-            "https://bandcamp.com/", timeout=5
-        ),
-        "urllib loopback probe": lambda: urllib.request.urlopen(probe_url, timeout=5),
-        "requests bandcamp.com": lambda: requests.get(
-            "https://bandcamp.com/", timeout=5
-        ),
-        "requests loopback probe": lambda: requests.post(probe_url, timeout=5),
-    }
-    return [name for name, probe in probes.items() if not _refused(probe)]
 
 
 def _marker_present() -> bool:

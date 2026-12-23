@@ -20,10 +20,9 @@ from __future__ import annotations
 
 import importlib.abc
 import importlib.machinery
-import ipaddress
+import importlib.util
 import json
 import os
-import socket
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -43,13 +42,28 @@ FATAL_PREFIX = "KAMP_HARNESS_FATAL"
 _KEYCHAIN_MODULES = ("kamp_core.macos_keychain", "kamp_core.win_credential")
 
 
-class HarnessNetworkBlocked(ConnectionRefusedError):
-    """A harness child tried to reach a non-loopback address.
+def _load_netguard() -> ModuleType:
+    """``scripts/harness/netguard.py``, by path (KAMP-854).
 
-    An ``OSError`` subclass on purpose: requests, urllib3 and asyncio already
-    handle connection failures, so product code degrades the way it does
-    offline instead of crashing on an exception type it has never seen.
+    One copy of the network guard for this file and every harness child;
+    the beets child loads it the same way under ``-I``. Stdlib only.
     """
+    name = "kamp_harness_netguard"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parent.parent / "netguard.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_netguard: Any = _load_netguard()
+HarnessNetworkBlocked = _netguard.HarnessNetworkBlocked
+is_loopback_host: Callable[[str | bytes | None], bool] = _netguard.is_loopback_host
 
 
 class MemoryKeyring(KeyringBackend):
@@ -127,22 +141,6 @@ def isolation_problem(
     return None
 
 
-def is_loopback_host(host: str | bytes | None) -> bool:
-    """True for ``localhost`` and loopback IP literals (v4, v6, v4-mapped v6)."""
-    if host is None:
-        return False
-    name = host.decode() if isinstance(host, bytes) else host
-    if name.lower() == "localhost":
-        return True
-    try:
-        ip = ipaddress.ip_address(name.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped.is_loopback
-    return ip.is_loopback
-
-
 # ---------------------------------------------------------------- activation
 
 
@@ -190,40 +188,7 @@ def _install_network_guard() -> None:
     urllib3, urllib, asyncio's default loop. It does not cover C code that
     opens its own sockets (uvloop's libuv resolver, mpv); see the README.
     """
-    inet = (socket.AF_INET, socket.AF_INET6)
-    original_connect = socket.socket.connect
-    original_connect_ex = socket.socket.connect_ex
-    original_getaddrinfo = socket.getaddrinfo
-
-    def check(sock: socket.socket, address: Any) -> None:
-        if sock.family in inet:
-            host = address[0] if isinstance(address, tuple) else address
-            if not is_loopback_host(host):
-                raise HarnessNetworkBlocked(
-                    f"harness blocked a connection to {host!r} (non-loopback)"
-                )
-
-    def connect(self: socket.socket, address: Any) -> None:
-        check(self, address)
-        original_connect(self, address)
-
-    def connect_ex(self: socket.socket, address: Any) -> int:
-        check(self, address)
-        return original_connect_ex(self, address)
-
-    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
-        # None and "" are the passive/any-address forms used for bind().
-        if host not in (None, "", b"") and not is_loopback_host(host):
-            raise HarnessNetworkBlocked(
-                f"harness blocked a DNS lookup of {host!r} (non-loopback)"
-            )
-        return original_getaddrinfo(host, *args, **kwargs)
-
-    # setattr, because mypy rightly objects to assigning over a method; the
-    # replacement keeps the same signature.
-    setattr(socket.socket, "connect", connect)
-    setattr(socket.socket, "connect_ex", connect_ex)
-    setattr(socket, "getaddrinfo", getaddrinfo)
+    _netguard.install_network_guard()
 
 
 def _append_ipc_record(record: dict[str, Any]) -> None:

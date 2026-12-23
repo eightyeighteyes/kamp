@@ -256,10 +256,22 @@ poetry run pytest tests/test_server.py -v --no-cov
 
 # Type check
 poetry run mypy kamp_daemon/ kamp_core/
+poetry run mypy scripts/harness/
 
 # Format
-poetry run black kamp_daemon/ kamp_core/ tests/
+poetry run black kamp_daemon/ kamp_core/ tests/ scripts/harness/
+
+# End-to-end tests that start a real daemon and mpv (excluded by default)
+poetry run pytest -m harness --no-cov
 ```
+
+### Driving the real daemon from a script
+
+`scripts/harness/` starts a real daemon and mpv on scratch state, on a free
+port, with the keychain, Bandcamp and the production library out of reach.
+`poetry run python -m scripts.harness smoke` is the one-command check. To
+script a ticket's harness against it, see
+[scripts/harness/README.md](../scripts/harness/README.md).
 
 
 ## Frontend extensions

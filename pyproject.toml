@@ -53,9 +53,15 @@ build-backend = "poetry.core.masonry.api"
 # -m "not live" excludes the tests that hit the real Bandcamp site. They exist to
 # catch fixture rot (KAMP-647) and are run deliberately, never in CI: they need a
 # network and would fail for reasons that have nothing to do with a given change.
-addopts = "--cov=kamp_daemon --cov=kamp_core --cov-report=term-missing -m 'not live'"
+#
+# -m "not harness" excludes the end-to-end tests of scripts/harness (KAMP-815).
+# They start a real daemon and mpv, take tens of seconds, and need an mpv binary
+# that CI runners don't have. The harness's guard tests carry no marker and run
+# everywhere; run the e2e ones with `pytest -m harness --no-cov`.
+addopts = "--cov=kamp_daemon --cov=kamp_core --cov-report=term-missing -m 'not live and not harness'"
 markers = [
     "live: hits the real Bandcamp site; run manually with -m live",
+    "harness: drives a real daemon and mpv through scripts/harness; run with -m harness",
 ]
 
 [tool.coverage.run]
@@ -109,7 +115,9 @@ disable_error_code = ["import-untyped", "import-not-found", "no-untyped-call", "
 # mutagen has partial stubs that don't cover ID3 frame classes, MP4 methods, or
 # FLAC tag access (audio.tags is typed as VCFLACDict | MetadataBlock; the union
 # causes false union-attr/index errors on the VCFLACDict branch we always use).
-module = ["kamp_daemon.tagger", "kamp_daemon.mover", "kamp_daemon.artwork", "kamp_core.library", "tests.test_tag_edit"]
+# scripts/harness/media.py tags synthetic albums the same way. mypy names it
+# harness.media when run on the directory (scripts/ is not a package).
+module = ["kamp_daemon.tagger", "kamp_daemon.mover", "kamp_daemon.artwork", "kamp_core.library", "tests.test_tag_edit", "harness.media", "scripts.harness.media"]
 disable_error_code = ["no-untyped-call", "attr-defined", "unused-ignore", "union-attr", "index", "var-annotated", "assignment", "arg-type"]
 
 [[tool.mypy.overrides]]

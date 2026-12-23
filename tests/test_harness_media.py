@@ -118,22 +118,29 @@ def _get(url: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
         return exc.code, b""
 
 
+# Windows' timer ticks at ~15.6 ms, so time.sleep(0.3) can be observed as
+# slightly under 0.3 s (0.297 s seen on CI). Allow a few ticks of slack; the
+# control below still proves a latency-free server lands well under the bar.
+_LATENCY_S = 0.3
+_MIN_OBSERVED_S = _LATENCY_S - 0.05
+
+
 def test_slow_server_injects_latency_and_serves_bytes(audio_dir: Path) -> None:
-    with SlowAudioServer(audio_dir, latency_s=0.3) as srv:
-        t0 = time.monotonic()
+    with SlowAudioServer(audio_dir, latency_s=_LATENCY_S) as srv:
+        t0 = time.perf_counter()
         status, body = _get(srv.url("track.mp3"))
-        elapsed = time.monotonic() - t0
+        elapsed = time.perf_counter() - t0
     assert status == 200
     assert body == (audio_dir / "track.mp3").read_bytes()
-    assert elapsed >= 0.3
+    assert elapsed >= _MIN_OBSERVED_S
     assert srv.requests[0].status == 200
 
 
 def test_slow_server_control_without_latency_is_fast(audio_dir: Path) -> None:
     with SlowAudioServer(audio_dir, latency_s=0.0) as srv:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         _get(srv.url("track.mp3"))
-        assert time.monotonic() - t0 < 0.3
+        assert time.perf_counter() - t0 < _MIN_OBSERVED_S
 
 
 def test_slow_server_expires_urls_past_ttl(audio_dir: Path) -> None:

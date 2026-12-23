@@ -129,7 +129,11 @@ def test_recorder_counts_event_types_in_a_window(server: int) -> None:
     api = ApiClient(f"http://127.0.0.1:{server}", TOKEN)
     rec = WsRecorder(server, TOKEN)
     try:
-        rec.wait_for("player.state", 5)
+        first = rec.wait_for("player.state", 5)
+        # Windows' time.time() ticks at ~15.6 ms, so t0 can equal the event's
+        # own stamp and the inclusive window would count it. Wait out a tick.
+        while time.time() <= first.at:
+            time.sleep(0.001)
         t0 = time.time()
         api.post("/api/v1/emit/track.changed")
         api.post("/api/v1/emit/track.changed")

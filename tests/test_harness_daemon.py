@@ -9,6 +9,7 @@ at the bottom starts the real daemon and mpv.
 
 from __future__ import annotations
 
+import json
 import socket
 import sys
 import textwrap
@@ -24,6 +25,7 @@ from scripts.harness.daemon import (
     GuardNotLoaded,
     HarnessNotOwner,
     IsolatedDaemon,
+    guarded_pid,
 )
 from scripts.harness.isolation import (
     DEFAULT_PORT,
@@ -102,9 +104,38 @@ def test_stand_in_with_the_guard_is_accepted(tmp_path: Path) -> None:
     # and answering our token, passes all the start-up checks.
     with FakeDaemon(tmp_path / "run") as d:
         assert d.api.state()["playing"] is False
-        assert (d.layout.markers / f"harness-loaded.{d.pid}").exists()
+        assert (d.layout.markers / f"harness-loaded.{d.guard_pid}").exists()
         port = d.port
     assert not port_in_use(port)
+
+
+def _marker(markers: Path, pid: int, ppid: int) -> None:
+    markers.mkdir(parents=True, exist_ok=True)
+    (markers / f"harness-loaded.{pid}").write_text(
+        json.dumps({"pid": pid, "ppid": ppid, "guards": []}), encoding="utf-8"
+    )
+
+
+def test_marker_of_a_launcher_child_is_accepted(tmp_path: Path) -> None:
+    # Windows: the spawned pid is a venv launcher stub; the real interpreter,
+    # its child, ran sitecustomize.
+    _marker(tmp_path, 200, 100)
+    assert guarded_pid(tmp_path, 100) == 200
+
+
+def test_nearest_descendant_marker_wins(tmp_path: Path) -> None:
+    _marker(tmp_path, 300, 200)
+    _marker(tmp_path, 200, 100)
+    assert guarded_pid(tmp_path, 100) == 200
+    _marker(tmp_path, 100, 1)
+    assert guarded_pid(tmp_path, 100) == 100
+
+
+def test_unrelated_marker_is_refused(tmp_path: Path) -> None:
+    _marker(tmp_path, 200, 999)
+    _marker(tmp_path, 300, 200)
+    assert guarded_pid(tmp_path, 100) is None
+    assert guarded_pid(tmp_path / "missing", 100) is None
 
 
 def test_daemon_without_the_guard_is_refused(tmp_path: Path) -> None:

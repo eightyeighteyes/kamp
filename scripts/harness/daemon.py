@@ -5,8 +5,9 @@
 1. the state dir does not overlap production, and the port is free (47483
    only with ``allow_default_port``);
 2. a child started like the daemon imports kamp from ``code_dir``;
-3. after start-up, the daemon's own pid has a sitecustomize marker, so the
-   guard is loaded in *that* process, not just in a sibling probe;
+3. after start-up, the daemon process (behind a Windows venv launcher stub,
+   its child) has a sitecustomize marker, so the guard is loaded in *that*
+   process, not just in a sibling probe;
 4. the daemon answers the scratch token (a foreign daemon answers 401);
 5. daemon.log's start-up line names ``code_dir`` as the install path.
 
@@ -66,6 +67,33 @@ def running_harness_pids(layout: ScratchLayout) -> list[int]:
     return pids
 
 
+def guarded_pid(markers: Path, root_pid: int) -> int | None:
+    """The pid of the nearest guarded process at or below *root_pid*, or None.
+
+    On Windows a venv's python.exe is a launcher stub that starts the real
+    interpreter as a child, so the pid the harness spawned is not the pid that
+    ran sitecustomize and wrote the marker. Each marker records its own ppid,
+    so walk those links down from *root_pid*, shallowest first. Only
+    descendants count: an unrelated marker in the directory never qualifies.
+    """
+    children: dict[int, list[int]] = {}
+    for marker in markers.glob("harness-loaded.*"):
+        try:
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            children.setdefault(int(record["ppid"]), []).append(int(record["pid"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # half-written or foreign file: not evidence of a guard
+    level = [root_pid]
+    seen = {root_pid}
+    while level:
+        for pid in level:
+            if (markers / f"harness-loaded.{pid}").exists():
+                return pid
+        level = [c for p in level for c in children.get(p, []) if c not in seen]
+        seen.update(level)
+    return None
+
+
 class IsolatedDaemon:
     """Start, observe and stop one real daemon. Use as a context manager.
 
@@ -107,6 +135,7 @@ class IsolatedDaemon:
         self.python = python
         self.start_timeout = start_timeout
         self.tree: ProcessTree | None = None
+        self._guard_pid: int | None = None
         self.env: dict[str, str] = {}
         self._api: ApiClient | None = None
         self._recorders: list[WsRecorder] = []
@@ -125,6 +154,13 @@ class IsolatedDaemon:
         if self.tree is None:
             raise RuntimeError("daemon not started")
         return self.tree.pid
+
+    @property
+    def guard_pid(self) -> int:
+        """The pid that loaded the guard: the daemon, or on Windows its child."""
+        if self._guard_pid is None:
+            raise RuntimeError("daemon not verified")
+        return self._guard_pid
 
     @property
     def log(self) -> LogTail:
@@ -218,6 +254,7 @@ class IsolatedDaemon:
     def _spawn(self) -> None:
         assert self.port is not None
         self._starts += 1
+        self._guard_pid = None
         out = f"daemon-{self._starts}.out"
         mark = self.log.mark()
         self.tree = ProcessTree(
@@ -255,18 +292,20 @@ class IsolatedDaemon:
             raise HarnessNotOwner(f"port {self.port} answered, but our daemon exited")
 
     def _verify_guard(self) -> None:
-        marker = self.layout.markers / f"harness-loaded.{self.pid}"
-        if not marker.exists():
+        pid = guarded_pid(self.layout.markers, self.pid)
+        if pid is None:
+            found = sorted(p.name for p in self.layout.markers.glob("harness-loaded.*"))
             raise GuardNotLoaded(
-                f"daemon pid {self.pid} has no {marker.name}: sitecustomize did not"
-                " load, so the keychain and network guards are off"
+                f"daemon pid {self.pid} or its descendants have no harness-loaded"
+                " marker: sitecustomize did not load, so the keychain and network"
+                f" guards are off (markers present: {found})"
             )
+        marker = self.layout.markers / f"harness-loaded.{pid}"
         guards = set(json.loads(marker.read_text(encoding="utf-8"))["guards"])
         missing = _REQUIRED_GUARDS - guards
         if missing:
-            raise GuardNotLoaded(
-                f"daemon pid {self.pid} lacks guards {sorted(missing)}"
-            )
+            raise GuardNotLoaded(f"daemon pid {pid} lacks guards {sorted(missing)}")
+        self._guard_pid = pid
 
     def _verify_owner(self) -> None:
         token = (self.layout.state / ".token").read_text(encoding="utf-8").strip()
@@ -357,7 +396,9 @@ class IsolatedDaemon:
                 if record.get("metering") and record.get("server_arg"):
                     return str(record["server_arg"])
             if time.monotonic() > deadline:
-                raise TimeoutError(f"no mpv IPC record for daemon pid {self.pid}")
+                raise TimeoutError(
+                    f"no mpv IPC record for daemon pid {self._guard_pid}"
+                )
             time.sleep(0.1)
 
     def _ipc_records(self) -> list[dict[str, object]]:
@@ -365,7 +406,7 @@ class IsolatedDaemon:
         if not path.exists():
             return []
         records = [json.loads(line) for line in path.read_text().splitlines() if line]
-        return [r for r in records if r.get("pid") == self.pid]
+        return [r for r in records if r.get("pid") == self._guard_pid]
 
     def __enter__(self) -> "IsolatedDaemon":
         return self.start()

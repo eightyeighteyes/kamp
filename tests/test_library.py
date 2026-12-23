@@ -7864,6 +7864,226 @@ class TestWriteMetaTagsToFile:
 
 
 # ---------------------------------------------------------------------------
+# Tag writers never create a file (KAMP-789)
+# ---------------------------------------------------------------------------
+
+
+def _writer_calls() -> list[Any]:
+    """One callable per tag writer, each taking just the target path."""
+    from kamp_core import library as lib
+
+    return [
+        pytest.param(lambda p: lib.write_title_to_file(p, "T"), id="title"),
+        pytest.param(lambda p: lib.write_artist_to_file(p, "A"), id="artist"),
+        pytest.param(
+            lambda p: lib.write_album_tags_to_file(p, "Al", "AA"), id="album_tags"
+        ),
+        pytest.param(
+            lambda p: lib.write_meta_tags_to_file(p, genres=["Rap"]), id="meta_tags"
+        ),
+        pytest.param(
+            lambda p: lib.write_track_mbid_to_file(p, mb_recording_id="x"),
+            id="track_mbid",
+        ),
+    ]
+
+
+class TestTagWritersNeverCreateFiles:
+    """A writer pointed at a missing path must raise, not mint a tag-only stub.
+
+    Picard renames files after import, so the DB path goes stale; mutagen's
+    ID3.save() on a blank ID3() happily creates the file (header + padding, no
+    audio), and the scanner then indexes that stub as a blank-album ghost.
+    """
+
+    @pytest.mark.parametrize("write", _writer_calls())
+    @pytest.mark.parametrize("ext", ["mp3", "m4a", "flac", "ogg"])
+    def test_missing_file_raises_and_is_not_created(
+        self, tmp_path: Path, write: Any, ext: str
+    ) -> None:
+        gone = tmp_path / f"gone.{ext}"
+
+        with pytest.raises(FileNotFoundError):
+            write(gone)
+
+        assert not gone.exists()
+
+    @pytest.mark.parametrize("write", _writer_calls())
+    def test_bare_existing_mp3_still_gets_an_id3_header(
+        self, tmp_path: Path, write: Any
+    ) -> None:
+        mp3 = tmp_path / "bare.mp3"
+        mp3.write_bytes(b"\xff\xfb" * 64)  # no ID3 header
+
+        write(mp3)
+
+        assert len(id3.ID3(str(mp3))) > 0
+
+    def test_existing_tags_are_kept(self, tmp_path: Path) -> None:
+        from kamp_core.library import write_title_to_file
+
+        mp3 = tmp_path / "t.mp3"
+        _make_mp3(mp3, artist="Keep Me", title="Old")
+
+        write_title_to_file(mp3, "New")
+
+        tags = id3.ID3(str(mp3))
+        assert str(tags["TIT2"]) == "New"
+        assert str(tags["TPE1"]) == "Keep Me"
+
+
+# ---------------------------------------------------------------------------
+# Concurrent upserts never orphan a track row (KAMP-789)
+# ---------------------------------------------------------------------------
+
+
+def _blank_album_track(path: Path) -> Track:
+    """An untagged file: album == "" so step 1 takes no write lock before the
+    id_map SELECT, which is the window this race lives in (and the shape of the
+    real incident's stubs)."""
+    return Track(
+        file_path=path,
+        title="",
+        artist="",
+        album_artist="",
+        album="",
+        release_date="",
+        track_number=0,
+        disc_number=1,
+        ext="mp3",
+        embedded_art=False,
+        mb_release_id="",
+        mb_recording_id="",
+    )
+
+
+def _sourceless_track_count(index: LibraryIndex) -> int:
+    return index._conn.execute(
+        "SELECT COUNT(*) FROM tracks t WHERE NOT EXISTS"
+        " (SELECT 1 FROM track_sources s WHERE s.track_id = t.id)"
+    ).fetchone()[0]
+
+
+class TestConcurrentUpsertMany:
+    def test_two_writers_upserting_one_new_uri_leave_one_track(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        import kamp_core.library as library_mod
+
+        db = tmp_path / "library.db"
+        LibraryIndex(db).close()  # create the schema once
+        path = tmp_path / "blank.mp3"
+        path.write_bytes(b"\xff\xfb" * 64)
+
+        real = library_mod._derive_source_fields
+        ready = {name: threading.Event() for name in ("a", "b")}
+        seen: set[int] = set()
+        names: dict[int, str] = {}
+
+        def _paused(*args: Any, **kwargs: Any) -> Any:
+            # Runs after the id_map SELECT and before INSERT INTO tracks. On the
+            # first call per thread, hold until the peer is also past its SELECT
+            # so both see "uri unknown". 0.3 s is a ceiling, not a barrier: with
+            # the fix the peer is blocked on the write lock and never arrives.
+            ident = threading.get_ident()
+            if ident not in seen:
+                seen.add(ident)
+                ready[names[ident]].set()
+                peer = "b" if names[ident] == "a" else "a"
+                ready[peer].wait(timeout=0.3)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(library_mod, "_derive_source_fields", _paused)
+
+        errors: list[BaseException] = []
+
+        def _work(name: str) -> None:
+            names[threading.get_ident()] = name
+            index = LibraryIndex(db)
+            try:
+                index.upsert_many([_blank_album_track(path)])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                index.close()
+
+        threads = [threading.Thread(target=_work, args=(n,)) for n in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+        assert errors == []
+        index = LibraryIndex(db)
+        try:
+            assert index._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 1
+            assert (
+                index._conn.execute("SELECT COUNT(*) FROM track_sources").fetchone()[0]
+                == 1
+            )
+            assert _sourceless_track_count(index) == 0
+        finally:
+            index.close()
+
+    def test_concurrent_real_scans_leave_no_orphans(self, tmp_path: Path) -> None:
+        # Smoke: the real scanner from two threads. Timing-dependent, so it may
+        # pass on the unfixed code; the deterministic test above is the guard.
+        import threading
+
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        for n in range(6):
+            (lib / f"{n}.mp3").write_bytes(b"\xff\xfb" * 64)
+            id3.ID3().save(str(lib / f"{n}.mp3"))
+        db = tmp_path / "library.db"
+        LibraryIndex(db).close()
+
+        def _scan() -> None:
+            index = LibraryIndex(db)
+            try:
+                LibraryScanner(index).scan(lib)
+            finally:
+                index.close()
+
+        threads = [threading.Thread(target=_scan) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+        index = LibraryIndex(db)
+        try:
+            assert _sourceless_track_count(index) == 0
+            assert index._conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0] == 6
+        finally:
+            index.close()
+
+    def test_rescan_after_edit_updates_in_place(self, tmp_path: Path) -> None:
+        # Dropping `track_id = excluded.track_id` from the source upsert must not
+        # change normal rescans: same row, user data kept.
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        mp3 = lib / "a.mp3"
+        _make_mp3(mp3, artist="Ar", album_artist="Ar", album="Al", title="Old")
+        index = LibraryIndex(tmp_path / "library.db")
+        LibraryScanner(index).scan(lib)
+        before = index.all_tracks()[0]
+        index.set_favorite(mp3, True)
+
+        _make_mp3(mp3, artist="Ar", album_artist="Ar", album="Al", title="New")
+        bumped = mp3.stat().st_mtime + 10
+        os.utime(mp3, (bumped, bumped))
+        LibraryScanner(index).scan(lib)
+
+        after = index.all_tracks()
+        index.close()
+        assert [(t.id, t.title) for t in after] == [(before.id, "New")]
+        assert after[0].favorite is True
+
+
+# ---------------------------------------------------------------------------
 # LibraryIndex.update_album_meta (KAMP-303)
 # ---------------------------------------------------------------------------
 

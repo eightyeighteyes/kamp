@@ -7892,6 +7892,16 @@ class LibraryIndex:
 
     def _upsert_many(self, tracks: list[Track]) -> None:
         """Body of upsert_many; see the wrapper for rollback discipline."""
+        # KAMP-789: take the write lock BEFORE reading which uris already have a
+        # track. sqlite3 only opens a transaction at the first DML, so for a
+        # blank-album batch (no album/artist INSERT in step 1) the id_map SELECT
+        # ran outside any transaction: two concurrent scans both saw "uri
+        # unknown", both INSERTed a tracks row, and the second source upsert
+        # re-pointed the uri at its own row, stranding the first as a source-less
+        # ghost. BEGIN IMMEDIATE (not a scan-level lock) covers every caller:
+        # the scanner, the Bandcamp syncer and anything else that upserts.
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         named = [t for t in tracks if t.album]
 
         # KAMP-523: resolve Bandcamp provenance up front. A track carrying a
@@ -8254,7 +8264,11 @@ class LibraryIndex:
                 "  stream_url_expires_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(uri) DO UPDATE SET"
-                "   track_id = excluded.track_id, kind = excluded.kind,"
+                # track_id is deliberately NOT updated: id_map already resolved
+                # each existing uri to its own track, so re-pointing only ever
+                # fired in the concurrent-insert race (KAMP-789), where it
+                # stranded the loser's tracks row without a source.
+                "   kind = excluded.kind,"
                 "   provider = excluded.provider,"
                 "   provider_item_id = excluded.provider_item_id,"
                 "   ext = excluded.ext, duration = excluded.duration,"
@@ -12130,14 +12144,37 @@ def _read_vorbis_tags(path: Path, *, is_flac: bool) -> Track:
     )
 
 
+def _require_existing_file(path: Path) -> None:
+    """Raise FileNotFoundError unless *path* is an existing file.
+
+    KAMP-789: every tag writer starts here. The MP3 branches fall back to a
+    blank ``ID3()`` when the read fails, and ``save()`` then *creates* the file
+    (an ID3 header with no audio). After Picard renames an imported album the DB
+    path is stale, so a writer used to mint a tag-only stub that the scanner
+    indexed as a blank-album ghost. mutagen's MP4/FLAC/Ogg raise a MutagenError
+    (not an OSError) on a missing file, so one explicit check gives every format
+    the same FileNotFoundError contract for callers to handle.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"cannot write tags, no such file: {path}")
+
+
+def _load_id3_for_write(path: Path) -> id3.ID3:
+    """Load *path*'s ID3 tags for editing; an existing file with none gets a blank set."""
+    _require_existing_file(path)
+    try:
+        return id3.ID3(str(path))
+    except Exception:
+        # No/bad ID3 header on a file that exists: start a fresh tag block.
+        return id3.ID3()
+
+
 def write_title_to_file(path: Path, title: str) -> None:
     """Write a new title tag to an audio file without touching other tags."""
+    _require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        try:
-            tags = id3.ID3(str(path))
-        except Exception:
-            tags = id3.ID3()
+        tags = _load_id3_for_write(path)
         tags["TIT2"] = id3.TIT2(encoding=3, text=title)
         tags.save(str(path))
     elif suffix == ".m4a":
@@ -12168,12 +12205,10 @@ def write_artist_to_file(path: Path, artist: str) -> None:
     Tag-only (KAMP-582): artist edits never rename/move the file — see the
     tags PATCH for the rename machinery that titles need and artists don't.
     """
+    _require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        try:
-            tags = id3.ID3(str(path))
-        except Exception:
-            tags = id3.ID3()
+        tags = _load_id3_for_write(path)
         tags["TPE1"] = id3.TPE1(encoding=3, text=artist)
         tags.save(str(path))
     elif suffix == ".m4a":
@@ -12207,12 +12242,10 @@ def write_album_tags_to_file(
     ARTIST).  Pass it when track.artist matched the old album_artist so that
     renaming a single-artist album keeps the per-track tag in sync.
     """
+    _require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        try:
-            tags = id3.ID3(str(path))
-        except Exception:  # pragma: no cover
-            tags = id3.ID3()
+        tags = _load_id3_for_write(path)
         tags["TALB"] = id3.TALB(encoding=3, text=album)
         tags["TPE2"] = id3.TPE2(encoding=3, text=album_artist)
         if artist is not None:
@@ -12276,12 +12309,10 @@ def write_meta_tags_to_file(
     else:
         genre_list = None
 
+    _require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        try:
-            tags = id3.ID3(str(path))
-        except Exception:
-            tags = id3.ID3()
+        tags = _load_id3_for_write(path)
         if genre_list is not None:
             tags.delall("TCON")
             if genre_list:
@@ -12344,12 +12375,10 @@ def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
 
     Tag-only operation — no file rename occurs.
     """
+    _require_existing_file(path)
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        try:
-            tags = id3.ID3(str(path))
-        except Exception:
-            tags = id3.ID3()
+        tags = _load_id3_for_write(path)
         tags["TXXX:MusicBrainz Track Id"] = id3.TXXX(
             encoding=3, desc="MusicBrainz Track Id", text=mb_recording_id
         )

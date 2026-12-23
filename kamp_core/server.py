@@ -1173,6 +1173,21 @@ def _scrub_cover_art(directory: Path) -> None:
         pass
 
 
+def _warn_tag_write_skipped(track: Track) -> None:
+    """Log that a tag write was skipped because the file is gone (KAMP-789).
+
+    A file renamed or deleted outside Kamp leaves a stale DB path. The writers
+    raise FileNotFoundError rather than recreate it, and the endpoints treat that
+    as "nothing to retag": the DB change still applies and the next scan
+    reconciles the path.
+    """
+    logger.warning(
+        "tag write skipped for track %d: file missing on disk (%s)",
+        track.id,
+        track.file_path,
+    )
+
+
 def _dedupe_casefold(names: list[str]) -> list[str]:
     """Order-preserving case-insensitive dedupe (KAMP-607).
 
@@ -2052,6 +2067,8 @@ def create_app(
             ]
             try:
                 write_meta_tags_to_file(track.file_path, genres=remaining)
+            except FileNotFoundError:
+                _warn_tag_write_skipped(track)
             except Exception as exc:
                 logger.exception(
                     "genre tag write failed for track %d (%s)",
@@ -2120,6 +2137,8 @@ def create_app(
             )
             try:
                 write_meta_tags_to_file(track.file_path, genres=mapped)
+            except FileNotFoundError:
+                _warn_tag_write_skipped(track)
             except Exception as exc:
                 logger.exception(
                     "genre tag write failed for track %d (%s)",
@@ -2170,6 +2189,8 @@ def create_app(
             )
             try:
                 write_meta_tags_to_file(track.file_path, genres=mapped)
+            except FileNotFoundError:
+                _warn_tag_write_skipped(track)
             except Exception as exc:
                 logger.exception(
                     "genre tag write failed for track %d (%s)",
@@ -2252,6 +2273,15 @@ def create_app(
         from kamp_core.library import write_title_to_file
         from kamp_core.path_utils import make_path_vars, render_destination
 
+        def _write_title_or_skip(t: "Track", title: str) -> bool:
+            """Write the title tag; False when the file is missing on disk."""
+            try:
+                write_title_to_file(t.file_path, title)
+            except FileNotFoundError:
+                _warn_tag_write_skipped(t)
+                return False
+            return True
+
         track = index.get_track_by_id(track_id)
         if track is None:
             raise HTTPException(status_code=404, detail="Track not found")
@@ -2316,7 +2346,7 @@ def create_app(
 
         if str(old_path) == str(new_path):
             # Path unchanged — just update the title tag and DB.
-            write_title_to_file(old_path, req.title)
+            _write_title_or_skip(track, req.title)
             index.move_track(old_path, old_path, req.title, _t.time())
             queue.update_track_path(old_path, old_path, req.title)
             _notify_library_changed()
@@ -2343,7 +2373,15 @@ def create_app(
             index.remove_track(new_path)
 
         # Order: write tags → move file → update DB.
-        write_title_to_file(old_path, req.title)
+        if not _write_title_or_skip(track, req.title):
+            # The file is gone from disk (moved or deleted outside Kamp), so there
+            # is nothing to retag or move: record the new title against the
+            # existing path and leave the path for the next scan to reconcile.
+            index.move_track(old_path, old_path, req.title, _t.time())
+            queue.update_track_path(old_path, old_path, req.title)
+            _notify_library_changed()
+            updated = index.get_track_by_id(track_id)
+            return _track_out(index, updated)  # type: ignore[arg-type]
         new_path.parent.mkdir(parents=True, exist_ok=True)
         if is_case_only:
             # Two-step via a temp name so the OS doesn't silently treat it as a no-op.
@@ -2389,6 +2427,8 @@ def create_app(
             write_track_mbid_to_file(
                 track.file_path, mb_recording_id=req.mb_recording_id
             )
+        except FileNotFoundError:
+            _warn_tag_write_skipped(track)
         except Exception as exc:
             logger.exception(
                 "MBID tag write failed for track %d (%s)", track.id, track.file_path
@@ -2458,6 +2498,8 @@ def create_app(
 
         try:
             write_artist_to_file(track.file_path, req.artist)
+        except FileNotFoundError:
+            _warn_tag_write_skipped(track)
         except Exception as exc:
             logger.exception(
                 "artist tag write failed for track %d (%s)", track.id, track.file_path
@@ -3120,6 +3162,8 @@ def create_app(
                     release_date=req.release_date,
                     mb_release_id=req.mb_release_id,
                 )
+            except FileNotFoundError:
+                _warn_tag_write_skipped(track)
             except Exception as exc:
                 logger.exception(
                     "meta tag write failed for track %d (%s)", track.id, track.file_path

@@ -140,6 +140,22 @@ def test_a_503_is_retried_bounded_and_never_cached(
         assert offline.get(LOOKUP)[0] == 400  # nothing was stored
 
 
+def test_a_503_backs_off_before_each_retry(
+    tmp_path: Path, upstream: StandInMusicBrainz
+) -> None:
+    # MusicBrainz answers 503 when an IP goes over its rate. The full
+    # KAMP-854 run lost 928 lookups that were retried at the normal 1.1 s
+    # pace, so a retry after a 503 waits longer each time.
+    upstream.force_status["/ws/2/release/"] = 503
+    clock = FakeClock()
+    with _online(tmp_path, upstream, clock) as cache:
+        cache.get(LOOKUP)
+    gaps = [s for s in clock.sleeps if s > 0]
+    assert len(upstream.requests) == cache.max_attempts
+    assert len(gaps) == cache.max_attempts - 1
+    assert gaps == sorted(gaps) and gaps[0] >= 2.0
+
+
 def test_online_needs_an_explicit_user_agent(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="user-agent"):
         MusicBrainzCache(tmp_path, upstream="http://127.0.0.1:9", user_agent="")

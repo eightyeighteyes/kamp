@@ -47,7 +47,12 @@ MUSICBRAINZ_URL = "https://musicbrainz.org"
 MIN_INTERVAL = 1.1
 
 #: Upstream attempts per miss before it counts as a failure.
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 4
+
+#: Seconds before the first retry after a 5xx, doubling each time (2, 4, 8).
+#: MusicBrainz sheds load with 503s; retrying at the normal pace just meets
+#: the same limit again (KAMP-854's full run lost 928 lookups that way).
+RETRY_BACKOFF = 2.0
 
 #: Statuses that are answers, so they are cached.
 _CACHED_STATUSES = (200, 404)
@@ -264,7 +269,9 @@ class MusicBrainzCache:
             cached = self._load(key)  # another thread may have fetched it
             if cached is not None:
                 return cached
-            for _ in range(self.max_attempts):
+            for attempt in range(self.max_attempts):
+                if attempt:
+                    self._sleep(RETRY_BACKOFF * 2 ** (attempt - 1))
                 status, ctype, body = self._fetch(key)
                 if status < 500:
                     break

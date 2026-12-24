@@ -488,6 +488,58 @@ the digital/CD/vinyl album wrong, and a reversed-date mutant must get that
 album and the no-format/no-lengths one wrong. `tests/test_harness_example_76.py`
 pins the mutants and expectations.
 
+### Request counts (KAMP-856): `--requests`
+
+```bash
+# Main's requests per album, offline (a worktree of origin/main as the code).
+.venv/bin/python -m scripts.harness.tagcompare run --offline --requests \
+    --code-dir <worktree of origin/main> \
+    --production-library ~/Music/Kamp --production-watch ~/Music/Incoming
+
+# The branch against it: reports byte-identical, no album over the baseline.
+.venv/bin/python -m scripts.harness.tagcompare run --offline --requests \
+    --requests-baseline <main's scratch> --compare-with <main's scratch> \
+    --production-library ~/Music/Kamp --production-watch ~/Music/Incoming
+```
+
+The child sets a loopback-only User-Agent per item
+(`kamp-tagcompare-item/<NNN>`) before each pipeline run, and the cache
+server logs every request with it, so each request lands on its album. The
+reference stage has its own User-Agent and is left out. Output goes to
+`<scratch>/report/requests/`, never into `summary.*` (request counts differ
+between trees by design, and the summary must stay byte-identical):
+
+- `requests.csv`: per album, the tier (1, 2 if the album search ran, 0 if
+  no request), `truncated` (an offline miss stopped it), attempts (every
+  HTTP request) and calls (attempts minus retries of a key that just
+  failed), miss attempts, duplicates (a call for a key already answered),
+  calls by kind, refused Cover Art Archive requests, seconds, the back-off
+  `_mb_call` would have slept, and the tier-1 replay below.
+- `requests.json`: every album's requests in order (kind, key, status),
+  which `--requests-baseline` reads.
+- `requests_summary.json`/`.md`: totals, calls per complete album, stage
+  seconds (from `pipeline_impl.run`'s stage callback) and the replay.
+
+**`--requests` runs past an offline miss.** The miss truncates that album
+(its numbers are marked, never presented as complete) instead of stopping
+the run, and the child counts `_mb_call`'s 1 + 2 + 4 s back-off instead of
+sleeping it. An offline miss is a 400, so miss attempts are reported apart
+and never counted as a saving.
+
+**The replay** re-runs tier 1's vote count on the album's cached recording
+search bodies. A cache filled before KAMP-76 holds every search, so this
+gives each tier-1 album's complete cost (searches plus `min(5, releases
+voted)` lookups) even when the run itself misses at lookup 2. It also
+counts how many searches an early stop would save (candidate D: safe only
+when 5th place's votes beat 6th place's plus the tracks left, and the
+tracks left, both strictly).
+
+**The baseline rule** depends on the tier, because KAMP-856's cut A
+changes tier 2's lookups by design. Every album: no more attempts or calls,
+the same recording searches. Tier-1 lookups (before any album search): the
+same sequence, so a "subset" cut such as `ranked[:1]` fails. Tier-2
+lookups: the same first lookup and no more of them.
+
 ### Evidence (KAMP-839): `--states original,evidence`
 
 ```bash

@@ -369,7 +369,9 @@ def main(config_path: str) -> int:
             started = time.monotonic()
 
             def on_stage(stage: str, *_args: Any) -> None:
-                stages.append([stage, round(time.monotonic() - started, 4)])
+                # "" is the pipeline's terminal reset, not a stage.
+                if stage:
+                    stages.append([stage, round(time.monotonic() - started, 4)])
 
             fh.write(json.dumps(run_item(name, watch, config, on_stage)) + "\n")
             fh.flush()

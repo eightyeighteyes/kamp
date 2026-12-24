@@ -48,6 +48,14 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from .proxy_hosts import strict_https_host
+from .tag_provenance import (
+    DISPLAY_FIELDS,
+    TAG_FIELDS,
+    TagSource,
+    TagSourceChanges,
+    parse_source,
+    scanned_source,
+)
 
 # KAMP-838: recheck imports only the normaliser/reader/writer, never library.
 from .recheck import LibraryTrackRow
@@ -325,7 +333,13 @@ def _credential_backend_id() -> str:
 
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a", ".flac", ".ogg"})
 
-_SCHEMA_VERSION = 66
+_SCHEMA_VERSION = 67
+
+#: How long a pending tag source waits for the scan that uses it (KAMP-840).
+#: The pipeline's move and Re-check's write are followed by a scan within
+#: seconds; an hour covers a busy watcher queue, and bounds how long a row
+#: left by a failed write can mislabel the next change to that file.
+PENDING_TAG_SOURCE_TTL = 3600.0
 
 #: Settings key holding the time of the last *complete* wishlist walk
 #: (KAMP-666). Owned here rather than by the daemon so clear_wishlist() can
@@ -806,6 +820,42 @@ CREATE TABLE IF NOT EXISTS pending_ingest (
     tralbum_id    TEXT    NOT NULL DEFAULT '',
     created_at    REAL    NOT NULL
 );
+
+-- Where each tag value came from (KAMP-840): one row per (track, field),
+-- source one of import | heuristic | mb | user (kamp_core/tag_provenance.py).
+-- Keyed by tracks.id, so it survives renames, in-Kamp moves and rescans
+-- (track_sources.uri is repointed and the id stays). No value column: the
+-- row describes the value in tracks. A missing row means import, which is
+-- what a track added by an older build (which ignores this table) reads as.
+-- field and source are TEXT, not small codes: the table stays readable in a
+-- .bak-* during forensics (KAMP-737), and no code table can drift between
+-- builds. Measured on a 50k-track synthetic library: +13 MB and 0.5 s for
+-- the dense backfill (8 MB with integer codes), inside the budget. No CHECK
+-- on source, so a later source can be added without a table rebuild; the
+-- reader treats an unknown source as protected (parse_source).
+CREATE TABLE IF NOT EXISTS track_tag_sources (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    field    TEXT    NOT NULL,
+    source   TEXT    NOT NULL,
+    PRIMARY KEY (track_id, field)
+) WITHOUT ROWID;
+
+-- Tag-source handoff for files Kamp is about to write (KAMP-840). The
+-- pipeline and Re-check write files before the scanner gives them a track
+-- id (or before the scan that re-reads them), so they leave a row keyed by
+-- the file's NFC uri. It is written BEFORE the file write or move: a scan
+-- in between must not record import for a value Kamp wrote. The scanner
+-- consumes every row of a uri it re-reads, applies a row only to a field
+-- whose value changed in that scan, and ignores (and drops) rows older than
+-- PENDING_TAG_SOURCE_TTL, so a row that was never used cannot later
+-- mislabel an unrelated edit of the same file.
+CREATE TABLE IF NOT EXISTS pending_tag_sources (
+    uri        TEXT NOT NULL,
+    field      TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (uri, field)
+) WITHOUT ROWID;
 
 -- User-defined playlists (KAMP-441). Local-only; Bandcamp playlist sync is future work.
 CREATE TABLE IF NOT EXISTS playlists (
@@ -3342,7 +3392,18 @@ class LibraryIndex:
                 )
             self._conn.execute("UPDATE schema_version SET version = 66")
             self._conn.commit()
-            version = 66  # noqa: F841
+            version = 66
+
+        if version == 66:
+            # v66 -> v67 (KAMP-840): tag provenance. _DDL already created
+            # track_tag_sources and pending_tag_sources; this backfills every
+            # existing track and field as import. Additive: no DDL on tracks,
+            # so neither the KAMP-552 foreign_keys=OFF rebuild nor the
+            # tracks_with_stats DROP-VIEW trap applies. Stays at 66 when the
+            # backup or the backfill fails, and retries on the next open;
+            # that is safe, because a missing row already reads as import.
+            if self._backfill_tag_sources_v67():
+                version = 67  # noqa: F841
 
     def _create_artist_name_nocase_index(self) -> None:
         """Enforce case-insensitive uniqueness on artists.name (KAMP-545).
@@ -3720,6 +3781,240 @@ class LibraryIndex:
             logger.warning("%s: backup failed (%s); skipping heal", label, exc)
             return False
 
+    # ------------------------------------------------------------------
+    # Tag provenance (KAMP-840)
+    # ------------------------------------------------------------------
+
+    def _backfill_tag_sources_v67(self) -> bool:
+        """Backfill import for every track and field; bump to 67. True when bumped.
+
+        The KAMP-552 recipe for a data step: presence check, backup first,
+        then one ``BEGIN IMMEDIATE`` transaction that holds both the inserts
+        and the version bump, so a crash rolls back to 66 as a whole.
+        """
+        self._conn.commit()
+        needs = self._conn.execute(
+            "SELECT 1 FROM tracks t WHERE NOT EXISTS"
+            " (SELECT 1 FROM track_tag_sources s WHERE s.track_id = t.id) LIMIT 1"
+        ).fetchone()
+        if needs is None:
+            self._conn.execute("UPDATE schema_version SET version = 67")
+            self._conn.commit()
+            return True
+        if not self._backup_db("KAMP-840 v67 tag provenance backfill"):
+            return False
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for name in TAG_FIELDS:
+                self._insert_import_sources(name)
+            self._conn.execute("UPDATE schema_version SET version = 67")
+            self._conn.commit()
+        except Exception as exc:
+            self._conn.rollback()
+            logger.warning(
+                "KAMP-840 tag provenance backfill failed (%s); staying at v66", exc
+            )
+            return False
+        return True
+
+    def _insert_import_sources(self, name: str) -> None:
+        """One field of the v67 backfill; INSERT OR IGNORE keeps it idempotent."""
+        self._conn.execute(
+            "INSERT OR IGNORE INTO track_tag_sources (track_id, field, source)"
+            " SELECT id, ?, 'import' FROM tracks",
+            (name,),
+        )
+
+    def tag_sources(self, track_id: int) -> dict[str, TagSource]:
+        """The source of each tag field of *track_id*; a missing row is import."""
+        return self.tag_sources_for([track_id])[track_id]
+
+    def tag_sources_for(
+        self, track_ids: "Iterable[int]"
+    ) -> dict[int, dict[str, TagSource]]:
+        """:meth:`tag_sources` for many tracks, every field filled in."""
+        ids = list(dict.fromkeys(track_ids))
+        out: dict[int, dict[str, TagSource]] = {
+            tid: {f: "import" for f in TAG_FIELDS} for tid in ids
+        }
+        for chunk in _chunks(ids):
+            ph = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                "SELECT track_id, field, source FROM track_tag_sources"
+                f" WHERE track_id IN ({ph})",
+                chunk,
+            ):
+                if r["field"] in out[r["track_id"]]:
+                    out[r["track_id"]][r["field"]] = parse_source(r["source"])
+        return out
+
+    def _record_tag_sources(
+        self, changes: "TagSourceChanges", *, keep_user: bool = False
+    ) -> None:
+        """Write *changes* (track id -> {field: source}). Caller commits.
+
+        Runs inside the caller's transaction, so an edit and its record land
+        together. A track that no longer exists is skipped rather than
+        tripping the foreign key. *keep_user* leaves a protected value
+        (``user``, or a source this build doesn't know) as it is: the rule
+        for a change Kamp did not make.
+        """
+        params = [
+            (tid, name, source, tid)
+            for tid, fields in changes.items()
+            for name, source in fields.items()
+            if name in TAG_FIELDS
+        ]
+        if not params:
+            return
+        # The WHERE on the SELECT is required, not decoration: without it
+        # SQLite parses `ON CONFLICT` after `INSERT ... SELECT` as part of
+        # the SELECT's join syntax. It also skips a vanished track.
+        guard = (
+            " WHERE track_tag_sources.source IN ('import', 'heuristic', 'mb')"
+            if keep_user
+            else ""
+        )
+        self._conn.executemany(
+            "INSERT INTO track_tag_sources (track_id, field, source)"
+            " SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?)"
+            " ON CONFLICT (track_id, field) DO UPDATE SET source = excluded.source"
+            + guard,
+            params,
+        )
+
+    def add_pending_tag_sources(
+        self, entries: "Iterable[tuple[Path | str, str, TagSource]]"
+    ) -> int:
+        """Leave (file, field, source) for the scan that re-reads the file. Commits.
+
+        Call BEFORE writing or moving the file (see the pending_tag_sources
+        DDL). A later row for the same (uri, field) replaces an earlier one.
+        Returns the number of rows written.
+        """
+        now = _time.time()
+        params = [
+            (_pending_uri_key(path), name, source, now)
+            for path, name, source in entries
+            if name in TAG_FIELDS
+        ]
+        if params:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO pending_tag_sources"
+                " (uri, field, source, created_at) VALUES (?, ?, ?, ?)",
+                params,
+            )
+            self._conn.commit()
+        return len(params)
+
+    def discard_pending_tag_sources(
+        self, entries: "Iterable[tuple[Path | str, str]]"
+    ) -> None:
+        """Drop pending rows for writes that did not happen. Commits."""
+        params = [(_pending_uri_key(path), name) for path, name in entries]
+        if params:
+            self._conn.executemany(
+                "DELETE FROM pending_tag_sources WHERE uri = ? AND field = ?", params
+            )
+            self._conn.commit()
+
+    def sweep_stale_pending_tag_sources(
+        self, max_age: float = PENDING_TAG_SOURCE_TTL
+    ) -> int:
+        """Delete pending rows older than *max_age* seconds; the number deleted."""
+        cur = self._conn.execute(
+            "DELETE FROM pending_tag_sources WHERE created_at < ?",
+            (_time.time() - max_age,),
+        )
+        self._conn.commit()
+        return cur.rowcount
+
+    def _take_pending_tag_sources(
+        self, uris: "Iterable[str]"
+    ) -> dict[str, dict[str, TagSource]]:
+        """Consume the pending rows of *uris*: {NFC uri: {field: source}}.
+
+        Every row of a uri that is being re-read is deleted, used or not, so
+        a row can never wait for a later, unrelated change. Rows past the
+        TTL are deleted and not returned. Runs in the caller's transaction.
+        """
+        keys = list(dict.fromkeys(_pending_uri_key(u) for u in uris))
+        out: dict[str, dict[str, TagSource]] = {}
+        cutoff = _time.time() - PENDING_TAG_SOURCE_TTL
+        found: list[str] = []
+        for chunk in _chunks(keys):
+            ph = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                "SELECT uri, field, source, created_at FROM pending_tag_sources"
+                f" WHERE uri IN ({ph})",
+                chunk,
+            ):
+                found.append(r["uri"])
+                if r["created_at"] >= cutoff:
+                    out.setdefault(r["uri"], {})[r["field"]] = parse_source(r["source"])
+        if found:
+            self._conn.executemany(
+                "DELETE FROM pending_tag_sources WHERE uri = ?",
+                [(u,) for u in dict.fromkeys(found)],
+            )
+        return out
+
+    def _tag_values(self, track_ids: "Sequence[int]") -> dict[int, tuple[Any, ...]]:
+        """The TAG_FIELDS columns of *track_ids*, in TAG_FIELDS order."""
+        out: dict[int, tuple[Any, ...]] = {}
+        cols = ", ".join(TAG_FIELDS)
+        for chunk in _chunks(list(track_ids)):
+            ph = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                f"SELECT id, {cols} FROM tracks WHERE id IN ({ph})", chunk
+            ):
+                out[r["id"]] = tuple(r[f] for f in TAG_FIELDS)
+        return out
+
+    def _record_scanned_tag_sources(
+        self,
+        new_ids: dict[str, int],
+        before: dict[int, tuple[Any, ...]],
+        uri_of: dict[int, str],
+    ) -> None:
+        """The scanner's provenance step, inside ``_upsert_many``'s transaction.
+
+        *new_ids* maps each new track's uri to its id; *before* holds the
+        existing tracks' TAG_FIELDS values from before this upsert wrote
+        them, and *uri_of* their uris. The comparison is DB to DB (before
+        and after this upsert), so reader differences between formats can't
+        show up as changes. A field that did not change writes nothing, so
+        a rescan that only bumped an mtime executes no statement here.
+        """
+        pending = self._take_pending_tag_sources(list(new_ids) + list(uri_of.values()))
+        changes: dict[int, dict[str, TagSource]] = {}
+        for uri, tid in new_ids.items():
+            mine = pending.get(_pending_uri_key(uri), {})
+            changes[tid] = {f: mine.get(f, "import") for f in TAG_FIELDS}
+        if changes:
+            # A new track has no row yet, so there is nothing to protect.
+            self._record_tag_sources(changes)
+        after = self._tag_values(list(before))
+        changed: dict[int, list[str]] = {}
+        for tid, old in before.items():
+            new = after.get(tid)
+            if new is None:
+                continue
+            names = [f for f, a, b in zip(TAG_FIELDS, old, new) if a != b]
+            if names:
+                changed[tid] = names
+        if not changed:
+            return
+        current = self.tag_sources_for(changed)
+        updates: dict[int, dict[str, TagSource]] = {}
+        for tid, names in changed.items():
+            mine = pending.get(_pending_uri_key(uri_of[tid]), {})
+            for name in names:
+                source = scanned_source(current[tid][name], mine.get(name))
+                if source is not None and source != current[tid][name]:
+                    updates.setdefault(tid, {})[name] = source
+        self._record_tag_sources(updates)
+
     def _backfill_canonical_children(self) -> None:
         """Populate track_sources/track_stats from existing tracks rows (KAMP-540).
 
@@ -3940,6 +4235,8 @@ class LibraryIndex:
             if "display_artist" in track_cols
             else ""
         )
+        # KAMP-840: decide provenance from the values before they merge.
+        provenance = self._merged_tag_sources(survivor_id, loser_id, track_cols)
         c.execute(
             "UPDATE tracks SET"
             " mb_release_id = CASE WHEN mb_release_id != '' THEN mb_release_id"
@@ -3968,6 +4265,8 @@ class LibraryIndex:
                 survivor_id,
             ),
         )
+        if provenance:
+            self._record_tag_sources({survivor_id: provenance})
         # Re-parent the loser's sources onto the survivor.
         c.execute(
             "UPDATE track_sources SET track_id = ? WHERE track_id = ?",
@@ -3980,6 +4279,61 @@ class LibraryIndex:
         # Realign the survivor's identity file_path to its (now combined) preferred
         # source so it is found by the local path once a file joins a stream.
         self._sync_tracks_row_to_preferred_source(survivor_id)
+
+    def _merged_tag_sources(
+        self, survivor_id: int, loser_id: int, track_cols: set[str]
+    ) -> dict[str, TagSource]:
+        """The survivor's new sources after a merge (KAMP-840, amendment 4).
+
+        The source follows the value that is kept. The merge keeps the
+        survivor's names, dates and numbers, and fills only a blank mb id,
+        genre or label, or a NULL display override, from the loser. Those
+        filled fields take the loser's source; every other field keeps the
+        survivor's. One exception: a survivor with no row for a field whose
+        value equals the loser's (the KAMP-812 heal copies the owned row's
+        values onto a wishlist row, which has none) takes the loser's
+        source, because the value is the loser's. Must run before the
+        UPDATE that merges the values.
+        """
+        display = [c for c in DISPLAY_FIELDS if c in track_cols]
+        cols = list(TAG_FIELDS) + display
+        rows = {
+            r["id"]: r
+            for r in self._conn.execute(
+                f"SELECT id, {', '.join(cols)} FROM tracks WHERE id IN (?, ?)",
+                (survivor_id, loser_id),
+            )
+        }
+        s, lo = rows.get(survivor_id), rows.get(loser_id)
+        if s is None or lo is None:
+            return {}
+        stored = {
+            (r["track_id"], r["field"]): parse_source(r["source"])
+            for r in self._conn.execute(
+                "SELECT track_id, field, source FROM track_tag_sources"
+                " WHERE track_id IN (?, ?)",
+                (survivor_id, loser_id),
+            )
+        }
+        taken: set[str] = {
+            name
+            for name in ("mb_release_id", "mb_recording_id", "genre", "label")
+            if s[name] == "" and lo[name] != ""
+        }
+        taken |= {
+            DISPLAY_FIELDS[c] for c in display if s[c] is None and lo[c] is not None
+        }
+        taken |= {
+            name
+            for name in TAG_FIELDS
+            if (survivor_id, name) not in stored and s[name] == lo[name]
+        }
+        out: dict[str, TagSource] = {}
+        for name in taken:
+            source = stored.get((loser_id, name), "import")
+            if source != stored.get((survivor_id, name), "import"):
+                out[name] = source
+        return out
 
     def _reconcile_scanned_tracks(self, canonical_keys: "list[str]") -> None:
         """Attach a newly-upserted delivery to its existing canonical (KAMP-541).
@@ -8085,6 +8439,8 @@ class LibraryIndex:
         def _genre_names(t: Track) -> list[str]:
             return t.genres if t.genres else ([t.genre] if t.genre.strip() else [])
 
+        # KAMP-840: uris this upsert inserts a track for (uri -> new id).
+        new_ids: dict[str, int] = {}
         for uri, t in by_uri.items():
             _u, kind, _prov, _pid = _derive_source_fields(
                 t.file_path, t.source, t.sale_item_id
@@ -8108,6 +8464,7 @@ class LibraryIndex:
                     _track_to_params(t),
                 )
                 id_map[uri] = cur.lastrowid  # type: ignore[assignment]
+                new_ids[uri] = id_map[uri]
                 genre_writes.append((id_map[uri], _genre_names(t)))
         # KAMP-838: remember which album each re-read local track belonged to,
         # before Step 3 re-links it. A tag edit that merges a split album moves
@@ -8246,6 +8603,11 @@ class LibraryIndex:
             and not _provenanced(t)
         ]
         touched_from_singles = self._attach_loose_local_singles(single_ids)
+
+        # KAMP-840: record where the values came from. After every write to
+        # the tag columns above (Step 2, the genre rewrite, the single attach)
+        # and before Step 6, whose merges carry the new rows' sources.
+        self._record_scanned_tag_sources(new_ids, {}, {})
 
         # Step 4: collect the touched album ids (refresh is deferred to after Step 5,
         # below). Include albums reached only through provenance linking
@@ -11914,6 +12276,24 @@ def _canonical_track_uri(path: "Path | str") -> str:
         rest = s.split("bandcamp:", 1)[1].lstrip("/\\").replace("\\", "/")
         return "bandcamp://" + rest
     return s
+
+
+def _pending_uri_key(path: "Path | str") -> str:
+    """The key a pending tag source is stored under (KAMP-840).
+
+    The canonical uri, NFC-normalised: the writer names a file the way it
+    rendered it (NFC), while the scanner reports the on-disk spelling, which
+    HFS+ and older APFS volumes store decomposed (NFD). Both sides go through
+    this, so the two spellings of one name meet.
+    """
+    import unicodedata
+
+    return unicodedata.normalize("NFC", _canonical_track_uri(path))
+
+
+def _chunks(items: "Sequence[Any]", size: int = 500) -> "list[list[Any]]":
+    """*items* in lists of at most *size*: SQLite caps bound parameters."""
+    return [list(items[i : i + size]) for i in range(0, len(items), size)]
 
 
 def _derive_source_fields(

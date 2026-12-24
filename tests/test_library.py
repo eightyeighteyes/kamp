@@ -16854,6 +16854,13 @@ class TestHealForkedAlbums:
             " VALUES ('y', 'EP', 'S T ', ?)",
             (a2,),
         )
+        # The raw inserts have no tag provenance, so the v67 backfill (KAMP-840)
+        # would back up before filling it in. This test is about the v39 heal,
+        # so give them a row and keep that backup out of the count.
+        index._conn.execute(
+            "INSERT INTO track_tag_sources (track_id, field, source)"
+            " SELECT id, 'title', 'import' FROM tracks"
+        )
         index._conn.commit()
         index.close()
 

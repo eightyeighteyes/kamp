@@ -6,6 +6,14 @@ import type {
   MusicBrainzTrack,
   Track
 } from '../api/client'
+import {
+  artistDiffers,
+  defaultAlbumSelection,
+  defaultTrackArtistSelection,
+  defaultTrackSelection,
+  findMBTrack,
+  trackKey
+} from '../../../shared/mbCompare'
 
 // Fields that can be toggled between local and MB values.
 type FieldId = 'title' | 'album_artist' | 'release_date' | 'label'
@@ -45,73 +53,6 @@ type Props = {
   localTracks: Track[]
   onApply: (payload: MBApplyPayload) => void
   onClose: () => void
-}
-
-function trackKey(disc: number, num: number): TrackKey {
-  return `${disc}-${num}`
-}
-
-// Look up the MB track that matches a local track, with disc-normalisation
-// fallback (disc=0 vs disc=1 mismatch is common).
-function findMBTrack(
-  release: MusicBrainzRelease,
-  local: Track
-): (typeof release.tracks)[number] | undefined {
-  const byKey = (d: number, n: number): (typeof release.tracks)[number] | undefined =>
-    release.tracks.find((t) => t.disc_number === d && t.track_number === n)
-  return (
-    byKey(local.disc_number, local.track_number) ??
-    byKey(local.disc_number + 1, local.track_number) ??
-    byKey(local.disc_number - 1, local.track_number)
-  )
-}
-
-// Album-level defaults come from the shallow candidate, so they're available
-// before hydration and survive the shallow → hydrated swap untouched.
-function defaultAlbumSelection(
-  candidate: MusicBrainzCandidate,
-  localTracks: Track[]
-): Record<FieldId, 'local' | 'mb'> {
-  return {
-    title: candidate.title !== localTracks[0]?.album ? 'mb' : 'local',
-    album_artist: candidate.album_artist !== localTracks[0]?.album_artist ? 'mb' : 'local',
-    release_date: candidate.release_date !== localTracks[0]?.release_date ? 'mb' : 'local',
-    label: candidate.label !== localTracks[0]?.label ? 'mb' : 'local'
-  }
-}
-
-function defaultTrackSelection(
-  release: MusicBrainzRelease,
-  localTracks: Track[]
-): Record<TrackKey, 'local' | 'mb'> {
-  const tracks: Record<TrackKey, 'local' | 'mb'> = {}
-  for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb) continue
-    const key = trackKey(local.disc_number, local.track_number)
-    tracks[key] = mb.title !== local.title ? 'mb' : 'local'
-  }
-  return tracks
-}
-
-// An artist row only exists where MB and local disagree, so its default is
-// always 'mb' — there is nothing to choose on rows that already agree.
-function defaultTrackArtistSelection(
-  release: MusicBrainzRelease,
-  localTracks: Track[]
-): Record<TrackKey, 'local' | 'mb'> {
-  const artists: Record<TrackKey, 'local' | 'mb'> = {}
-  for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb || !artistDiffers(mb, local)) continue
-    artists[trackKey(local.disc_number, local.track_number)] = 'mb'
-  }
-  return artists
-}
-
-// MB must actually have a credit, and it must differ from what we hold.
-function artistDiffers(mb: MusicBrainzTrack, local: Track): boolean {
-  return !!mb.artist && mb.artist !== local.artist
 }
 
 function Toggle({

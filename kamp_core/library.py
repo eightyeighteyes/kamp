@@ -12808,25 +12808,21 @@ class LibraryIndex:
         if row and safe:
             set_clause = ", ".join(f"{k} = ?" for k in safe)
             params: list[Any] = [*safe.values(), mbid]
+            # KAMP-841: read before the UPDATE, which may rewrite the id.
+            touched = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT id FROM tracks WHERE mb_recording_id = ?", (mbid,)
+                )
+            ]
             self._conn.execute(
                 f"UPDATE tracks SET {set_clause} WHERE mb_recording_id = ?",
                 params,
             )
             # KAMP-841: an extension is "another tool": its change makes a
             # member's review stale now, not at the next open (review F18). It
-            # still records no provenance (KAMP-840 follow-up 6). Looked up by
-            # the new id when the update rewrote mb_recording_id itself.
-            mbids = {mbid, str(safe.get("mb_recording_id", mbid))}
-            self._note_review_tag_changes(
-                [
-                    r[0]
-                    for m in mbids
-                    for r in self._conn.execute(
-                        "SELECT id FROM tracks WHERE mb_recording_id = ?", (m,)
-                    )
-                ],
-                honour_expected=False,
-            )
+            # still records no provenance (KAMP-840 follow-up 6).
+            self._note_review_tag_changes(touched, honour_expected=False)
         self._conn.commit()
         self._flush_review_notice()
 

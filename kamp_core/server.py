@@ -1901,6 +1901,9 @@ def create_app(
             _broadcast({"type": "magic_playlist.updated", "id": pid})
 
     index.on_fields_changed = _on_fields_changed
+    # KAMP-841: a review dismissed, undone or made stale changes what the
+    # library view shows; it fires after commit, in this process only.
+    index.on_review_changed = _notify_library_changed
     _rebuild_field_index()
     app.state.field_index = field_index
     app.state.on_fields_changed = _on_fields_changed

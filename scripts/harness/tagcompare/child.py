@@ -198,8 +198,13 @@ def _release_score(messages: list[str]) -> dict[str, Any] | None:
     return None
 
 
-def main(config_path: str) -> int:
-    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+# ---------------------------------------------------------------- shared steps
+# The evidence child (KAMP-839) runs the same guard, MusicBrainz setup, Config
+# and per-item pipeline call through these, so there is one copy of each.
+
+
+def start_guarded(cfg: dict[str, Any]) -> None:
+    """Refuse to run outside the harness guard; allow only the cache port."""
     if os.environ.get("KAMP_HARNESS") != "1" or not _marker_present():
         _fatal("the harness guard (sitecustomize) is not active in this process")
     if cfg.get("port_guard", True):
@@ -209,6 +214,8 @@ def main(config_path: str) -> int:
     if leaks:
         _fatal(f"network self-test failed, not refused: {leaks}")
 
+
+def point_musicbrainz(cfg: dict[str, Any]) -> None:
     import musicbrainzngs
 
     # The identity only reaches the loopback cache; the cache applies the
@@ -219,7 +226,9 @@ def main(config_path: str) -> int:
     # slow cache hits.
     musicbrainzngs.set_rate_limit(False)
 
-    from kamp_daemon import pipeline_impl
+
+def build_config(watch: Path, library: Path) -> Any:
+    """The daemon Config the pipeline runs with (a kamp_daemon Config)."""
     from kamp_daemon.config import (
         _CONFIG_DEFAULTS,
         ArtworkConfig,
@@ -229,11 +238,9 @@ def main(config_path: str) -> int:
         PathsConfig,
     )
 
-    watch, library, out = Path(cfg["watch"]), Path(cfg["library"]), Path(cfg["out"])
-    out.mkdir(parents=True, exist_ok=True)
     # Built directly: Config.load reads a Last.fm session from the credential
     # store and writes defaults into the DB.
-    config = Config(
+    return Config(
         paths=PathsConfig(watch_folder=watch, library=library),
         musicbrainz=MusicBrainzConfig(),
         artwork=ArtworkConfig(
@@ -243,38 +250,55 @@ def main(config_path: str) -> int:
         library=LibraryConfig(path_template=_CONFIG_DEFAULTS["library.path_template"]),
     )
 
-    _dump_index(Path(cfg["db_watch"]), watch, out / "index_watch.json")
+
+def run_item(name: str, watch: Path, config: Any) -> dict[str, Any]:
+    """Run the real pipeline on one watch item; its record (never raises)."""
+    from kamp_daemon import pipeline_impl
 
     root = logging.getLogger()
-    root.setLevel(logging.INFO)
+    capture = _Capture()
+    root.addHandler(capture)
+    error = ""
+    repair = ""
+    score: dict[str, Any] | None = None
+    try:
+        pipeline_impl.run(watch / name, config, index_path=None)
+        outcome = _outcome(capture.messages)
+    except Exception as exc:  # noqa: BLE001 - a crash is a result
+        outcome = f"crashed: {type(exc).__name__}"
+        error = "".join(traceback.format_exception(exc))[-2000:]
+    finally:
+        root.removeHandler(capture)
+        repair = _local_repair(capture.messages)
+        score = _release_score(capture.messages)
+    if outcome == "unknown" and (watch / "errors" / name).exists():
+        outcome = "quarantined: unknown"
+    record: dict[str, Any] = {
+        "item": name,
+        "outcome": outcome,
+        "error": error,
+        "local_repair": repair,
+    }
+    if score is not None:
+        record["release_score"] = score
+    return record
+
+
+def main(config_path: str) -> int:
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    start_guarded(cfg)
+    point_musicbrainz(cfg)
+
+    watch, library, out = Path(cfg["watch"]), Path(cfg["library"]), Path(cfg["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    config = build_config(watch, library)
+
+    _dump_index(Path(cfg["db_watch"]), watch, out / "index_watch.json")
+
+    logging.getLogger().setLevel(logging.INFO)
     with open(out / "outcomes.jsonl", "w", encoding="utf-8") as fh:
         for name in cfg["items"]:
-            capture = _Capture()
-            root.addHandler(capture)
-            error = ""
-            repair = ""
-            score: dict[str, Any] | None = None
-            try:
-                pipeline_impl.run(watch / name, config, index_path=None)
-                outcome = _outcome(capture.messages)
-            except Exception as exc:  # noqa: BLE001 - a crash is a result
-                outcome = f"crashed: {type(exc).__name__}"
-                error = "".join(traceback.format_exception(exc))[-2000:]
-            finally:
-                root.removeHandler(capture)
-                repair = _local_repair(capture.messages)
-                score = _release_score(capture.messages)
-            if outcome == "unknown" and (watch / "errors" / name).exists():
-                outcome = "quarantined: unknown"
-            record: dict[str, Any] = {
-                "item": name,
-                "outcome": outcome,
-                "error": error,
-                "local_repair": repair,
-            }
-            if score is not None:
-                record["release_score"] = score
-            fh.write(json.dumps(record) + "\n")
+            fh.write(json.dumps(run_item(name, watch, config)) + "\n")
             fh.flush()
 
     _dump_index(Path(cfg["db_library"]), library, out / "index_library.json")

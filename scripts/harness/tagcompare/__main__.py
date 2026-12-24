@@ -23,6 +23,12 @@ Run from the repo root::
         --states original,transform \\
         --transform kamp_core.album_normalizer:harness_transform
 
+    # The evidence model (KAMP-839): controls against the stand-in, then
+    # the fixture against the cache; counts per outcome and reason, and
+    # how many albums could not be measured.
+    .venv/bin/python -m scripts.harness.tagcompare run --offline \\
+        --states original,evidence
+
     # Also run beets (KAMP-854), from a venv the user installed once
     # (beets_side.install_commands()); --beets-controls-only offline until
     # the cache has beets' JSON entries.
@@ -44,6 +50,7 @@ from pathlib import Path
 
 from ..isolation import REPO_ROOT
 from .beets_side import BEETS_VERSION, MUTANTS, default_beets_python
+from .evidence import EVIDENCE_STATES, run_evidence_cli
 from .fixture import DEFAULT_SOURCE
 from .mbcache import MIN_INTERVAL, MUSICBRAINZ_URL
 from .report import STATES as FULL_STATES
@@ -91,7 +98,8 @@ def main(argv: list[str] | None = None) -> int:
         "--states",
         default=",".join(FULL_STATES),
         help="original,transform: measure --transform on the original files"
-        " only (no Kamp child, no MusicBrainz cache, no network)",
+        " only (no Kamp child, no MusicBrainz cache, no network);"
+        " original,evidence: the KAMP-839 evidence model",
     )
     r.add_argument(
         "--transform",
@@ -168,6 +176,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     states = tuple(s.strip() for s in args.states.split(","))
+    if states == EVIDENCE_STATES:
+        if args.transform or args.recheck or args.beets_python is not None:
+            print("usage: --states original,evidence is a run of its own")
+            return 2
+        return run_evidence_cli(
+            RunOptions(
+                source=args.fixture.expanduser().resolve(),
+                scratch=args.scratch,
+                cache=args.cache.expanduser(),
+                offline=args.offline,
+                user_agent=args.user_agent,
+                upstream=args.upstream,
+                min_interval=args.min_interval,
+                albums=args.albums,
+                limit=args.limit,
+                production_library=args.production_library,
+                production_watch=args.production_watch,
+                code_dir=args.code_dir.resolve(),
+            )
+        )
     if states == TRANSFORM_STATES:
         if not args.transform:
             print("usage: --states original,transform needs --transform")

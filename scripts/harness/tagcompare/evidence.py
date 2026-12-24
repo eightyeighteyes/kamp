@@ -1,0 +1,815 @@
+"""``--states original,evidence``: the per-album evidence model (KAMP-839).
+
+``python -m scripts.harness.tagcompare run --states original,evidence``
+runs Kamp's real import pipeline over copies of the fixture in a guarded
+child (``evidence_child.py``) that records, for every album, the evidence
+``kamp_core.album_evidence`` builds and the decision it makes: auto-fix,
+fix-and-flag or hold, and why. Nothing is wired into the product: the
+pipeline still writes what it always did; this mode only measures what
+the evidence model *would* decide.
+
+Two passes, each behind its own MusicBrainz cache:
+
+1. **Controls.** Fifteen synthetic albums (silent MP3s with the stand-in
+   catalogue's lengths, no MBIDs unless the control says so) against the
+   loopback stand-in and a scratch control cache. Each must come out as
+   :data:`EVIDENCE_CONTROLS` says, exactly; a control that does not fails
+   the run. The controls carry fake MBIDs and never touch the user's cache.
+2. **The fixture**, against ``--cache`` (``--offline``: nothing leaves the
+   machine). A reference release (KAMP-834's Picard rule) is looked up
+   through the same cache, for agreement per outcome.
+
+**Not measured is not hold.** An offline cache miss answers HTTP 400 and
+the product turns it into a ``TaggingError``, which looks exactly like "no
+match found". The child records every HTTP status a MusicBrainz call failed
+with, and :func:`classify` reports an album with a 400 as ``not measured:
+cache miss`` (a 5xx as ``not measured: upstream failure``). An album whose
+files all carry a release MBID is never looked up (``is_tagged``), so it is
+``not measured: no candidate path``: KAMP-842 decides how to rank by MBID.
+Misses never fail the run; they are counted.
+
+A tree without ``kamp_core/album_evidence.py`` (before KAMP-839) is refused
+with exit 2, "module missing": it is neither a pass nor a failure.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import tempfile
+import time
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import unquote_plus
+
+from kamp_core.album_tags import TrackTags
+
+from ..controls import PRODUCTION_FILES, HarnessCannotFail, Outcome, StateSnapshot
+from ..isolation import ScratchLayout
+from .fixture import (
+    copy_album,
+    find_albums,
+    fixture_counts,
+    hash_tree,
+    manifest_changes,
+)
+from .guard import EXIT_REFUSED, check_run_paths
+from .kamp_side import ChildResult, run_child
+from .mbcache import CacheServer, MusicBrainzCache
+from .reader import audio_files, read_tags, write_mp3_tags, write_silent_mp3
+from .reference import (
+    AlbumReference,
+    MusicBrainzSource,
+    musicbrainzngs_at,
+    reference_for,
+)
+from .report import _margin_bucket, _score_bucket
+from .run import _IDENTITY_FILES, RunOptions, _Checks, _production, _tree_sha
+from .standin import Catalogue, StandInMusicBrainz
+
+#: The ``--states`` value that selects this mode.
+EVIDENCE_STATES = ("original", "evidence")
+
+EVIDENCE_CHILD = Path(__file__).resolve().parent / "evidence_child.py"
+
+#: The module a tree must have for this mode (KAMP-839).
+EVIDENCE_MODULE = "kamp_core/album_evidence.py"
+
+#: What the cache answers an offline miss with (mbcache.MusicBrainzCache).
+CACHE_MISS_STATUS = 400
+
+#: The control cache's identity: it only ever reaches the loopback stand-in.
+CONTROL_USER_AGENT = "kamp-harness-evidence/0 ( loopback stand-in only )"
+
+OUTCOMES = ("auto_fix", "fix_and_flag", "hold")
+
+# ---------------------------------------------------------------- controls
+
+_BAND = "Evidence Control Band"
+_DATE = "2010-06-01"
+_LENGTHS_MS = (201000, 187000, 240000, 305000, 222000, 263000, 198000, 251000)
+
+
+def _mbid(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+@dataclass(frozen=True)
+class EvidenceControl:
+    """One control album and exactly what the evidence must decide."""
+
+    name: str
+    number: int
+    album: str
+    status: str
+    reasons: tuple[str, ...] = ()
+    #: Tracks on the release (and files, unless *files* says fewer).
+    tracks: int = 5
+    files: int | None = None
+
+    @property
+    def key(self) -> str:
+        # "V" sorts after the real albums and the other modes' controls.
+        return f"V{self.number:02d} - {self.album}"
+
+    @property
+    def release(self) -> int:
+        return 83900 + self.number * 10 + 1
+
+    def title(self, i: int) -> str:
+        return f"{self.album} Song {i}"
+
+
+#: Written from the code before the first run (the KAMP-839 build report
+#: keeps the table with its reasoning).
+EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
+    EvidenceControl("E1-clean", 1, "Evidence Clean Sweep", "auto_fix"),
+    EvidenceControl(
+        "E2-twin-editions",
+        2,
+        "Evidence Twin Pressing",
+        "fix_and_flag",
+        ("several_close_matches",),
+    ),
+    EvidenceControl(
+        "E3-numbers-from-names",
+        3,
+        "Evidence Numbered Names",
+        "fix_and_flag",
+        ("no_track_numbers",),
+    ),
+    EvidenceControl(
+        "E4-one-year-off", 4, "Evidence Year Apart", "fix_and_flag", ("year_conflict",)
+    ),
+    EvidenceControl(
+        "E5-six-of-eight",
+        5,
+        "Evidence Short Folder",
+        "hold",
+        ("incomplete_tracklist",),
+        tracks=8,
+        files=6,
+    ),
+    EvidenceControl(
+        "E6-lengths-off", 6, "Evidence Long Takes", "hold", ("low_confidence_match",)
+    ),
+    EvidenceControl(
+        "E7-not-in-catalogue", 7, "Evidence Nowhere Found", "hold", ("no_match_found",)
+    ),
+    EvidenceControl(
+        "E8-album-blank",
+        8,
+        "Evidence Blank Album",
+        "fix_and_flag",
+        ("missing_artist_or_album",),
+    ),
+    EvidenceControl(
+        "E9-three-tracks",
+        9,
+        "Evidence Three Songs",
+        "fix_and_flag",
+        ("low_confidence_match",),
+        tracks=3,
+    ),
+    EvidenceControl(
+        "E10-unreadable-file",
+        10,
+        "Evidence Broken File",
+        "hold",
+        ("unknown_tracks_present",),
+    ),
+    EvidenceControl("E11-bandcamp", 11, "Evidence Bought Copy", "exempt"),
+    EvidenceControl(
+        "E12-user-title", 12, "Evidence User Title", "fix_and_flag", ("user_edit_kept",)
+    ),
+    EvidenceControl(
+        "E13-album-search-only",
+        13,
+        "Evidence Album Search",
+        "hold",
+        ("unranked_match",),
+    ),
+    EvidenceControl(
+        "E14-withheld", 14, "Evidence Withheld Lookups", "not measured: cache miss"
+    ),
+    EvidenceControl(
+        "E15-already-tagged",
+        15,
+        "Evidence Already Tagged",
+        "not measured: no candidate path",
+    ),
+)
+
+CONTROL_NAMES = tuple(c.name for c in EVIDENCE_CONTROLS)
+_BY_NAME = {c.name: c for c in EVIDENCE_CONTROLS}
+
+#: E12's edited title, and the file whose provenance says the user set it.
+USER_TITLE = "Evidence Renamed By Hand"
+#: E2's second edition: identical, so the scorer can only tie them.
+TWIN_RELEASE = 83922
+
+
+def _file_name(spec: EvidenceControl, i: int) -> str:
+    return f"{i:02d} - {spec.title(i)}.mp3"
+
+
+def _release_obj(spec: EvidenceControl, mbid: int) -> dict[str, Any]:
+    return {
+        "id": _mbid(mbid),
+        "title": spec.album,
+        "artist_credit": [
+            {"name": _BAND, "artist_id": _mbid(83900), "sort_name": _BAND}
+        ],
+        "date": _DATE,
+        "country": "XW",
+        "status": "Official",
+        "release_group": {
+            "id": _mbid(spec.release + 5),
+            "primary_type": "Album",
+            "first_release_date": _DATE[:4],
+        },
+        "media": [
+            {
+                "position": 1,
+                "format": "CD",
+                "tracks": [
+                    {
+                        "number": str(i),
+                        "title": spec.title(i),
+                        "length": _LENGTHS_MS[i - 1],
+                        # Shared by the twin: one recording on both editions.
+                        "recording_id": _mbid(spec.release * 100 + i),
+                    }
+                    for i in range(1, spec.tracks + 1)
+                ],
+            }
+        ],
+    }
+
+
+def control_catalogue() -> Catalogue:
+    """The controls' releases (E7 is deliberately absent)."""
+    releases = []
+    for spec in EVIDENCE_CONTROLS:
+        if spec.name.startswith("E7-"):
+            continue
+        releases.append(_release_obj(spec, spec.release))
+        if spec.name.startswith("E2-"):
+            releases.append(_release_obj(spec, TWIN_RELEASE))
+    return Catalogue.of(releases)
+
+
+def stand_in_catalogue() -> Catalogue:
+    """The committed fixture catalogue plus the controls' releases."""
+    return Catalogue.load().merged(control_catalogue())
+
+
+def withheld(key: str) -> bool:
+    """E14's lookups: every request naming its album answers as a miss."""
+    return "evidence withheld lookups" in unquote_plus(key).lower()
+
+
+def control_provenance() -> dict[str, dict[str, dict[str, str]]]:
+    """E12's synthetic KAMP-840 provenance: the user set track 1's title."""
+    spec = _BY_NAME["E12-user-title"]
+    return {spec.key: {_file_name(spec, 1): {"title": "user"}}}
+
+
+def build_evidence_controls(dest: Path) -> list[EvidenceControl]:
+    """Write every control album under ``dest/<key>/``."""
+    for spec in EVIDENCE_CONTROLS:
+        n = spec.files or spec.tracks
+        for i in range(1, n + 1):
+            path = dest / spec.key / _file_name(spec, i)
+            title = spec.title(i)
+            length = _LENGTHS_MS[i - 1]
+            if spec.name.startswith("E6-"):
+                length += 40_000
+            if spec.name.startswith("E13-"):
+                title = f"{spec.album} Unlisted {i}"
+            if spec.name.startswith("E12-") and i == 1:
+                title = USER_TITLE
+            if spec.name.startswith("E10-") and i == n:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")  # unreadable: unknown, never empty
+                continue
+            write_silent_mp3(path, length)
+            tags = TrackTags(
+                rel_path="",
+                album="" if spec.name.startswith("E8-") else spec.album,
+                album_artist=_BAND,
+                artist=_BAND,
+                title=title,
+                track_number=i,
+                track_total=spec.tracks,
+                date="1987" if spec.name.startswith("E4-") and i == 2 else _DATE,
+                sale_item_id=(
+                    "83911001" if spec.name.startswith("E11-") and i == 3 else ""
+                ),
+                release_mbid=(
+                    _mbid(spec.release) if spec.name.startswith("E15-") else ""
+                ),
+            )
+            drop = ("track_number",) if spec.name.startswith("E3-") else ()
+            write_mp3_tags(path, tags, drop=drop)
+    return list(EVIDENCE_CONTROLS)
+
+
+# ---------------------------------------------------------------- classify
+
+
+def classify(record: Mapping[str, Any]) -> str:
+    """What one album's record says: an outcome, ``exempt``, or why it was
+    not measured. Never "hold" for a lookup that could not happen."""
+    ev: Mapping[str, Any] = record.get("evidence") or {}
+    if not ev.get("assessed"):
+        return "not measured: no local assessment"
+    if ev.get("build_error"):
+        return "error: evidence"
+    decision = ev["decision"]
+    if decision["outcome"] == "exempt":
+        return "exempt"
+    codes = ev.get("http_codes", [])
+    if CACHE_MISS_STATUS in codes:
+        return "not measured: cache miss"
+    if any(int(c) >= 500 for c in codes):
+        return "not measured: upstream failure"
+    if not ev.get("lookup_called"):
+        return "not measured: no candidate path"
+    return str(decision["outcome"])
+
+
+def _reasons(record: Mapping[str, Any]) -> tuple[str, ...]:
+    ev = record.get("evidence") or {}
+    return tuple((ev.get("decision") or {}).get("reasons", ()))
+
+
+def _mb_values(record: Mapping[str, Any]) -> list[list[Any]]:
+    ev = record.get("evidence") or {}
+    return list((ev.get("decision") or {}).get("mb_values", []))
+
+
+def check_evidence_controls(records: Mapping[str, Mapping[str, Any]]) -> list[Outcome]:
+    """One Outcome per control (by name); *records* is keyed by album key."""
+    out = []
+    for spec in EVIDENCE_CONTROLS:
+        record = records.get(spec.key)
+        if record is None:
+            out.append(Outcome(spec.name, "FAIL", "never ran"))
+            continue
+        status, reasons = classify(record), _reasons(record)
+        ev = record.get("evidence") or {}
+        problems = []
+        if status != spec.status:
+            problems.append(f"status {status!r}, expected {spec.status!r}")
+        if status in OUTCOMES and reasons != spec.reasons:
+            problems.append(f"reasons {list(reasons)}, expected {list(spec.reasons)}")
+        if status == "hold" and _mb_values(record):
+            problems.append("a hold carries MusicBrainz values")
+        problems += _extra_checks(spec, ev)
+        shown = f" {list(reasons)}" if status in OUTCOMES else ""
+        detail = f"{status}{shown}" + (
+            f" ({ev.get('build_error', '').strip().splitlines()[-1]})"
+            if ev.get("build_error")
+            else ""
+        )
+        out.append(
+            Outcome(
+                spec.name,
+                "FAIL" if problems else "PASS",
+                detail + (f": {'; '.join(problems)}" if problems else ""),
+            )
+        )
+    return out
+
+
+def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
+    decision = ev.get("decision") or {}
+    match = ev.get("match") or {}
+    problems = []
+    if spec.name.startswith("E1-") and not decision.get("mb_values"):
+        problems.append("a clean match writes no MusicBrainz value")
+    if spec.name.startswith("E2-") and match.get("margin") != 0.0:
+        problems.append(f"margin {match.get('margin')}, expected 0.0")
+    if spec.name.startswith("E7-") and ev.get("tier") != "none":
+        problems.append(f"tier {ev.get('tier')!r}, expected 'none'")
+    if spec.name.startswith("E13-") and ev.get("tier") != "unranked":
+        problems.append(f"tier {ev.get('tier')!r}, expected 'unranked'")
+    if spec.name.startswith("E10-"):
+        c = ev.get("completeness") or {}
+        shares = [
+            c.get(k) for k in ("track_number", "album", "album_artist", "year", "title")
+        ]
+        if (c.get("known_tracks"), c.get("unknown_tracks")) != (4, 1) or shares != [
+            1.0
+        ] * 5:
+            problems.append(f"completeness {c}, expected 4 known, 1 unknown, all 1.0")
+    if spec.name.startswith("E12-"):
+        rel = _file_name(spec, 1)
+        written = {(r, f) for r, f, _ in decision.get("mb_values", [])}
+        kept = {tuple(k) for k in decision.get("kept_user_fields", [])}
+        if (rel, "title") in written or (rel, "title") not in kept:
+            problems.append("the user's title is not kept out of MusicBrainz's values")
+    return problems
+
+
+def require_controls(outcomes: Sequence[Outcome]) -> None:
+    """Raise HarnessCannotFail unless every control passed."""
+    failed = [f"{o.name}: {o.detail}" for o in outcomes if not o.passed]
+    if failed:
+        raise HarnessCannotFail("evidence controls failed: " + " | ".join(failed))
+
+
+# ---------------------------------------------------------------- the report
+
+
+@dataclass
+class EvidenceAlbum:
+    key: str
+    record: dict[str, Any]
+    reference: AlbumReference | None = None
+
+    @property
+    def status(self) -> str:
+        return classify(self.record)
+
+    @property
+    def match(self) -> dict[str, Any]:
+        return dict((self.record.get("evidence") or {}).get("match") or {})
+
+    @property
+    def tier(self) -> str:
+        return str((self.record.get("evidence") or {}).get("tier", ""))
+
+    @property
+    def agreement(self) -> str:
+        ref = self.reference
+        if ref is None or not ref.info.matched or not ref.release_id:
+            return "no_reference"
+        chosen = self.match.get("best_mbid", "")
+        if not chosen:
+            return "no_ranked_choice"
+        return "agree" if chosen == ref.release_id else "disagree"
+
+
+def _sorted_counts(values: Iterable[str]) -> dict[str, int]:
+    return dict(sorted(Counter(values).items()))
+
+
+def evidence_summary(albums: Sequence[EvidenceAlbum]) -> dict[str, Any]:
+    statuses = [a.status for a in albums]
+    measured = [a for a in albums if a.status in OUTCOMES]
+    by_outcome: dict[str, list[EvidenceAlbum]] = defaultdict(list)
+    for a in measured:
+        by_outcome[a.status].append(a)
+
+    def hist(key: str, bucket: Any) -> dict[str, dict[str, int]]:
+        return {
+            o: _sorted_counts(
+                bucket(a.match[key])
+                for a in by_outcome[o]
+                if a.match.get(key) is not None
+            )
+            for o in OUTCOMES
+        }
+
+    constants = next(
+        ((a.record.get("evidence") or {}).get("constants") for a in albums if a.match),
+        None,
+    )
+    return {
+        "schema_version": 1,
+        "albums": len(albums),
+        "measured": len(measured),
+        "not_measured": _sorted_counts(
+            s.split(": ", 1)[1] for s in statuses if s.startswith("not measured")
+        ),
+        "exempt": statuses.count("exempt"),
+        "errors": statuses.count("error: evidence"),
+        "outcomes": {o: statuses.count(o) for o in OUTCOMES},
+        "unranked": sum(1 for a in measured if a.tier == "unranked"),
+        "reasons": _sorted_counts(r for a in measured for r in _reasons(a.record)),
+        "reasons_by_outcome": {
+            o: _sorted_counts(r for a in by_outcome[o] for r in _reasons(a.record))
+            for o in OUTCOMES
+        },
+        "best_score_histogram": hist("score", _score_bucket),
+        "margin_histogram": hist("margin", _margin_bucket),
+        "old_gate_vs_outcome": {
+            old: _sorted_counts(a.status for a in albums if a.record["outcome"] == old)
+            for old in sorted({a.record["outcome"] for a in albums})
+        },
+        "reference_agreement": {
+            o: _sorted_counts(a.agreement for a in by_outcome[o]) for o in OUTCOMES
+        },
+        "holds_with_musicbrainz_values": sum(
+            1 for a in by_outcome["hold"] if _mb_values(a.record)
+        ),
+        "constants": constants,
+        "constants_provisional": True,
+    }
+
+
+def evidence_markdown(summary: Mapping[str, Any], controls: Sequence[Outcome]) -> str:
+    nm = summary["not_measured"]
+    lines = [
+        "# Evidence model summary (KAMP-839)",
+        "",
+        f"Albums: {summary['albums']} (controls excluded)."
+        f" Measured: {summary['measured']}."
+        f" Not measured: {sum(nm.values())}"
+        + (" (" + ", ".join(f"{k} {v}" for k, v in nm.items()) + ")" if nm else "")
+        + f". Exempt: {summary['exempt']}. Errors: {summary['errors']}.",
+        "",
+        "Thresholds are provisional: a cache that predates KAMP-76 measures"
+        " few albums offline, so nothing here calibrates them"
+        f" ({json.dumps(summary['constants'], sort_keys=True)}).",
+        "",
+        "| outcome | albums |",
+        "|---|---|",
+    ]
+    lines += [f"| {o} | {n} |" for o, n in summary["outcomes"].items()]
+    lines += [f"| (unranked, held) | {summary['unranked']} |", ""]
+    lines += ["| reason | albums |", "|---|---|"]
+    lines += [f"| {r} | {n} |" for r, n in summary["reasons"].items()]
+    lines += [
+        "",
+        "| old pipeline outcome | evidence status | albums |",
+        "|---|---|---|",
+    ]
+    for old, row in summary["old_gate_vs_outcome"].items():
+        lines += [f"| {old} | {new} | {n} |" for new, n in row.items()]
+    lines += ["", "| outcome | reference agreement | albums |", "|---|---|---|"]
+    for o, row in summary["reference_agreement"].items():
+        lines += [f"| {o} | {k} | {n} |" for k, n in row.items()]
+    lines += ["", "| control | result | detail |", "|---|---|---|"]
+    lines += [f"| {c.name} | {c.result} | {c.detail} |" for c in controls]
+    return "\n".join(lines) + "\n"
+
+
+def albums_csv(albums: Sequence[EvidenceAlbum]) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    columns = (
+        "best_mbid",
+        "score",
+        "margin",
+        "candidates",
+        "release_track_count",
+        "files",
+        "missing_tracks",
+        "extra_files",
+        "durations_agree",
+        "confidence",
+    )
+    writer.writerow(
+        ["album_key", "status", "reasons", "tier", *columns, "old_outcome"]
+        + ["reference_mbid", "agreement"]
+    )
+    for a in sorted(albums, key=lambda a: a.key):
+        m = a.match
+        writer.writerow(
+            [a.key, a.status, " ".join(_reasons(a.record)), a.tier]
+            + ["" if m.get(c) is None else m.get(c) for c in columns]
+            + [a.record["outcome"]]
+            + [a.reference.release_id if a.reference else "", a.agreement]
+        )
+    return out.getvalue()
+
+
+# ---------------------------------------------------------------- the run
+
+
+def _records(child: ChildResult) -> dict[str, dict[str, Any]]:
+    return {o["item"]: o for o in child.outcomes}
+
+
+def _check_child(checks: _Checks, label: str, child: ChildResult, n: int) -> None:
+    checks.check(child.marker_ok, f"{label}: child ran under the harness guard")
+    checks.check(not child.refused, f"{label}: child passed its network self-test")
+    checks.check(
+        child.probe_connections == 0, f"{label}: no connection reached the probe"
+    )
+    checks.check(
+        child.exit_code == 0,
+        f"{label}: child exited 0 (got {child.exit_code})"
+        + (f"\n{child.log[-1500:]}" if child.exit_code else ""),
+    )
+    checks.check(
+        len(child.outcomes) == n,
+        f"{label}: a record for every album ({len(child.outcomes)}/{n})",
+    )
+
+
+def run_controls(
+    opts: RunOptions, scratch: Path, control_cache: Path, checks: _Checks
+) -> tuple[list[Outcome], dict[str, dict[str, Any]]]:
+    layout = ScratchLayout(scratch / "controls").create()
+    controls = build_evidence_controls(scratch / "control-src")
+    # Every file, E10's 0-byte one included.
+    for path in sorted((scratch / "control-src").rglob("*")):
+        if path.is_file():
+            dest = layout.watch / path.relative_to(scratch / "control-src")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(path.read_bytes())
+    keys = sorted(c.key for c in controls)
+    with ExitStack() as stack:
+        upstream = opts.control_upstream
+        if not upstream:
+            upstream = stack.enter_context(StandInMusicBrainz(stand_in_catalogue())).url
+        cache = stack.enter_context(
+            MusicBrainzCache(
+                control_cache,
+                offline=opts.controls_offline,
+                upstream=upstream,
+                user_agent=CONTROL_USER_AGENT,
+                min_interval=0.0,
+                withhold=withheld,
+            )
+        )
+        server = stack.enter_context(CacheServer(cache))
+        child = run_child(
+            layout,
+            opts.code_dir,
+            cache_port=server.port,
+            items=keys,
+            abort=None,
+            timeout=opts.child_timeout,
+            script=EVIDENCE_CHILD,
+            extra={"provenance": control_provenance()},
+        )
+    _check_child(checks, "controls", child, len(keys))
+    records = _records(child)
+    outcomes = check_evidence_controls(records)
+    for o in outcomes:
+        print(f"  {o.result}  control {o.name}: {o.detail}", flush=True)
+    try:
+        require_controls(outcomes)
+    except HarnessCannotFail as exc:
+        checks.check(False, str(exc))
+    return outcomes, records
+
+
+def run_evidence_cli(opts: RunOptions) -> int:
+    """Name the scratch dir (never created before the guard) and run."""
+    default = Path(tempfile.gettempdir()) / time.strftime(
+        f"kamp-tagevidence-%Y%m%d-%H%M%S-{os.getpid()}"
+    )
+    scratch = (opts.scratch or default).resolve()
+    print(f"tag evidence: source {opts.source}, scratch {scratch}", flush=True)
+    try:
+        return run_evidence(opts, scratch)
+    finally:
+        # Never deleted: a scratch dir is evidence (scripts/CLAUDE.md).
+        print(f"scratch kept at {scratch}", flush=True)
+
+
+def run_evidence(opts: RunOptions, scratch: Path) -> int:
+    """The ``--states original,evidence`` run; *scratch* is resolved."""
+    started = time.monotonic()
+    production = _production(opts)
+    control_cache = opts.control_cache or scratch / "control-cache"
+    problems = check_run_paths(
+        {"scratch": scratch, "cache": opts.cache, "control cache": control_cache},
+        production,
+        opts.source,
+    )
+    if problems:
+        for p in problems:
+            print(f"REFUSED: {p}", flush=True)
+        return EXIT_REFUSED
+    if scratch.exists() and any(scratch.iterdir()):
+        print(f"REFUSED: scratch {scratch} is not empty; give a new one", flush=True)
+        return EXIT_REFUSED
+    if not (opts.code_dir / EVIDENCE_MODULE).exists():
+        print(
+            f"module missing: {opts.code_dir} has no {EVIDENCE_MODULE} (a tree"
+            " from before KAMP-839); not a pass and not a failure",
+            flush=True,
+        )
+        return 2
+    items = find_albums(opts.source, opts.albums, opts.limit)
+    if items and not opts.offline and not opts.user_agent.strip():
+        print(
+            "usage: an online run needs --user-agent '<app>/<version> ( <contact> )';"
+            " it is the identity MusicBrainz sees. Or pass --offline.",
+            flush=True,
+        )
+        return 2
+    scratch.mkdir(parents=True, exist_ok=True)
+    checks = _Checks()
+    prod_files = [production.state_dir / p.name for p in PRODUCTION_FILES]
+    snapshot = StateSnapshot.take(prod_files)
+
+    controls, _ = run_controls(opts, scratch, control_cache, checks)
+
+    # ---- the fixture: an untouched copy (for the reference) and a working one
+    albums: list[EvidenceAlbum] = []
+    manifest_before: dict[str, Any] = {}
+    cache_info: dict[str, Any] = {}
+    if items:
+        layout = ScratchLayout(scratch / "run").create()
+        original_root = scratch / "original"
+        for item in items:
+            manifest_before.update(copy_album(item, original_root, layout.watch))
+        print(f"  copied {len(items)} album folder(s), {len(manifest_before)} files")
+        keys = [it.key for it in items]
+        with (
+            MusicBrainzCache(
+                opts.cache,
+                offline=opts.offline,
+                upstream=opts.upstream,
+                user_agent=opts.user_agent,
+                min_interval=opts.min_interval,
+            ) as cache,
+            CacheServer(cache) as server,
+        ):
+            references: dict[str, AlbumReference] = {}
+            source = MusicBrainzSource()
+            with musicbrainzngs_at(server.port):
+                for key in keys:
+                    tracks = [
+                        read_tags(p, p.relative_to(original_root / key).as_posix())
+                        for p in audio_files(original_root / key)
+                    ]
+                    references[key] = reference_for(tracks, source)
+            child = run_child(
+                layout,
+                opts.code_dir,
+                cache_port=server.port,
+                items=sorted(keys),
+                abort=None,
+                timeout=opts.child_timeout,
+                script=EVIDENCE_CHILD,
+            )
+            cache_info = {
+                "hits": cache.stats.hits,
+                "misses": cache.stats.misses,
+                "offline_misses": len(cache.stats.offline_misses),
+                "upstream_calls": cache.stats.upstream_calls,
+                "upstream_failures": cache.stats.upstream_failures,
+                "identity": cache.identity(),
+            }
+        _check_child(checks, "fixture", child, len(keys))
+        records = _records(child)
+        albums = [
+            EvidenceAlbum(k, records[k], references.get(k))
+            for k in keys
+            if k in records
+        ]
+        changes_found = manifest_changes(manifest_before, hash_tree(opts.source, items))
+        checks.check(
+            not changes_found, f"read-only source unchanged {changes_found[:5]}"
+        )
+
+    summary = evidence_summary(albums)
+    checks.check(
+        summary["holds_with_musicbrainz_values"] == 0,
+        "no hold carries MusicBrainz values",
+    )
+    changed = StateSnapshot.take(prod_files).changed(snapshot)
+    identity_changed = [p for p in changed if p.name in _IDENTITY_FILES]
+    checks.check(
+        not identity_changed, f"production identity files unchanged {identity_changed}"
+    )
+
+    out = scratch / "report"
+    out.mkdir(parents=True, exist_ok=True)
+    summary["controls"] = [
+        {"name": c.name, "result": c.result, "detail": c.detail} for c in controls
+    ]
+    (out / "evidence.json").write_text(
+        json.dumps(summary, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (out / "evidence.md").write_text(
+        evidence_markdown(summary, controls), encoding="utf-8"
+    )
+    (out / "evidence_albums.csv").write_text(albums_csv(albums), encoding="utf-8")
+    run_info = {
+        "tree_sha": _tree_sha(opts.code_dir),
+        "offline": opts.offline,
+        "fixture_counts": fixture_counts(items),
+        "source_files_hashed": len(manifest_before),
+        "cache": cache_info,
+        "production_db_files_changed": [str(p) for p in changed],
+        "seconds": round(time.monotonic() - started, 1),
+        "checks_failed": checks.failures,
+    }
+    (out / "run.json").write_text(
+        json.dumps(run_info, indent=1, sort_keys=True, default=str) + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"  report: {out} ({summary['albums']} albums, {summary['measured']} measured,"
+        f" not measured {summary['not_measured']})",
+        flush=True,
+    )
+    print(
+        f"tag evidence: {'FAILED ' + str(len(checks.failures)) if checks.failures else 'ok'}"
+    )
+    return 1 if checks.failures else 0

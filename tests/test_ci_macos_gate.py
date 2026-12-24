@@ -9,6 +9,7 @@ can be wrong in the dangerous direction (saying "skip" when it must run).
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -315,7 +316,41 @@ def _flatten_div(node: ast.expr) -> Optional[list[str]]:
     return None
 
 
-def files_read_by_the_macos_job() -> set[str]:
+_QUOTED = re.compile(r"""(["'])([^"'\n\\]{1,200})\1""")
+_ROOT_CHAIN = re.compile(r"""REPO_ROOT((?:\s*/\s*(["'])[^"'\n\\]+\2)+)""")
+
+
+def _text_candidates(source: str) -> list[str]:
+    """Path candidates by text alone, for source `ast` cannot parse.
+
+    Generous on purpose: every short quoted literal, and every `REPO_ROOT / ...`
+    chain joined. Extra candidates only matter if they are real repo files, in
+    which case reading more is the safe direction.
+    """
+    found = [m.group(2) for m in _QUOTED.finditer(source)]
+    for chain in _ROOT_CHAIN.finditer(source):
+        parts = [m.group(2) for m in _QUOTED.finditer(chain.group(1))]
+        found.append("/".join(parts))
+    return found
+
+
+def _ast_candidates(tree: ast.AST) -> list[str]:
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append(node.value)
+        chain = _flatten_div(node) if isinstance(node, ast.BinOp) else None
+        if chain:
+            out.append("/".join(chain))
+    return out
+
+
+def _assert_sentinels(read: set[str], sentinels: tuple[str, ...]) -> None:
+    for sentinel in sentinels:
+        assert sentinel in read, sentinel
+
+
+def files_read_by_the_macos_job(sources: Optional[list[Path]] = None) -> set[str]:
     """Repo files named by the macOS tests and by the harness they import.
 
     Static and deliberately generous: every string constant that is an existing
@@ -323,28 +358,80 @@ def files_read_by_the_macos_job() -> set[str]:
     mutant tables in the examples are found), as is every `REPO_ROOT / ...`
     chain. Over-reading only makes the gate more careful; under-reading is the
     risk, hence the sentinels in the test below.
+
+    A file `ast` cannot parse (CI's 3.11 rejects 3.12+ syntax such as PEP 701
+    f-strings) is scanned as text instead, never skipped: a skipped file would
+    read nothing and let its paths become skippable.
     """
-    sources = [*MACOS_JOB_TESTS, *sorted((REPO_ROOT / "scripts").rglob("*.py"))]
+    if sources is None:
+        sources = [*MACOS_JOB_TESTS, *sorted((REPO_ROOT / "scripts").rglob("*.py"))]
     found: set[str] = set()
     for source in sources:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            candidates: list[str] = []
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                candidates.append(node.value)
-            chain = _flatten_div(node) if isinstance(node, ast.BinOp) else None
-            if chain:
-                candidates.append("/".join(chain))
-            for text in candidates:
-                if "\n" in text or len(text) > 200:
-                    continue
-                path = REPO_ROOT / text
-                try:
-                    if path.is_file():
-                        found.add(path.relative_to(REPO_ROOT).as_posix())
-                except (OSError, ValueError):
-                    continue
+        text = source.read_text(encoding="utf-8")
+        try:
+            candidates = _ast_candidates(ast.parse(text))
+        except SyntaxError:
+            candidates = _text_candidates(text)
+        for candidate in candidates:
+            if "\n" in candidate or len(candidate) > 200:
+                continue
+            path = REPO_ROOT / candidate
+            try:
+                if path.is_file():
+                    found.add(path.relative_to(REPO_ROOT).as_posix())
+            except (OSError, ValueError):
+                continue
     return found
+
+
+# PEP 701 (3.12+): a backslash inside an f-string expression. CI runs 3.11,
+# where `ast.parse` rejects this; the 3.13 dev venv accepts it. The scan must
+# still find the paths in such a file, so it falls back to a text scan.
+PEP701_SNIPPET = (
+    'NAME = "x"\n'
+    "line = f\"{NAME.replace('a', '\\n')}\"\n"
+    'MUTANT_FILE = "kamp_core/server.py"\n'
+    'TARGET = REPO_ROOT / "kamp_ui" / "package.json"\n'
+)
+
+
+def _unparseable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make `ast.parse` fail the way 3.11 does on PEP 701 source."""
+
+    def boom(*_a: object, **_k: object) -> ast.Module:
+        raise SyntaxError("f-string expression part cannot include a backslash")
+
+    monkeypatch.setattr(ast, "parse", boom)
+
+
+def test_the_text_scan_finds_paths_without_parsing() -> None:
+    # Independent of the interpreter: the fallback never calls ast.
+    found = _text_candidates(PEP701_SNIPPET)
+    assert "kamp_core/server.py" in found
+    assert "kamp_ui/package.json" in found
+
+
+def test_an_unparseable_file_still_contributes_its_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "reader.py"
+    src.write_text(PEP701_SNIPPET, encoding="utf-8")
+    _unparseable(monkeypatch)
+    assert {"kamp_core/server.py", "kamp_ui/package.json"} <= (
+        files_read_by_the_macos_job([src])
+    )
+
+
+def test_positive_control_treating_unparseable_as_empty_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipping a file `ast` rejects would read nothing and fail the sentinels."""
+    src = tmp_path / "reader.py"
+    src.write_text(PEP701_SNIPPET, encoding="utf-8")
+    _unparseable(monkeypatch)
+    monkeypatch.setattr(sys.modules[__name__], "_text_candidates", lambda _t: [])
+    with pytest.raises(AssertionError):
+        _assert_sentinels(files_read_by_the_macos_job([src]), ("kamp_core/server.py",))
 
 
 def test_the_read_set_scan_is_not_vacuous() -> None:

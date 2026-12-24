@@ -855,6 +855,9 @@ class MusicBrainzTrackOut(BaseModel):
     # Credited track artist (KAMP-583). Empty unless the release was hydrated
     # via lookup_release_by_mbid, which is the only path that requests it.
     artist: str = ""
+    # Tracks on this track's disc (KAMP-844): the dialog compares it with the
+    # library's own count for the disc. 0 when MusicBrainz lists no media.
+    total_tracks: int = 0
 
 
 class MusicBrainzReleaseOut(BaseModel):
@@ -866,6 +869,10 @@ class MusicBrainzReleaseOut(BaseModel):
     label: str
     release_type: str
     tracks: list[MusicBrainzTrackOut]
+    # KAMP-844's "More fields": the release group's first release date (needs
+    # the `release-groups` include) and the number of discs.
+    original_date: str = ""
+    total_discs: int = 0
 
 
 class MusicBrainzCandidateOut(BaseModel):
@@ -3469,9 +3476,12 @@ def create_app(
                     title=t.title,
                     recording_mbid=t.recording_mbid,
                     artist=t.artist,
+                    total_tracks=t.total_tracks,
                 )
                 for t in sorted_tracks
             ],
+            original_date=r.original_date,
+            total_discs=r.total_discs,
         )
 
     @app.get("/api/v1/albums/musicbrainz", response_model=MusicBrainzLookupOut)

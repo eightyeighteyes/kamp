@@ -591,6 +591,13 @@ class TestMusicBrainzIncludes:
         for inc in _BASE_INCLUDES:
             assert inc in _DETAIL_INCLUDES
 
+    def test_detail_includes_request_release_groups(self) -> None:
+        """KAMP-844: the MusicBrainz dialog's original date comes from the
+        release group's first-release-date. Without this include every
+        release hydrates with an empty original date, and no other test
+        would notice."""
+        assert "release-groups" in _DETAIL_INCLUDES
+
     def test_base_includes_omit_artist_credits(self) -> None:
         """The pipeline paths don't use track artists — keep their payloads lean."""
         assert "artist-credits" not in _BASE_INCLUDES

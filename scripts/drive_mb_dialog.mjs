@@ -24,27 +24,50 @@ const MODAL = '.mb-modal'
 const TABS = "[...document.querySelectorAll('.view-tabs__group--left button')]"
 
 // Check names: each appears exactly once (tests/test_harness_example_844.py).
-const STUB = 'the MusicBrainz stub served the search and the release; the daemon made no MusicBrainz call'
-const PRE = 'before the release loads, the bulk controls and Apply are disabled, the count says Loading, and L does nothing'
+const STUB =
+  'the MusicBrainz stub served the search and the release; the daemon made no MusicBrainz call'
+const PRE =
+  'before the release loads, the bulk controls and Apply are disabled, the count says Loading, and L does nothing'
 const COUNT = 'the header counts the 5 applicable differing rows'
 const INITIAL = 'the dialog opens on All MusicBrainz'
 const ALL_LOCAL = 'All local sets every applicable row to Local and leaves an agreeing row alone'
 const MIXED = 'one row set apart shows Mixed'
-const TRACKS_MB = 'Tracks All MusicBrainz moves the track rows to MB and leaves the album rows alone'
+const TRACKS_MB =
+  'Tracks All MusicBrainz moves the track rows to MB and leaves the album rows alone'
 const FILTER = 'diffs-only hides the 2 agreeing tracks and says so; off shows them'
 const SPLIT = 'the release date row says "differs across tracks" with a 2024 x4 / 2023 x1 breakdown'
-const MORE = 'More fields opened by itself with 3 differ; the track 4 disc shift is loud, has no toggle and is not in the header count'
+const MORE =
+  'More fields opened by itself with 3 differ; the track 4 disc shift is loud, has no toggle and is not in the header count'
 const WARNING = 'the track-count warning says 5 in library, 4 on MusicBrainz'
 const KEYS = 'L and A set every applicable row; ArrowRight and ArrowLeft switch candidates'
 const ESCAPE = 'Escape closes the dialog and focus returns to the MusicBrainz pill'
-const APPLY = 'Enter on the dialog applies: chosen MB title and date written, local choices and disc/track numbers unchanged'
+const APPLY =
+  'Enter on the dialog applies: chosen MB title and date written, local choices and disc/track numbers unchanged'
 const NO_LEAK = 'while the dialog is open no key reaches the window (ArrowRight, Space, Q, C, ?, L)'
 
 // ---------------------------------------------------------------- fixture
 
 const CANDIDATES = [
-  { mbid: 'mb-rel-1', release_group_mbid: 'rg-1', title: ALBUM, album_artist: ARTIST, release_date: '2024', label: 'Stub Label', release_type: 'Album', is_current: false },
-  { mbid: 'mb-rel-2', release_group_mbid: 'rg-2', title: `${ALBUM} (Deluxe)`, album_artist: ARTIST, release_date: '2025', label: 'Stub Label', release_type: 'Album', is_current: false }
+  {
+    mbid: 'mb-rel-1',
+    release_group_mbid: 'rg-1',
+    title: ALBUM,
+    album_artist: ARTIST,
+    release_date: '2024',
+    label: 'Stub Label',
+    release_type: 'Album',
+    is_current: false
+  },
+  {
+    mbid: 'mb-rel-2',
+    release_group_mbid: 'rg-2',
+    title: `${ALBUM} (Deluxe)`,
+    album_artist: ARTIST,
+    release_date: '2025',
+    label: 'Stub Label',
+    release_type: 'Album',
+    is_current: false
+  }
 ]
 
 // Track 1 agrees, 2 and 3 are renamed, 3 credits a guest, 4 sits on disc 2
@@ -80,6 +103,9 @@ const releaseFor = (c) => ({
 function installStub(app) {
   const served = []
   const held = []
+  // Every request Fetch paused, answered or not: "paused but never served"
+  // and "never paused" are different failures.
+  const paused = []
   let holdNext = true
   const cors = [
     { name: 'Access-Control-Allow-Origin', value: '*' },
@@ -91,7 +117,8 @@ function installStub(app) {
       .send('Fetch.fulfillRequest', {
         requestId,
         responseCode: status,
-        responseHeaders: body === null ? cors : [...cors, { name: 'Content-Type', value: 'application/json' }],
+        responseHeaders:
+          body === null ? cors : [...cors, { name: 'Content-Type', value: 'application/json' }],
         ...(body === null ? {} : { body: Buffer.from(JSON.stringify(body)).toString('base64') })
       })
       .catch((e) => console.log(`stub: fulfill failed: ${e.message}`))
@@ -124,7 +151,12 @@ function installStub(app) {
     }
     if (msg.method !== 'Fetch.requestPaused') return
     const p = msg.params
-    if (holdNext && p.request.method !== 'OPTIONS' && p.request.url.includes('/musicbrainz/release/')) {
+    paused.push(`${p.request.method} ${p.request.url}`)
+    if (
+      holdNext &&
+      p.request.method !== 'OPTIONS' &&
+      p.request.url.includes('/musicbrainz/release/')
+    ) {
       holdNext = false
       held.push(p)
       return
@@ -133,6 +165,7 @@ function installStub(app) {
   })
   return {
     served,
+    paused,
     heldCount: () => held.length,
     releaseHeld: () => Promise.all(held.splice(0).map(answer))
   }
@@ -153,8 +186,47 @@ const KEY_SPECS = {
   '?': { key: '?', code: 'Slash', windowsVirtualKeyCode: 191, text: '?', modifiers: 8 }
 }
 
+/**
+ * Keep the renderer's last console errors, exceptions and Log entries (a
+ * blocked or failed fetch is reported there, not to the page), so a harness
+ * error can say what the renderer saw. Bounded: only the tail matters.
+ */
+function collectRendererLog(app, keep = 40) {
+  const lines = []
+  const push = (s) => {
+    lines.push(s.slice(0, 400))
+    if (lines.length > keep) lines.shift()
+  }
+  app.ws.addEventListener('message', (m) => {
+    let msg
+    try {
+      msg = JSON.parse(m.data)
+    } catch {
+      return
+    }
+    const p = msg.params
+    if (msg.method === 'Log.entryAdded') {
+      push(
+        `log ${p.entry.level} ${p.entry.source}: ${p.entry.text}${p.entry.url ? ` (${p.entry.url})` : ''}`
+      )
+    } else if (msg.method === 'Runtime.exceptionThrown') {
+      const d = p.exceptionDetails
+      push(`exception: ${d.exception?.description ?? d.text}`)
+    } else if (
+      msg.method === 'Runtime.consoleAPICalled' &&
+      (p.type === 'error' || p.type === 'warning')
+    ) {
+      push(`console.${p.type}: ${p.args.map((a) => a.value ?? a.description ?? a.type).join(' ')}`)
+    }
+  })
+  return lines
+}
+
 await withKamp(async (app) => {
   const stub = installStub(app)
+  const rendererLog = collectRendererLog(app)
+  await app.send('Log.enable')
+  await app.send('Runtime.enable')
   await app.send('Fetch.enable', {
     patterns: [{ urlPattern: '*/api/v1/albums/musicbrainz*', requestStage: 'Request' }]
   })
@@ -180,16 +252,119 @@ await withKamp(async (app) => {
     await sleep(150)
   }
   const focusDialog = () => app.call((sel) => (document.querySelector(sel)?.focus(), true), MODAL)
+  let lastClick = null
+  /**
+   * Print what the page looked like when a wait gave up, so the failure names
+   * its cause: the view, the pill's state, what the last click hit, what the
+   * stub paused and served, and what the renderer logged.
+   */
+  const dumpState = async (why) => {
+    let page
+    try {
+      page = await app.call(
+        (pill, modal) => {
+          const desc = (el) =>
+            el
+              ? `${el.tagName.toLowerCase()}${el.className ? `.${String(el.className).trim().split(/\s+/).join('.')}` : ''}`
+              : null
+          const p = document.querySelector(pill)
+          const r = p?.getBoundingClientRect()
+          const visible = (el) => {
+            const b = el.getBoundingClientRect()
+            return b.width > 0 && b.height > 0
+          }
+          return {
+            url: location.href,
+            viewport: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio },
+            focus: document.hasFocus(),
+            visibility: document.visibilityState,
+            tabs: [...document.querySelectorAll('.view-tabs__group--left button')].map(
+              (b) => `${b.textContent.trim()}[${b.className}]`
+            ),
+            activePanes: [...document.querySelectorAll('.view-pane--active > *')].map(desc),
+            pill: p
+              ? {
+                  text: p.textContent.trim(),
+                  class: p.className,
+                  disabled: p.disabled,
+                  rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+                  atCentre: desc(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+                }
+              : null,
+            modal: !!document.querySelector(modal),
+            dialogs: [...document.querySelectorAll('[role="dialog"], .modal')].map(desc),
+            buttons: [...document.querySelectorAll('button')]
+              .filter(visible)
+              .map((b) => b.textContent.trim() || b.getAttribute('aria-label') || desc(b))
+              .slice(0, 40),
+            errors: [
+              ...document.querySelectorAll(
+                '.mb-pill--error, [role="alert"], .toast, [class*="error"]'
+              )
+            ]
+              .filter(visible)
+              .map((e) => e.textContent.trim())
+              .filter(Boolean)
+              .slice(0, 10),
+            activeElement: desc(document.activeElement)
+          }
+        },
+        PILL,
+        MODAL
+      )
+    } catch (e) {
+      page = `could not read the page: ${e.message}`
+    }
+    console.log(`      --- state when giving up: ${why}`)
+    console.log(`      page: ${JSON.stringify(page)}`)
+    console.log(`      last click: ${JSON.stringify(lastClick)}`)
+    console.log(
+      `      stub: paused=${JSON.stringify(stub.paused)} served=${JSON.stringify(stub.served)} held=${stub.heldCount()}`
+    )
+    console.log(`      renderer log (tail):${rendererLog.length ? '' : ' none'}`)
+    for (const line of rendererLog) console.log(`        ${line}`)
+  }
+  const giveUp = async (why) => {
+    await dumpState(why)
+    throw new Error(why)
+  }
   // A real click: an el.click() from Runtime.evaluate never moves focus.
   const realClick = async (sel) => {
     const at = await app.call((s) => {
-      const r = document.querySelector(s)?.getBoundingClientRect()
-      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null
+      const el = document.querySelector(s)
+      const r = el?.getBoundingClientRect()
+      if (!r) return null
+      const x = r.x + r.width / 2
+      const y = r.y + r.height / 2
+      const hit = document.elementFromPoint(x, y)
+      return {
+        x,
+        y,
+        w: r.width,
+        h: r.height,
+        onTarget: !!hit && el.contains(hit),
+        hit: hit ? `${hit.tagName}.${hit.className}` : null
+      }
     }, sel)
-    if (!at) throw new Error(`nothing to click at ${sel}`)
-    await app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y, button: 'none' })
+    lastClick = { sel, ...at }
+    if (!at) await giveUp(`nothing to click at ${sel}`)
+    // The mouse lands on whatever is on top: a covered or zero-size target
+    // would swallow the click and surface later as a vague timeout.
+    if (!at.onTarget) await giveUp(`a click at ${sel} would hit ${at.hit}, not the target`)
+    await app.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: at.x,
+      y: at.y,
+      button: 'none'
+    })
     for (const type of ['mousePressed', 'mouseReleased']) {
-      await app.send('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, button: 'left', clickCount: 1 })
+      await app.send('Input.dispatchMouseEvent', {
+        type,
+        x: at.x,
+        y: at.y,
+        button: 'left',
+        clickCount: 1
+      })
     }
   }
   const rowChoice = (id) =>
@@ -207,9 +382,11 @@ await withKamp(async (app) => {
   const setRow = (id, side) =>
     app.call(
       (rid, s) => {
-        const b = [...(document.querySelector(`[data-row="${CSS.escape(rid)}"]`)?.querySelectorAll('.mb-toggle__btn') ?? [])].find(
-          (x) => x.textContent.trim() === s
-        )
+        const b = [
+          ...(document
+            .querySelector(`[data-row="${CSS.escape(rid)}"]`)
+            ?.querySelectorAll('.mb-toggle__btn') ?? [])
+        ].find((x) => x.textContent.trim() === s)
         if (!b) throw new Error(`no ${s} toggle on ${rid}`)
         b.click()
         return true
@@ -284,12 +461,24 @@ await withKamp(async (app) => {
     return true
   })()`)
   await app.call(() => {
-    ;[...document.querySelectorAll('.view-tabs__group--left button')].find((b) => b.textContent.trim() === 'Library')?.click()
+    ;[...document.querySelectorAll('.view-tabs__group--left button')]
+      .find((b) => b.textContent.trim() === 'Library')
+      ?.click()
     return true
   })
   const cardSel = '.view-pane--active .album-card'
-  if (!(await until(() => app.call((s, a) => [...document.querySelectorAll(s)].some((c) => c.textContent.includes(a)), cardSel, ALBUM), 30000))) {
-    throw new Error('the seeded album never showed in the Library')
+  if (
+    !(await until(
+      () =>
+        app.call(
+          (s, a) => [...document.querySelectorAll(s)].some((c) => c.textContent.includes(a)),
+          cardSel,
+          ALBUM
+        ),
+      30000
+    ))
+  ) {
+    await giveUp('the seeded album never showed in the Library')
   }
   await app.call(
     (s, a) => {
@@ -299,18 +488,30 @@ await withKamp(async (app) => {
     cardSel,
     ALBUM
   )
-  if (!(await until(() => app.call(() => [...document.querySelectorAll('.breadcrumb-edit-btn')].some((b) => b.textContent.includes('Edit tags')))))) {
-    throw new Error('the album page never showed Edit tags')
+  if (
+    !(await until(() =>
+      app.call(() =>
+        [...document.querySelectorAll('.breadcrumb-edit-btn')].some((b) =>
+          b.textContent.includes('Edit tags')
+        )
+      )
+    ))
+  ) {
+    await giveUp('the album page never showed Edit tags')
   }
   await app.call(() => {
-    ;[...document.querySelectorAll('.breadcrumb-edit-btn')].find((b) => b.textContent.includes('Edit tags')).click()
+    ;[...document.querySelectorAll('.breadcrumb-edit-btn')]
+      .find((b) => b.textContent.includes('Edit tags'))
+      .click()
     return true
   })
-  if (!(await app.waitForSelector(PILL, 'the MusicBrainz pill'))) throw new Error('no MusicBrainz pill in edit mode')
+  if (!(await app.waitForSelector(PILL, 'the MusicBrainz pill')))
+    await giveUp('no MusicBrainz pill in edit mode')
 
   const openDialog = async () => {
     await realClick(PILL)
-    if (!(await app.waitForSelector(MODAL, 'the MusicBrainz dialog', 20000))) throw new Error('the dialog never opened')
+    if (!(await app.waitForSelector(MODAL, 'the MusicBrainz dialog', 20000)))
+      await giveUp('the dialog never opened')
   }
 
   // ------------------------------------------------------------ 1-4: open, hold the release, hydrate
@@ -318,18 +519,24 @@ await withKamp(async (app) => {
   const heldOk = await until(() => stub.heldCount() === 1)
   const pre = {
     held: heldOk,
-    pageLocalDisabled: await app.call(() => document.querySelector('[data-scope="page"] .mb-bulk__btn')?.disabled ?? null),
-    tracksMbDisabled: await app.call(
-      () => [...document.querySelectorAll('[data-scope="tracks"] .mb-bulk__btn')].pop()?.disabled ?? null
+    pageLocalDisabled: await app.call(
+      () => document.querySelector('[data-scope="page"] .mb-bulk__btn')?.disabled ?? null
     ),
-    applyDisabled: await app.call(() => document.querySelector('.mb-modal__btn--accent')?.disabled ?? null),
+    tracksMbDisabled: await app.call(
+      () =>
+        [...document.querySelectorAll('[data-scope="tracks"] .mb-bulk__btn')].pop()?.disabled ??
+        null
+    ),
+    applyDisabled: await app.call(
+      () => document.querySelector('.mb-modal__btn--accent')?.disabled ?? null
+    ),
     count: await text('[data-scope="page"] .mb-bulk__count')
   }
   await focusDialog()
   await press('l')
   await stub.releaseHeld()
   const loaded = await until(hydrated, 20000)
-  if (!loaded) throw new Error('the release never hydrated')
+  if (!loaded) await giveUp('the release never hydrated')
   pre.after = await pressed('page')
 
   await step(STUB, async () => {
@@ -384,7 +591,10 @@ await withKamp(async (app) => {
     await bulkClick('tracks', 'All MusicBrainz')
     const t = await choices(TRACK_ROWS)
     const a = await choices(ALBUM_ROWS)
-    return { ok: all(t, 'MB') && all(a, 'Local'), detail: `tracks=${JSON.stringify(t)} album=${JSON.stringify(a)}` }
+    return {
+      ok: all(t, 'MB') && all(a, 'Local'),
+      detail: `tracks=${JSON.stringify(t)} album=${JSON.stringify(a)}`
+    }
   })
 
   // ------------------------------------------------------------ 8-11: filter, split, More, warning
@@ -399,11 +609,22 @@ await withKamp(async (app) => {
     }
     await app.call(() => (document.querySelector('.mb-filter__btn').click(), true))
     await sleep(150)
-    const off = { hidden: await text('.mb-filter__hidden'), t1: await exists(T1), t4: await exists(T4) }
+    const off = {
+      hidden: await text('.mb-filter__hidden'),
+      t1: await exists(T1),
+      t4: await exists(T4)
+    }
     await app.call(() => (document.querySelector('.mb-filter__btn').click(), true))
     await sleep(150)
     return {
-      ok: on.hidden === '2 tracks match, hidden' && !on.t1 && !on.t4 && on.unmatched && off.hidden === null && off.t1 && off.t4,
+      ok:
+        on.hidden === '2 tracks match, hidden' &&
+        !on.t1 &&
+        !on.t4 &&
+        on.unmatched &&
+        off.hidden === null &&
+        off.t1 &&
+        off.t4,
       detail: `on=${JSON.stringify(on)} off=${JSON.stringify(off)}`
     }
   })
@@ -412,11 +633,15 @@ await withKamp(async (app) => {
       const row = document.querySelector(s)
       return {
         local: row?.querySelector('.mb-cmp-row__local')?.textContent.trim() ?? null,
-        breakdown: [...(row?.querySelectorAll('.mb-cmp-row__breakdown li') ?? [])].map((li) => li.textContent.trim())
+        breakdown: [...(row?.querySelectorAll('.mb-cmp-row__breakdown li') ?? [])].map((li) =>
+          li.textContent.trim()
+        )
       }
     }, rowSel('album:release_date'))
     return {
-      ok: r.local === 'differs across tracks' && JSON.stringify(r.breakdown) === JSON.stringify(['2024: 4 tracks', '2023: 1 track']),
+      ok:
+        r.local === 'differs across tracks' &&
+        JSON.stringify(r.breakdown) === JSON.stringify(['2024: 4 tracks', '2023: 1 track']),
       detail: JSON.stringify(r)
     }
   })
@@ -424,16 +649,26 @@ await withKamp(async (app) => {
     const more = (section) =>
       app.call((s) => {
         const t = document.querySelector(`[data-more="${s}"] .mb-more__toggle`)
-        return { expanded: t?.getAttribute('aria-expanded'), count: t?.querySelector('.mb-more__count')?.textContent.trim() }
+        return {
+          expanded: t?.getAttribute('aria-expanded'),
+          count: t?.querySelector('.mb-more__count')?.textContent.trim()
+        }
       }, section)
     const tracks = await more('tracks')
     const albumMore = await more('album')
-    const shift = await app.call((s) => {
-      const r = document.querySelector(s)
-      return r
-        ? { loud: r.classList.contains('mb-cmp-row--loud'), flag: r.querySelector('.mb-cmp-row__flag')?.textContent.trim() ?? null, toggle: !!r.querySelector('.mb-toggle') }
-        : null
-    }, rowSel(`more:${id[4]}:disc`))
+    const shift = await app.call(
+      (s) => {
+        const r = document.querySelector(s)
+        return r
+          ? {
+              loud: r.classList.contains('mb-cmp-row--loud'),
+              flag: r.querySelector('.mb-cmp-row__flag')?.textContent.trim() ?? null,
+              toggle: !!r.querySelector('.mb-toggle')
+            }
+          : null
+      },
+      rowSel(`more:${id[4]}:disc`)
+    )
     const header = await text('[data-scope="page"] .mb-bulk__count')
     return {
       ok:
@@ -486,7 +721,7 @@ await withKamp(async (app) => {
   // ------------------------------------------------------------ 14: Apply with Enter, read back from the daemon
   await step(APPLY, async () => {
     await openDialog()
-    if (!(await until(hydrated, 20000))) throw new Error('the reopened dialog never hydrated')
+    if (!(await until(hydrated, 20000))) await giveUp('the reopened dialog never hydrated')
     await setRows(['album:release_date', T2], 'MB')
     await setRows(['album:label', T3, A3], 'Local')
     await focusDialog()
@@ -496,7 +731,11 @@ await withKamp(async (app) => {
     const byNum = () => Object.fromEntries(after.map((t) => [t.track_number, t]))
     const written = await until(async () => {
       after = (await app.api(`/api/v1/tracks?${q}`)).body ?? []
-      return after.length === 5 && byNum()[2]?.title === 'Renamed Two' && after.every((t) => t.release_date === '2024')
+      return (
+        after.length === 5 &&
+        byNum()[2]?.title === 'Renamed Two' &&
+        after.every((t) => t.release_date === '2024')
+      )
     }, 20000)
     const n = byNum()
     const was = Object.fromEntries(before.map((t) => [t.track_number, t]))
@@ -504,7 +743,8 @@ await withKamp(async (app) => {
     const artistKept = n[3]?.artist === was[3].artist
     const labelsKept = after.every((t) => t.label === was[t.track_number]?.label)
     const numbersKept =
-      JSON.stringify(after.map((t) => t.track_number).sort()) === '[1,2,3,4,5]' && after.every((t) => t.disc_number === was[t.track_number]?.disc_number)
+      JSON.stringify(after.map((t) => t.track_number).sort()) === '[1,2,3,4,5]' &&
+      after.every((t) => t.disc_number === was[t.track_number]?.disc_number)
     return {
       ok: closed && written && titlesKept && artistKept && labelsKept && numbersKept,
       detail: JSON.stringify({
@@ -514,7 +754,14 @@ await withKamp(async (app) => {
         artistKept,
         labelsKept,
         numbersKept,
-        tracks: after.map((t) => [t.disc_number, t.track_number, t.title, t.artist, t.release_date, t.label])
+        tracks: after.map((t) => [
+          t.disc_number,
+          t.track_number,
+          t.title,
+          t.artist,
+          t.release_date,
+          t.label
+        ])
       })
     }
   })
@@ -522,8 +769,10 @@ await withKamp(async (app) => {
   // ------------------------------------------------------------ 15: no key leaks to App (last: on a leak, ? and Q open things)
   await step(NO_LEAK, async () => {
     await openDialog()
-    if (!(await until(hydrated, 20000))) throw new Error('the reopened dialog never hydrated')
-    await app.evaluate('(globalThis.__kampWinKeys.length = 0, globalThis.__kampDocKeys.length = 0, true)')
+    if (!(await until(hydrated, 20000))) await giveUp('the reopened dialog never hydrated')
+    await app.evaluate(
+      '(globalThis.__kampWinKeys.length = 0, globalThis.__kampDocKeys.length = 0, true)'
+    )
     const sent = ['ArrowRight', ' ', 'q', 'c', '?', 'l']
     for (const k of sent) {
       await focusDialog()

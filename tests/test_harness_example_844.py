@@ -28,6 +28,21 @@ def test_check_names_are_the_drivers_fifteen_unique_checks() -> None:
         assert source.count(f"'{name}'") == 1, name
 
 
+def test_every_harness_wait_dumps_the_page_before_giving_up() -> None:
+    """CI run 51627265721 said only "the dialog never opened". A wait that
+    fails must name its cause: the pill's state, what the click hit, what the
+    stub saw and what the renderer logged."""
+    source = ex.DRIVER.read_text(encoding="utf-8")
+    bare = [
+        ln.strip()
+        for ln in source.splitlines()
+        if "throw new Error(" in ln and "await" in ln
+    ]
+    assert bare == [], "route a failed wait through giveUp(), which dumps state"
+    for evidence in ("stub.served", "elementFromPoint", "Log.entryAdded"):
+        assert evidence in source, evidence
+
+
 def test_expected_failures_are_pinned() -> None:
     assert ex.EXPECTED_FAILURES == {
         "branch": set(),

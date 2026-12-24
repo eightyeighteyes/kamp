@@ -142,6 +142,39 @@ def changed_fields(before: Mapping[str, Any], after: Mapping[str, Any]) -> set[s
     return {k for k, v in after.items() if k not in before or before[k] != v}
 
 
+def user_edits(
+    track_id: int, before: Mapping[str, Any], after: Mapping[str, Any]
+) -> dict[int, dict[str, TagSource]]:
+    """``user`` for each field of *after* the edit changes; {} for a no-op save."""
+    names = changed_fields(before, after)
+    return {track_id: {n: "user" for n in sorted(names)}} if names else {}
+
+
+def display_edits(
+    track_id: int,
+    before: Mapping[str, str | None],
+    after: Mapping[str, str | None],
+) -> dict[int, dict[str, TagSource]]:
+    """The record for a display-override edit, keyed by display column.
+
+    Setting an override is the user's value for its field. Clearing one
+    restores Bandcamp's value, which is ``import``. "" clears, as the
+    mutators treat it. A field whose override does not change records
+    nothing (the album endpoint always sends both of its fields).
+    """
+    out: dict[str, TagSource] = {}
+    for col, value in after.items():
+        new = value or None
+        if new != (before.get(col) or None):
+            out[DISPLAY_FIELDS[col]] = "user" if new else "import"
+    return {track_id: out} if out else {}
+
+
+def genre_key(text: str) -> tuple[str, ...]:
+    """A genre string ("; "-joined) as a comparable set: case and order aside."""
+    return tuple(sorted({g.strip().casefold() for g in text.split(";") if g.strip()}))
+
+
 def recheck_plan_fields(data: Mapping[str, Any]) -> list[tuple[str, str]]:
     """(rel path, tag field) for every change in a Re-check plan's JSON."""
     out: list[tuple[str, str]] = []

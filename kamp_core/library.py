@@ -5933,18 +5933,27 @@ class LibraryIndex:
         # Stream-preferred tracks carrying a stream source for this album — leaves
         # a downloaded copy's release_date (from its file tags) untouched, exactly
         # as the old file_path check did (KAMP-542).
-        self._conn.execute(
-            f"UPDATE tracks SET release_date = ?"
+        where = (
             f" WHERE {_eff_source('tracks')} = 'bandcamp'"
             "   AND EXISTS (SELECT 1 FROM track_sources s"
             "     WHERE s.track_id = tracks.id AND s.kind = 'stream'"
-            "       AND (s.uri LIKE ? OR s.uri LIKE ?))",
-            (
-                release_date,
-                f"bandcamp://{sale_item_id}/%",
-                f"bandcamp:\\{sale_item_id}\\%",
-            ),
+            "       AND (s.uri LIKE ? OR s.uri LIKE ?))"
         )
+        like = (f"bandcamp://{sale_item_id}/%", f"bandcamp:\\{sale_item_id}\\%")
+        # KAMP-840: the value becomes Bandcamp's, so the record says import,
+        # over user too. Not protecting a user's date from this backfill is
+        # the behaviour today; doing so is KAMP-839's call (follow-up).
+        changed = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT id FROM tracks" + where + " AND release_date != ?",
+                (*like, release_date),
+            )
+        ]
+        self._conn.execute(
+            "UPDATE tracks SET release_date = ?" + where, (release_date, *like)
+        )
+        self._record_tag_sources({tid: {"release_date": "import"} for tid in changed})
         self._conn.commit()
 
     def local_tracks_for_sale_item_id(self, sale_item_id: str) -> "list[Track]":
@@ -7124,53 +7133,92 @@ class LibraryIndex:
         """
         return
 
+    def display_overrides(
+        self, track_ids: "Iterable[int]"
+    ) -> dict[int, dict[str, str | None]]:
+        """The raw display_* columns of *track_ids* (KAMP-840).
+
+        A ``Track`` carries the effective value (override or canonical), so it
+        can't tell whether an override is set; an edit endpoint reads these to
+        decide whether a display edit changed anything.
+        """
+        cols = list(DISPLAY_FIELDS)
+        out: dict[int, dict[str, str | None]] = {}
+        for chunk in _chunks(list(track_ids)):
+            ph = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                f"SELECT id, {', '.join(cols)} FROM tracks WHERE id IN ({ph})",
+                chunk,
+            ):
+                out[r["id"]] = {c: r[c] for c in cols}
+        return out
+
     def update_track_display_title(
-        self, track_id: int, display_title: str | None
+        self,
+        track_id: int,
+        display_title: str | None,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> "Track | None":
         """Set (or clear) the display title override for a streaming track (KAMP-467).
 
         Passing None or an empty string clears the override and restores the
         Bandcamp canonical title.  Returns the updated Track, or None if the
-        track is not found.
+        track is not found. *tag_sources* (KAMP-840) lands in the same commit.
         """
         value = display_title or None  # normalise empty string → NULL
         self._conn.execute(
             "UPDATE tracks SET display_title = ? WHERE id = ?", (value, track_id)
         )
+        self._record_tag_sources(tag_sources or {})
         # Update FTS so the new display title is immediately searchable.
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
         return self.get_track_by_id(track_id)
 
     def update_track_display_artist(
-        self, track_id: int, display_artist: str | None
+        self,
+        track_id: int,
+        display_artist: str | None,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> "Track | None":
         """Set (or clear) the display artist override for a streaming track (KAMP-582).
 
         Sibling of update_track_display_title: passing None or an empty string
         clears the override and restores the Bandcamp canonical artist.
         Returns the updated Track, or None if the track is not found.
+        *tag_sources* (KAMP-840) lands in the same commit.
         """
         value = display_artist or None  # normalise empty string → NULL
         self._conn.execute(
             "UPDATE tracks SET display_artist = ? WHERE id = ?", (value, track_id)
         )
+        self._record_tag_sources(tag_sources or {})
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
         return self.get_track_by_id(track_id)
 
-    def update_track_artist(self, track_id: int, artist: str) -> "Track | None":
+    def update_track_artist(
+        self,
+        track_id: int,
+        artist: str,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
+    ) -> "Track | None":
         """Update a local track's canonical artist in the DB + FTS (KAMP-582).
 
         Tag-only edit: the file write happens separately (write_artist_to_file)
         and no rename occurs — artist is not part of the default path template.
         Returns the updated Track, or None if the track is not found.
+        *tag_sources* (KAMP-840) lands in the same commit.
         """
         cur = self._conn.execute(
             "UPDATE tracks SET artist = ? WHERE id = ?", (artist, track_id)
         )
         if cur.rowcount == 0:
             return None
+        self._record_tag_sources(tag_sources or {})
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
         # Magic playlists filter on track.artist — recompute and push.
@@ -7184,6 +7232,8 @@ class LibraryIndex:
         album: str,
         display_album: str | None,
         display_album_artist: str | None,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> "AlbumInfo | None":
         """Set (or clear) display overrides for a streaming album (KAMP-467).
 
@@ -7191,6 +7241,7 @@ class LibraryIndex:
         that _row_to_track and FTS both see effective values without needing a
         JOIN.  Passing None or empty string for a field clears that override.
         Returns the updated AlbumInfo, or None if the album is not found.
+        *tag_sources* (KAMP-840) lands in the same commit.
         """
         album_id = self._album_id(album_artist, album)
         if album_id is None:
@@ -7206,6 +7257,7 @@ class LibraryIndex:
             "UPDATE tracks SET display_album = ?, display_album_artist = ? WHERE album_id = ?",
             (d_album, d_artist, album_id),
         )
+        self._record_tag_sources(tag_sources or {})
         # Rebuild FTS for all affected tracks.
         track_ids = [
             r["id"]
@@ -9026,6 +9078,8 @@ class LibraryIndex:
         new_path: Path,
         new_title: str,
         new_mtime: float,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> None:
         """Update file_path and title for a track, preserving id and all stats.
 
@@ -9033,6 +9087,10 @@ class LibraryIndex:
         disk.  The row's primary stats (date_added, play_count, last_played,
         favorite, mb IDs) are intentionally unchanged. The track's file source
         uri is repointed alongside file_path (see _rename_file_source).
+
+        *tag_sources* (KAMP-840) is recorded in the same transaction. It
+        defaults to nothing because the scanner calls this too, for a file
+        moved outside Kamp, which is not a user edit.
         """
         # KAMP-552: resolve the track by its file source uri (old path) before that
         # source is repointed, then update by id. tracks.file_path is kept in sync
@@ -9044,6 +9102,7 @@ class LibraryIndex:
                 (new_title, tid),
             )
         self._rename_file_source(old_path, new_path, new_mtime)
+        self._record_tag_sources(tag_sources or {})
         self._rebuild_fts()
         self._conn.commit()
 
@@ -9080,8 +9139,13 @@ class LibraryIndex:
         new_album_artist: str,
         new_mtime: float,
         old_album_artist: str | None = None,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> None:
         """Update all tracks in the album in one transaction with a single FTS rebuild.
+
+        *tag_sources* (KAMP-840) is recorded in the same transaction. The
+        caller keys it by the tracks of *path_pairs*, the ones this updates.
 
         Used after a directory-level rename where all files move atomically and only
         the DB rows need to be re-pointed.  Stats columns are untouched.
@@ -9132,6 +9196,7 @@ class LibraryIndex:
                     "UPDATE albums SET album_artist = ?, album = ? WHERE id = ?",
                     (new_album_artist, new_album, album_id),
                 )
+            self._record_tag_sources(tag_sources or {})
             self._rebuild_fts()
             self._conn.commit()
         except Exception:
@@ -9717,8 +9782,13 @@ class LibraryIndex:
         album_artist: str,
         new_artist: str | None,
         mtime: float,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> None:
-        """Update a single track's path + album tags after a deferred album_retag drains."""
+        """Update a single track's path + album tags after a deferred album_retag drains.
+
+        *tag_sources* (KAMP-840) is recorded in the same transaction.
+        """
         self._conn.execute(
             "UPDATE tracks SET album=?, album_artist=? WHERE id=?",
             (album, album_artist, track_id),
@@ -9735,6 +9805,7 @@ class LibraryIndex:
                 "UPDATE tracks SET artist=? WHERE id=?",
                 (new_artist, track_id),
             )
+        self._record_tag_sources(tag_sources or {})
         # Rebuild FTS for the affected row.
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
@@ -10566,12 +10637,22 @@ class LibraryIndex:
         label: str | None = None,
         release_date: str | None = None,
         mb_release_id: str | None = None,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> list[Track]:
         """Write genre, label, release_date, and/or mb_release_id to every track in *album*.
 
         Returns the updated Track objects.  Only the provided (non-None) fields
         are changed; the others are left as-is in the database.
+
+        *tag_sources* (KAMP-840) is committed with the update. It may name
+        ``genre`` too: the album-meta endpoint writes genres through
+        ``apply_genres`` and this call follows it, so the record lands here
+        even when no scalar field changes. A user ``release_date`` here is
+        the marker KAMP-759 lacked for telling an edit from a synced date.
         """
+        # Recorded first so it shares a transaction with the UPDATE below; the
+        # early returns commit it on their own.
+        self._record_tag_sources(tag_sources or {})
         sets: list[str] = []
         params: list[object] = []
         if genre is not None:
@@ -10587,9 +10668,11 @@ class LibraryIndex:
             sets.append("mb_release_id = ?")
             params.append(mb_release_id)
         if not sets:
+            self._conn.commit()
             return self.tracks_for_album(album_artist, album)
         album_id = self._album_id(album_artist, album)
         if album_id is None:
+            self._conn.commit()
             return []
         params.append(album_id)
         self._conn.execute(
@@ -10652,16 +10735,22 @@ class LibraryIndex:
         self._conn.commit()
 
     def update_track_mb_recording_id(
-        self, track_id: int, mb_recording_id: str
+        self,
+        track_id: int,
+        mb_recording_id: str,
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
     ) -> Track | None:
         """Write mb_recording_id to a single track in the database.
 
         Returns the updated Track, or None if the track_id is not found.
+        *tag_sources* (KAMP-840) lands in the same commit.
         """
         self._conn.execute(
             "UPDATE tracks SET mb_recording_id = ? WHERE id = ?",
             (mb_recording_id, track_id),
         )
+        self._record_tag_sources(tag_sources or {})
         self._conn.commit()
         row = self._conn.execute(
             "SELECT * FROM tracks_with_stats WHERE id = ?", (track_id,)
@@ -13048,8 +13137,21 @@ class LibraryScanner:
             old = removed_by_mbid.get(track.mb_recording_id)
             if old is None:
                 continue
+            # KAMP-840: a file moved outside Kamp is an outside change, so a
+            # new title from it is import, and a user title keeps protection.
+            title_source = (
+                scanned_source(self._index.tag_sources(old.id)["title"], None)
+                if old.title != track.title
+                else None
+            )
             self._index.move_track(
-                old.file_path, track.file_path, track.title, track.file_mtime or 0.0
+                old.file_path,
+                track.file_path,
+                track.title,
+                track.file_mtime or 0.0,
+                tag_sources=(
+                    {old.id: {"title": title_source}} if title_source else None
+                ),
             )
             logger.info(
                 "Reconciled moved track by recording id: %s → %s",

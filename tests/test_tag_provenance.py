@@ -10,13 +10,50 @@ from kamp_core.tag_provenance import (
     TAG_FIELDS,
     TAG_SOURCES,
     changed_fields,
+    display_edits,
     from_display_field,
     from_patch_field,
+    genre_key,
     mb_may_overwrite,
     parse_source,
     recheck_plan_fields,
     scanned_source,
+    user_edits,
 )
+
+
+class TestUserEdits:
+    def test_records_user_for_changed_fields_only(self) -> None:
+        assert user_edits(7, {"title": "A", "artist": "B"}, {"title": "C"}) == {
+            7: {"title": "user"}
+        }
+
+    def test_a_no_op_save_records_nothing(self) -> None:
+        assert user_edits(7, {"title": "A"}, {"title": "A"}) == {}
+
+
+class TestDisplayEdits:
+    def test_setting_an_override_is_user(self) -> None:
+        assert display_edits(1, {"display_title": None}, {"display_title": "X"}) == {
+            1: {"title": "user"}
+        }
+
+    def test_clearing_an_override_is_import(self) -> None:
+        assert display_edits(1, {"display_album": "X"}, {"display_album": ""}) == {
+            1: {"album": "import"}
+        }
+
+    def test_an_unchanged_override_records_nothing(self) -> None:
+        before = {"display_album": "X", "display_album_artist": None}
+        after = {"display_album": "X", "display_album_artist": ""}
+        assert display_edits(1, before, after) == {}
+
+
+class TestGenreKey:
+    def test_case_order_and_spacing_do_not_count(self) -> None:
+        assert genre_key("Rock; jazz") == genre_key(" Jazz ;rock")
+        assert genre_key("Rock") != genre_key("Rock; Jazz")
+        assert genre_key("") == ()
 
 
 class TestMbMayOverwrite:

@@ -458,8 +458,33 @@ the query, as MusicBrainz's does, so the reference can match `disc-titles`.
 - `kamp_scan` comes from Kamp's index, which keeps no totals: those columns
   are empty there by design.
 - Not on Windows yet: the child e2e tests skip there.
-- Deferred: the release-score histogram for KAMP-76, and recording real
-  responses into the fixture.
+- Deferred: recording real responses into the fixture.
+
+### Release scores (KAMP-76)
+
+Kamp's tier-1 lookup scores each candidate release
+(`kamp_core/release_scoring.py`) and logs one `Release scoring: chose
+<mbid> score=… margin=… candidates=N` line per album. The child parses it
+into the outcome record, and `summary.json`/`summary.md` gain a
+`release_scores` section: score and runner-up-margin histograms, how many
+albums had a close runner-up or a single candidate, and each album's score.
+The section appears only when some real album was scored, so a run on a
+tree from before KAMP-76 writes the same summary as before.
+
+Hydrating up to five candidates per album instead of one changes Kamp's
+request footprint, so a cache filled before KAMP-76 misses on an offline
+run. The real distribution needs an online fill (a user step).
+
+`python -m scripts.harness.examples.kamp76_release_choice --controls`
+checks the choice end to end on four multi-edition albums from the
+committed catalogue (silent MP3s with the catalogue's lengths, no MBIDs),
+against the stand-in and a scratch cache, with nothing else reached. The
+branch must choose the expected edition of every album and score all four,
+and an offline rerun must give a byte-identical report. `main` must get
+three wrong and score none. A `FORMAT_WEIGHT = 0.0` mutant must get only
+the digital/CD/vinyl album wrong, and a reversed-date mutant must get that
+album and the no-format/no-lengths one wrong. `tests/test_harness_example_76.py`
+pins the mutants and expectations.
 
 ### Measuring a tag transform: `--states original,transform` (KAMP-835)
 

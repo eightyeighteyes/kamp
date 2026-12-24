@@ -440,3 +440,99 @@ class TestDateBackfill:
             assert status_of(reopened, rid) == cr.OPEN
         finally:
             reopened.close()
+
+
+class TestProposalCheck:
+    """One test per refusal code: the code and its words (the AC)."""
+
+    def _assert(self, check: cr.ProposalCheck, code: str) -> None:
+        assert not check.ok
+        assert check.code == code
+        assert check.message == cr.REFUSAL_TEXT[code]
+
+    def test_an_unchanged_open_proposal_passes(self, setup: Setup) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        assert index.check_proposal(rid) == cr.PROPOSAL_OK
+        assert status_of(index, rid) == cr.OPEN
+
+    @pytest.mark.parametrize("how", ["dismissed", "resolved"])
+    def test_a_proposal_not_waiting_is_refused(self, setup: Setup, how: str) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        if how == "dismissed":
+            index.dismiss_review(rid)
+        else:
+            assert index.resolve_review(rid).ok
+        self._assert(index.check_proposal(rid), cr.REVIEW_NOT_OPEN)
+        self._assert(index.resolve_review(rid), cr.REVIEW_NOT_OPEN)
+
+    def test_a_stale_proposal_is_refused(self, setup: Setup) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        index.update_track_artist(ids[0], "Someone")
+        self._assert(index.check_proposal(rid), cr.REVIEW_STALE)
+        self._assert(index.resolve_review(rid), cr.REVIEW_STALE)
+
+    def test_a_proposal_missing_tracks_is_refused(self, setup: Setup) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        index.remove_track(paths[0])
+        self._assert(index.check_proposal(rid), cr.TRACKS_MISSING)
+
+    @pytest.mark.parametrize("how", ["touched", "deleted"])
+    def test_files_changed_since_the_scan_are_refused(
+        self, setup: Setup, how: str
+    ) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        if how == "touched":
+            bump(paths[1])  # a write the scanner has not seen yet
+        else:
+            paths[1].unlink()
+        self._assert(index.check_proposal(rid), cr.FILES_CHANGED)
+        assert status_of(index, rid) == cr.OPEN
+
+    def test_tags_changed_without_a_hook_are_refused_and_persisted(
+        self, setup: Setup
+    ) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        index._conn.execute("UPDATE tracks SET album = 'Raw' WHERE id = ?", (ids[0],))
+        index._conn.commit()
+        self._assert(index.check_proposal(rid), cr.TAGS_CHANGED)
+        assert status_of(index, rid) == cr.STALE
+
+    def test_a_grown_album_is_refused(self, setup: Setup) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        album_id = index._album_ids_of(ids)[ids[0]]
+        index._conn.execute(
+            "INSERT INTO tracks (title, artist, album_artist, album, album_id)"
+            " VALUES ('Bonus', 'Artist', 'Artist', 'Album', ?)",
+            (album_id,),
+        )
+        index._conn.commit()
+        self._assert(index.check_proposal(rid), cr.REVIEW_STALE)
+
+    def test_accept_rechecks_inside_its_own_transaction(self, setup: Setup) -> None:
+        # Review F9: the check is enforced where the proposal is used. A
+        # change between a passing check and the accept is refused.
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        assert index.check_proposal(rid).ok
+        index._conn.execute("UPDATE tracks SET title = 'Raced' WHERE id = ?", (ids[1],))
+        index._conn.commit()
+        self._assert(index.resolve_review(rid), cr.TAGS_CHANGED)
+        review = index.get_review(rid)
+        assert review is not None
+        assert (review.status, review.resolution) == (cr.STALE, None)
+
+    def test_accept_resolves_an_unchanged_proposal(self, setup: Setup) -> None:
+        index, root, paths, ids = setup
+        rid = save(index, ids)
+        assert index.resolve_review(rid).ok
+        review = index.get_review(rid)
+        assert review is not None
+        assert (review.status, review.resolution) == (cr.RESOLVED, cr.ACCEPTED)
+        assert index.active_review_for_tracks(ids) is None

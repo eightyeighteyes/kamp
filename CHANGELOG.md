@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.30.0](https://github.com/eightyeighteyes/kamp/compare/v1.29.2...v1.30.0) (2026-12-24)
+
+
+### Features
+
+* **KAMP-76:** choose the MusicBrainz release by evidence ([#946](https://github.com/eightyeighteyes/kamp/issues/946)) ([db53ee1](https://github.com/eightyeighteyes/kamp/commit/db53ee1c12a9d20af9e71085f375896d169f3f80))
+* **KAMP-838:** re-check tags on albums already in the library ([#941](https://github.com/eightyeighteyes/kamp/issues/941)) ([594a4e2](https://github.com/eightyeighteyes/kamp/commit/594a4e2537b76922d604881457c4c3d3b7b011dc))
+* **KAMP-839:** per-album evidence model: fix, fix-and-flag, or hold ([#948](https://github.com/eightyeighteyes/kamp/issues/948)) ([eb52b29](https://github.com/eightyeighteyes/kamp/commit/eb52b29afb56d301ee0a26fea1a29b3f26cbe10e))
+* **KAMP-840:** record where each tag came from ([#947](https://github.com/eightyeighteyes/kamp/issues/947)) ([805fb43](https://github.com/eightyeighteyes/kamp/commit/805fb438debf97acd17c9013a9b4b2a02346321a))
+* **KAMP-841:** store flagged albums by their tracks, not their names ([#949](https://github.com/eightyeighteyes/kamp/issues/949)) ([20c82dd](https://github.com/eightyeighteyes/kamp/commit/20c82ddaf7bf79ba341dd4bb9c552d3e9f925b88))
+* **KAMP-844:** bulk choice, differences-only and more fields in the MusicBrainz dialog ([#954](https://github.com/eightyeighteyes/kamp/issues/954)) ([947d4d1](https://github.com/eightyeighteyes/kamp/commit/947d4d15532a659cb23cbb678d3f9f61340699dd))
+
+
+### Bug Fixes
+
+* **KAMP-789:** tag writers never create files; upsert_many takes the write lock first ([#934](https://github.com/eightyeighteyes/kamp/issues/934)) ([b10af85](https://github.com/eightyeighteyes/kamp/commit/b10af85e22a37bb73fcf06ac75b128129950ccd7))
+* **KAMP-798:** do not index a blank track when a tag read fails ([#933](https://github.com/eightyeighteyes/kamp/issues/933)) ([45d9e25](https://github.com/eightyeighteyes/kamp/commit/45d9e2578c0245f310f8126642b72f7dc35c2586))
+* **KAMP-836:** repair album tags locally on import, before MusicBrainz ([#937](https://github.com/eightyeighteyes/kamp/issues/937)) ([3c77b78](https://github.com/eightyeighteyes/kamp/commit/3c77b789d78dabd293c78662aa8f26cf750fc317))
+* **KAMP-837:** keep disc numbers, per-disc totals and original date through the live pipeline ([#939](https://github.com/eightyeighteyes/kamp/issues/939)) ([dfbdc00](https://github.com/eightyeighteyes/kamp/commit/dfbdc00a7bdfaccfe2abcc774cd4f27ff0b285db))
+* **KAMP-838:** let Re-check previews run side by side ([#943](https://github.com/eightyeighteyes/kamp/issues/943)) ([e3bfa95](https://github.com/eightyeighteyes/kamp/commit/e3bfa95b7b4eb6f6a03e23b01927e9588cfa8f4a))
+* **KAMP-838:** remove the empty album a tag merge leaves behind ([#940](https://github.com/eightyeighteyes/kamp/issues/940)) ([9b8b274](https://github.com/eightyeighteyes/kamp/commit/9b8b274807e52cae5f7e01d4fdb8f701ff489561))
+
+
+### Documentation
+
+* **KAMP-803:** final sprint 1462 recap ([#945](https://github.com/eightyeighteyes/kamp/issues/945)) ([b4ff4e8](https://github.com/eightyeighteyes/kamp/commit/b4ff4e8b02758faa92699c288d2cd6ee0351e8b8))
+* **KAMP-803:** keep sprint recaps in docs/sprints ([#944](https://github.com/eightyeighteyes/kamp/issues/944)) ([b09fb85](https://github.com/eightyeighteyes/kamp/commit/b09fb8502b0dfd68b55ca35f659a05e473493a64))
+* **KAMP-803:** sprint 1463 recap ([#955](https://github.com/eightyeighteyes/kamp/issues/955)) ([dee29b7](https://github.com/eightyeighteyes/kamp/commit/dee29b76ec39dfa58963a100ee2e2e9982fdd087))
+* **KAMP-829:** Windows CI is slow from SQLite fsync per test, not a few slow tests ([#931](https://github.com/eightyeighteyes/kamp/issues/931)) ([de6bcc7](https://github.com/eightyeighteyes/kamp/commit/de6bcc7fb6c74668725f3239f930ad6131c3b800))
+
 ## [1.29.2](https://github.com/eightyeighteyes/kamp/compare/v1.29.1...v1.29.2) (2026-12-13)
 
 

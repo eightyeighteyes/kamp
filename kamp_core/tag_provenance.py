@@ -175,6 +175,22 @@ def genre_key(text: str) -> tuple[str, ...]:
     return tuple(sorted({g.strip().casefold() for g in text.split(";") if g.strip()}))
 
 
+def recheck_written(result: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """(rel path, tag field) Re-check's apply result says it wrote.
+
+    Empty unless the unit was applied: a stale or skipped unit wrote
+    nothing, whatever its plan listed.
+    """
+    if result.get("status") != "applied":
+        return set()
+    return {
+        (str(w["path"]), name)
+        for w in result.get("written", [])
+        for name in (from_patch_field(str(f)) for f in w.get("fields", []))
+        if name is not None
+    }
+
+
 def recheck_plan_fields(data: Mapping[str, Any]) -> list[tuple[str, str]]:
     """(rel path, tag field) for every change in a Re-check plan's JSON."""
     out: list[tuple[str, str]] = []

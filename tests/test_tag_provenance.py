@@ -17,9 +17,30 @@ from kamp_core.tag_provenance import (
     mb_may_overwrite,
     parse_source,
     recheck_plan_fields,
+    recheck_written,
     scanned_source,
     user_edits,
 )
+
+
+class TestRecheckWritten:
+    def test_maps_the_written_patch_fields(self) -> None:
+        result = {
+            "status": "applied",
+            "written": [
+                {"path": "01.mp3", "fields": ["date", "track_total"]},
+                {"path": "02.mp3", "fields": ["album"]},
+            ],
+        }
+        assert recheck_written(result) == {
+            ("01.mp3", "release_date"),
+            ("02.mp3", "album"),
+        }
+
+    def test_a_unit_that_was_not_applied_wrote_nothing(self) -> None:
+        stale = {"status": "stale", "written": [{"path": "a", "fields": ["album"]}]}
+        assert recheck_written(stale) == set()
+        assert recheck_written({}) == set()
 
 
 class TestUserEdits:

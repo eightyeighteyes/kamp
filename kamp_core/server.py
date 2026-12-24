@@ -73,6 +73,7 @@ from kamp_core.tag_provenance import (
     TagSource,
     display_edits,
     genre_key,
+    recheck_written,
     user_edits,
 )
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
@@ -2649,6 +2650,21 @@ def create_app(
             LibraryScanner(index).scan(lib_path)
         _notify_library_changed()
 
+    def _leave_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
+        # Bookkeeping must never stop a repair: a lost row reads as import.
+        try:
+            index.add_pending_tag_sources(
+                (root / rel, name, "heuristic") for rel, name in pairs
+            )
+        except Exception:
+            logger.warning("Recording Re-check tag sources failed", exc_info=True)
+
+    def _drop_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
+        try:
+            index.discard_pending_tag_sources((root / rel, name) for rel, name in pairs)
+        except Exception:
+            logger.warning("Dropping Re-check tag sources failed", exc_info=True)
+
     @app.post("/api/v1/albums/recheck/preview")
     def recheck_preview(album_artist: str, album: str) -> dict[str, Any]:
         """What Re-check would change on this album's files. Writes nothing."""
@@ -2664,8 +2680,15 @@ def create_app(
         """
         if not _recheck_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Re-check is already running")
+        left: list[tuple[str, str]] = []
         try:
             unit = _recheck_unit(req.album_artist, req.album)
+            # KAMP-840: the apply re-plans in a child process, so which fields
+            # it will write is only known after. Leave heuristic for every
+            # field Re-check can write, before the write (a scan may land
+            # mid-apply), then drop what it did not write.
+            left = [(rel, name) for rel in unit.files for name in RECHECK_FIELDS]
+            _leave_recheck_sources(Path(unit.root), left)
             before = getattr(app.state, "before_tags_rewrite", None)
             if before is not None:
                 try:
@@ -2675,8 +2698,16 @@ def create_app(
             result = _recheck_run(
                 "apply", unit, token=req.token, locked=_recheck_locked_paths()
             )
+        except BaseException:
+            if left:
+                _drop_recheck_sources(Path(unit.root), left)
+            raise
         finally:
             _recheck_lock.release()
+        written = recheck_written(result)
+        _drop_recheck_sources(
+            Path(unit.root), [pair for pair in left if pair not in written]
+        )
         if result.get("status") == "stale":
             raise HTTPException(
                 status_code=409, detail="Files changed since the preview"

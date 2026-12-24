@@ -41,6 +41,7 @@ from kamp_core.recheck import (
     to_json,
     unit_for_album,
 )
+from kamp_core.tag_provenance import recheck_plan_fields, recheck_written
 
 DEFAULT_DAEMON_URL = "http://127.0.0.1:47483"
 APPLY_PATH = "/api/v1/albums/recheck/apply"
@@ -297,7 +298,7 @@ def _apply_all(
                 via_daemon = False
                 print("Kamp is not running: writing here, then scanning.", file=out)
         if result is None:
-            result = to_json(apply_unit(unit, expected_token=data["token"]))
+            result = _apply_here(index, unit, data)
         failures += _report(out, unit, result)
         entries = _journal_entries(result)
         if entries:
@@ -311,6 +312,38 @@ def _apply_all(
         scan(library_path)
         print("Library scanned.", file=out)
     return 1 if failures else 0
+
+
+def _apply_here(index: Any, unit: RecheckUnit, data: dict[str, Any]) -> dict[str, Any]:
+    """Write one unit in this process, recording its fields as heuristic.
+
+    KAMP-840: the plan in *data* names exactly what the apply will write, so
+    those rows are left before the write (for the scan that follows) and the
+    ones the apply did not write (stale, locked, failed) are dropped after.
+    Recording never stops the repair: a lost row reads as import.
+    """
+    root = Path(unit.root)
+    planned = recheck_plan_fields(data)
+    try:
+        index.add_pending_tag_sources(
+            (root / rel, name, "heuristic") for rel, name in planned
+        )
+    except Exception:  # noqa: BLE001
+        planned = []
+    result: dict[str, Any] | None = None
+    try:
+        result = to_json(apply_unit(unit, expected_token=data["token"]))
+        return result
+    finally:
+        written = recheck_written(result or {})
+        try:
+            index.discard_pending_tag_sources(
+                (root / rel, name)
+                for rel, name in planned
+                if (rel, name) not in written
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _report(out: TextIO, unit: RecheckUnit, result: dict[str, Any]) -> int:

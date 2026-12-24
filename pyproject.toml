@@ -107,6 +107,13 @@ module = ["musicbrainzngs", "musicbrainzngs.mbxml"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
+# KAMP-854: the tag-compare harness's beets child and probe plugin import
+# beets inside the user's isolated beets venv. beets is not a Kamp
+# dependency and is never installed here, so mypy cannot see it.
+module = ["beets", "beets.*", "beetsplug", "beetsplug.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 # __main__ uses mutagen for _write_test_mp3 and subclasses rumps.App in _cmd_test_notify;
 # setproctitle ships no stubs so import-not-found is suppressed here as well
 module = ["kamp_daemon.__main__"]

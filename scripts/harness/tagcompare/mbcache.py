@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import IO, Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from .._site.sitecustomize import is_loopback_host
+from ..netguard import is_loopback_host
 
 #: The real service, used only when the user runs online without --upstream.
 MUSICBRAINZ_URL = "https://musicbrainz.org"
@@ -47,10 +47,19 @@ MUSICBRAINZ_URL = "https://musicbrainz.org"
 MIN_INTERVAL = 1.1
 
 #: Upstream attempts per miss before it counts as a failure.
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 4
+
+#: Seconds before the first retry after a 5xx, doubling each time (2, 4, 8).
+#: MusicBrainz sheds load with 503s; retrying at the normal pace just meets
+#: the same limit again (KAMP-854's full run lost 928 lookups that way).
+RETRY_BACKOFF = 2.0
 
 #: Statuses that are answers, so they are cached.
 _CACHED_STATUSES = (200, 404)
+
+#: serve_forever's poll: shutdown() waits up to one interval, and the
+#: default 0.5 s per server added seconds to every harness test (KAMP-854).
+_POLL = {"poll_interval": 0.05}
 
 
 class CacheLocked(RuntimeError):
@@ -70,6 +79,9 @@ class CacheStats:
     misses: int = 0
     upstream_calls: int = 0
     upstream_failures: int = 0
+    #: ``"<status> <key>"`` for the first few failures: a bare count can't
+    #: tell MusicBrainz rate limiting (503) from an outage or a timeout (502).
+    failure_samples: list[str] = field(default_factory=list)
     offline_misses: list[str] = field(default_factory=list)
 
 
@@ -152,6 +164,7 @@ class MusicBrainzCache:
         self._sleep = sleep
         self._last_upstream: float | None = None
         self._lock = threading.Lock()  # one upstream request at a time
+        self._failed: dict[str, tuple[int, str, bytes]] = {}
         self._stats_lock = threading.Lock()
         self._dir_lock = _DirLock(cache_dir)
         # No proxies: a loopback stand-in must not be routed through the
@@ -257,23 +270,64 @@ class MusicBrainzCache:
             cached = self._load(key)  # another thread may have fetched it
             if cached is not None:
                 return cached
-            for _ in range(self.max_attempts):
+            # A 503 means slow down: a key that already failed this run is
+            # answered from memory, so a client's own retries (beets makes
+            # six) never cost MusicBrainz another round of attempts.
+            if key in self._failed:
+                return self._failed[key]
+            for attempt in range(self.max_attempts):
+                if attempt:
+                    self._sleep(RETRY_BACKOFF * 2 ** (attempt - 1))
                 status, ctype, body = self._fetch(key)
                 if status < 500:
                     break
             if status in _CACHED_STATUSES:
                 self._store(key, status, ctype, body)
             elif status >= 500:
+                self._failed[key] = (status, ctype, body)
                 self._bump("upstream_failures")
+                with self._stats_lock:
+                    if len(self.stats.failure_samples) < 20:
+                        self.stats.failure_samples.append(f"{status} {key}")
             return status, ctype, body
 
 
+@dataclass(frozen=True)
+class CacheRequest:
+    """One request a client made to the cache server (KAMP-854)."""
+
+    path: str
+    user_agent: str
+    #: The status the client got, and when it asked (wall clock, to line up
+    #: with the beets probe's records): which album a failure belongs to.
+    status: int = 0
+    at: float = 0.0
+
+    @property
+    def fmt(self) -> str:
+        """The ``fmt`` argument: ``json`` for beets, "" for musicbrainzngs."""
+        return dict(parse_qsl(urlsplit(self.path).query)).get("fmt", "")
+
+
 class CacheServer:
-    """:class:`MusicBrainzCache` behind a loopback HTTP server."""
+    """:class:`MusicBrainzCache` behind a loopback HTTP server.
+
+    ``requests`` logs every request, hit or miss, with the client's
+    User-Agent (which never goes upstream). ``CacheStats`` is run-wide and
+    only one cache can hold a directory, so a stage that must prove what
+    *it* asked for (a beets pass) takes ``len(requests)`` before it starts
+    and reads :meth:`requests_since` after.
+    """
 
     def __init__(self, cache: MusicBrainzCache) -> None:
         self.cache = cache
+        self.requests: list[CacheRequest] = []
+        self._log_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
+
+    def requests_since(self, mark: int) -> list[CacheRequest]:
+        with self._log_lock:
+            return list(self.requests[mark:])
 
     @property
     def port(self) -> int:
@@ -282,13 +336,24 @@ class CacheServer:
 
     def __enter__(self) -> "CacheServer":
         cache = self.cache
+        outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - http.server API
+                at = time.time()
                 if not self.path.startswith("/ws/2/"):
                     status, ctype, body = 400, "text/plain", b"not a /ws/2 path"
                 else:
                     status, ctype, body = cache.get(self.path)
+                with outer._log_lock:
+                    outer.requests.append(
+                        CacheRequest(
+                            self.path,
+                            self.headers.get("User-Agent", ""),
+                            status=status,
+                            at=at,
+                        )
+                    )
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
@@ -299,7 +364,9 @@ class CacheServer:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:

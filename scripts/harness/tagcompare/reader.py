@@ -30,6 +30,7 @@ __all__ = [
     "read_tags",
     "write_fake_mp3",
     "write_mp3_tags",
+    "write_silent_mp3",
 ]
 
 
@@ -57,6 +58,41 @@ def write_fake_mp3(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"\xff\xfb" * 64)
     id3.ID3().save(str(path))
+
+
+#: MPEG-1 Layer III, 32 kbit/s, 44.1 kHz, mono: the smallest common CBR.
+_SILENT_BITRATE = 32000
+_SILENT_RATE = 44100
+_SAMPLES_PER_FRAME = 1152
+
+
+def write_silent_mp3(path: Path, length_ms: int) -> None:
+    """A real CBR MP3 of silence, *length_ms* long (to one 26 ms frame).
+
+    For beets (KAMP-854): it reads through mediafile, which uses
+    ``mutagen.File`` and refuses :func:`write_fake_mp3`'s missing MPEG
+    stream, and its matcher compares track lengths. Pure Python, no encoder:
+    every frame is a header plus zeroed side info and data (silence), with
+    the padding bit spread the way an encoder spreads it, so the average
+    frame size gives mutagen's CBR length estimate the exact duration.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = max(1, round(length_ms * _SILENT_RATE / (1000 * _SAMPLES_PER_FRAME)))
+    numerator = 144 * _SILENT_BITRATE  # bytes per frame * sample rate
+    base, step = divmod(numerator, _SILENT_RATE)
+    out = bytearray()
+    rest = 0
+    for _ in range(frames):
+        rest += step
+        pad = 0
+        if rest >= _SILENT_RATE:
+            rest -= _SILENT_RATE
+            pad = 1
+        # FF FB: sync, MPEG-1, Layer III, no CRC. 0x10: bitrate index 1
+        # (32 kbit/s), 44.1 kHz, padding bit. 0xC0: mono.
+        header = bytes((0xFF, 0xFB, 0x10 | (pad << 1), 0xC0))
+        out += header + bytes(base + pad - len(header))
+    path.write_bytes(bytes(out))
 
 
 def write_mp3_tags(path: Path, tags: TrackTags, drop: Sequence[str] = ()) -> None:

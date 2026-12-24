@@ -15,6 +15,10 @@ and Kamp make:
 Matching is a deliberately small exact-title match on normalised text; it is
 a test double, not a search engine. Anything else answers 400.
 
+With ``fmt=json`` (KAMP-854: beets >= 2.6 has its own JSON client and sends
+it on every request) the release lookup and the release search answer
+MusicBrainz's JSON shape instead; see :func:`_release_obj`.
+
 :class:`ProbeListener` is the other stand-in: a loopback port that answers
 HTTP 200 and counts connections. The Kamp child's refusal self-test aims at
 it, never at 47483, where the user's real Kamp listens.
@@ -45,6 +49,9 @@ _NS = (
 
 
 _DISC_SUFFIX = re.compile(r" (?:disc|disk|cd) ?\d{1,2}$")
+
+#: serve_forever's poll: shutdown() waits up to one interval (mbcache._POLL).
+_POLL = {"poll_interval": 0.05}
 
 
 def _norm(value: str) -> str:
@@ -78,7 +85,12 @@ class Catalogue:
             return None
         return _doc(_release(rel, full=True, score=None))
 
-    def search_releases_xml(self, query: str) -> bytes:
+    def _release_hits(self, query: str) -> list[tuple[int, str]]:
+        """``(score, mbid)`` for a ``release:(..) artist:(..)`` query.
+
+        Other terms (beets' ``arid:`` for Various Artists, ``catno:``...)
+        are ignored: an exact title match is the whole search.
+        """
         terms = _lucene_terms(query)
         want_title = _norm(terms.get("release", ""))
         want_artist = _norm(terms.get("artist", ""))
@@ -93,6 +105,10 @@ class Catalogue:
             score = 100 if not want_artist or credit == want_artist else 80
             hits.append((score, mbid))
         hits.sort(key=lambda h: (-h[0], h[1]))
+        return hits
+
+    def search_releases_xml(self, query: str) -> bytes:
+        hits = self._release_hits(query)
         body = "".join(_release(self.releases[m], full=False, score=s) for s, m in hits)
         return _doc(
             f'<release-list count="{len(hits)}" offset="0">{body}</release-list>'
@@ -126,6 +142,151 @@ class Catalogue:
         return _doc(
             f'<recording-list count="{len(recordings)}" offset="0">{body}</recording-list>'
         )
+
+    # ------------------------------------------------------- JSON (KAMP-854)
+
+    def release_json(self, mbid: str) -> bytes | None:
+        rel = self.releases.get(mbid)
+        if rel is None:
+            return None
+        return _json(_release_obj(rel, full=True))
+
+    def search_releases_json(self, query: str, limit: int = 25) -> bytes:
+        hits = self._release_hits(query)[:limit]
+        releases = [
+            {**_release_obj(self.releases[m], full=False), "score": s} for s, m in hits
+        ]
+        return _json(
+            {
+                # Fixed, so a cached body is the same on every run.
+                "created": "2000-01-01T00:00:00.000Z",
+                "count": len(hits),
+                "offset": 0,
+                "releases": releases,
+            }
+        )
+
+
+def _json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True).encode("utf-8")
+
+
+def _credit_obj(credit: list[Mapping[str, str]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": c["name"],
+            "joinphrase": c.get("joinphrase", ""),
+            "artist": {
+                "id": c["artist_id"],
+                "name": c["name"],
+                "sort-name": c.get("sort_name", c["name"]),
+                "disambiguation": "",
+                "aliases": [],
+            },
+        }
+        for c in credit
+    ]
+
+
+def _release_obj(rel: Mapping[str, Any], *, full: bool) -> dict[str, Any]:
+    """A release as MusicBrainz's own ``fmt=json`` shape (dashed keys).
+
+    Written from beets 2.15.0's public source (``beetsplug/musicbrainz.py``
+    reads the release, ``beetsplug/_utils/musicbrainz.py`` turns dashes into
+    underscores and groups ``relations``): every key beets reads with
+    ``[]`` is present, with MusicBrainz's empty value where the catalogue
+    has nothing. Only the local e2e proves beets accepts it; re-check on a
+    beets bump (tests/test_harness_tagcompare_beets_standin.py).
+    """
+    rg = rel["release_group"]
+    credit = _credit_obj(rel["artist_credit"])
+    media: list[dict[str, Any]] = []
+    for m in rel["media"]:
+        tracks = m["tracks"]
+        medium: dict[str, Any] = {
+            "position": int(m["position"]),
+            "title": m.get("title", ""),
+            "format": m.get("format") or None,
+            "track-count": len(tracks),
+            "track-offset": 0,
+        }
+        if full:
+            medium["tracks"] = [
+                _track_obj(t, i, credit) for i, t in enumerate(tracks, start=1)
+            ]
+        media.append(medium)
+    country = rel.get("country", "")
+    date = rel.get("date", "")
+    return {
+        "id": rel["id"],
+        "title": rel["title"],
+        "status": rel.get("status") or None,
+        "disambiguation": "",
+        "asin": None,
+        "barcode": None,
+        "country": country or None,
+        "date": date,
+        "quality": "normal",
+        "packaging": None,
+        "text-representation": {"language": None, "script": None},
+        "artist-credit": credit,
+        "release-group": {
+            "id": rg["id"],
+            "title": rel["title"],
+            "primary-type": rg.get("primary_type") or None,
+            "secondary-types": [],
+            "first-release-date": rg.get("first_release_date", ""),
+            "disambiguation": "",
+            "aliases": [],
+            "genres": [],
+            "tags": [],
+        },
+        "media": media,
+        "track-count": sum(len(m["tracks"]) for m in rel["media"]),
+        "release-events": (
+            [
+                {
+                    "date": date,
+                    "area": {"name": country, "iso-3166-1-codes": [country]},
+                }
+            ]
+            if country
+            else []
+        ),
+        "label-info": [],
+        "aliases": [],
+        "genres": [],
+        "tags": [],
+        "relations": [],
+    }
+
+
+def _track_obj(
+    t: Mapping[str, Any], position: int, release_credit: list[dict[str, Any]]
+) -> dict[str, Any]:
+    credit = (
+        _credit_obj(t["artist_credit"]) if t.get("artist_credit") else release_credit
+    )
+    length = int(t["length"])
+    return {
+        "id": t["recording_id"] + "-t",
+        "number": str(t["number"]),
+        "position": position,
+        "title": t["title"],
+        "length": length,
+        "artist-credit": credit,
+        "recording": {
+            "id": t["recording_id"],
+            "title": t["title"],
+            "length": length,
+            "disambiguation": "",
+            "video": False,
+            "artist-credit": credit,
+            "aliases": [],
+            "isrcs": [],
+            "relations": [],
+        },
+    }
 
 
 def _doc(inner: str) -> bytes:
@@ -260,12 +421,24 @@ class StandInMusicBrainz:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def respond(self, path: str) -> tuple[int, bytes]:
+    def respond(self, path: str) -> tuple[int, bytes, str]:
+        """``(status, body, content type)`` for a request path.
+
+        ``fmt=json`` (beets' client, KAMP-854) answers release lookups and
+        release searches as MusicBrainz JSON; everything else is XML.
+        """
+        args = parse_qs(urlsplit(path).query)
+        if args.get("fmt", [""])[0] == "json":
+            return self._respond_json(path, args)
+        status, body = self._respond_xml(path, args)
+        return status, body, "application/xml; charset=UTF-8"
+
+    def _respond_xml(self, path: str, args: dict[str, list[str]]) -> tuple[int, bytes]:
         for prefix, status in self.force_status.items():
             if path.startswith(prefix):
                 return status, b"<error><text>forced</text></error>"
         parts = urlsplit(path)
-        query = parse_qs(parts.query).get("query", [""])[0]
+        query = args.get("query", [""])[0]
         if parts.path.rstrip("/") == "/ws/2/release" and query:
             return 200, self.catalogue.search_releases_xml(query)
         if parts.path.rstrip("/") == "/ws/2/recording" and query:
@@ -278,6 +451,26 @@ class StandInMusicBrainz:
             return 200, body
         return 400, b"<error><text>unsupported by the stand-in</text></error>"
 
+    def _respond_json(
+        self, path: str, args: dict[str, list[str]]
+    ) -> tuple[int, bytes, str]:
+        ctype = "application/json; charset=UTF-8"
+        for prefix, status in self.force_status.items():
+            if path.startswith(prefix):
+                return status, _json({"error": "forced"}), ctype
+        parts = urlsplit(path)
+        query = args.get("query", [""])[0]
+        if parts.path.rstrip("/") == "/ws/2/release" and query:
+            limit = int(args.get("limit", ["25"])[0] or 25)
+            return 200, self.catalogue.search_releases_json(query, limit), ctype
+        m = re.fullmatch(r"/ws/2/release/([0-9a-f-]{36})", parts.path)
+        if m:
+            body = self.catalogue.release_json(m.group(1))
+            if body is None:
+                return 404, _json({"error": "Not Found"}), ctype
+            return 200, body, ctype
+        return 400, _json({"error": "unsupported by the stand-in"}), ctype
+
     def __enter__(self) -> "StandInMusicBrainz":
         outer = self
 
@@ -286,9 +479,9 @@ class StandInMusicBrainz:
                 with outer._lock:
                     outer.requests.append(self.path)
                     outer.user_agents.append(self.headers.get("User-Agent", ""))
-                status, body = outer.respond(self.path)
+                status, body, ctype = outer.respond(self.path)
                 self.send_response(status)
-                self.send_header("Content-Type", "application/xml; charset=UTF-8")
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -297,7 +490,9 @@ class StandInMusicBrainz:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -344,7 +539,9 @@ class ProbeListener:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self._server.serve_forever, kwargs=_POLL, daemon=True
+        ).start()
         return self
 
     def __exit__(self, *exc: object) -> None:

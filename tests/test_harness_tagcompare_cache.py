@@ -133,9 +133,57 @@ def test_a_503_is_retried_bounded_and_never_cached(
         assert cache.get(LOOKUP)[0] == 503
     assert len(upstream.requests) == cache.max_attempts
     assert cache.stats.upstream_failures == 1
+    # A failure count alone can't tell rate limiting from an outage.
+    assert cache.stats.failure_samples == [f"503 {LOOKUP}"]
     upstream.force_status.clear()
     with MusicBrainzCache(tmp_path, offline=True) as offline:
         assert offline.get(LOOKUP)[0] == 400  # nothing was stored
+
+
+def test_a_503_backs_off_before_each_retry(
+    tmp_path: Path, upstream: StandInMusicBrainz
+) -> None:
+    # MusicBrainz answers 503 when an IP goes over its rate. The full
+    # KAMP-854 run lost 928 lookups that were retried at the normal 1.1 s
+    # pace, so a retry after a 503 waits longer each time.
+    upstream.force_status["/ws/2/release/"] = 503
+    clock = FakeClock()
+    with _online(tmp_path, upstream, clock) as cache:
+        cache.get(LOOKUP)
+    gaps = [s for s in clock.sleeps if s > 0]
+    assert len(upstream.requests) == cache.max_attempts
+    assert len(gaps) == cache.max_attempts - 1
+    assert gaps == sorted(gaps) and gaps[0] >= 2.0
+
+
+def test_a_key_that_failed_is_not_sent_upstream_again_in_the_same_run(
+    tmp_path: Path, upstream: StandInMusicBrainz
+) -> None:
+    # beets retries a 5xx six times itself; each retry must not cost
+    # MusicBrainz another four attempts. A 503 means slow down.
+    upstream.force_status["/ws/2/release/"] = 503
+    with _online(tmp_path, upstream) as cache:
+        assert cache.get(LOOKUP)[0] == 503
+        assert cache.get(LOOKUP)[0] == 503
+    assert len(upstream.requests) == cache.max_attempts
+    assert cache.stats.upstream_failures == 1
+
+
+def test_the_server_logs_each_requests_status_and_time(
+    tmp_path: Path, upstream: StandInMusicBrainz
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    upstream.force_status["/ws/2/release/"] = 503
+    before = time.time()
+    with _online(tmp_path, upstream) as cache, CacheServer(cache) as server:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{server.port}{LOOKUP}")
+        except urllib.error.HTTPError:
+            pass
+    [req] = server.requests
+    assert req.status == 503 and before <= req.at <= time.time()
 
 
 def test_online_needs_an_explicit_user_agent(tmp_path: Path) -> None:

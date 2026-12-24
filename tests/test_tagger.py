@@ -991,6 +991,81 @@ def rows_ids(rows: dict[str, Any]) -> list[str]:
     return [r["id"] for r in rows["release-list"]]
 
 
+class TestNoRetryOnDeterministicRefusal:
+    """KAMP-856 cut B: a 400 (or 401) answers the same every time, so
+    _mb_call no longer retries it; a 404 already wasn't, a 5xx still is."""
+
+    def _call(self, exc: Exception) -> tuple[int, list[float], BaseException]:
+        calls = 0
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            raise exc
+
+        with patch("kamp_daemon.tagger.time.sleep") as sleep:
+            with pytest.raises(Exception) as raised:
+                tagger._mb_call(fail)
+        return calls, [c.args[0] for c in sleep.call_args_list], raised.value
+
+    def test_a_400_is_one_request_and_a_tagging_error(self) -> None:
+        calls, sleeps, raised = self._call(
+            musicbrainzngs.ResponseError(cause=_http_error(400))
+        )
+        assert calls == 1 and sleeps == []  # main made 4 calls, 7 s of back-off
+        # Not ReleaseNotFoundError: _hydrate would swallow that and change
+        # which release is chosen.
+        assert type(raised) is TaggingError
+        assert "after 3 retries" not in str(raised) and "400" in str(raised)
+
+    def test_a_401_is_not_retried(self) -> None:
+        calls, _, raised = self._call(
+            musicbrainzngs.AuthenticationError(cause=_http_error(401))
+        )
+        assert calls == 1 and type(raised) is TaggingError
+
+    def test_a_503_is_still_retried_with_backoff(self) -> None:
+        calls, sleeps, raised = self._call(
+            musicbrainzngs.NetworkError(cause=_http_error(503))
+        )
+        assert calls == 4 and sleeps == [1.0, 2.0, 4.0]
+        assert "after 3 retries" in str(raised)
+
+    def test_a_429_rate_limit_is_still_retried(self) -> None:
+        calls, _, _ = self._call(musicbrainzngs.NetworkError(cause=_http_error(429)))
+        assert calls == 4
+
+    def test_an_error_without_a_cause_is_still_retried(self) -> None:
+        calls, _, _ = self._call(musicbrainzngs.WebServiceError("503"))
+        assert calls == 4
+
+    def test_a_persistent_503_costs_32_http_requests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Amendment 6: musicbrainzngs retries a 5xx itself (8 tries), and
+        # _mb_call wraps that 4 times. Pinned, not changed, by KAMP-856.
+        import musicbrainzngs.musicbrainz as mbz
+
+        opens: list[str] = []
+
+        class Opener:
+            def open(self, req: Any, body: Any = None) -> Any:
+                opens.append(req.get_full_url())
+                raise mbz.compat.HTTPError(
+                    req.get_full_url(), 503, "busy", Message(), None
+                )
+
+        monkeypatch.setattr(mbz, "_useragent", "kamp-test/0 ( unit test )")
+        monkeypatch.setattr(mbz, "hostname", "127.0.0.1:9")
+        monkeypatch.setattr(mbz, "https", False)
+        monkeypatch.setattr(mbz, "do_rate_limit", False)
+        monkeypatch.setattr(mbz.compat, "build_opener", lambda *h: Opener())
+        with patch("time.sleep"):
+            with pytest.raises(TaggingError, match="after 3 retries"):
+                tagger._mb_call(musicbrainzngs.get_release_by_id, "r1")
+        assert len(opens) == 32
+
+
 class TestConfigureMusicbrainz:
     def test_sets_useragent(self) -> None:
         """configure_musicbrainz delegates to musicbrainzngs.set_useragent."""

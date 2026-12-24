@@ -1220,6 +1220,14 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
     return _parse_release(detail["release"])
 
 
+#: HTTP statuses _mb_call does not retry besides 404: a bad request and an
+#: authentication failure answer the same every time. Not 429 (a rate
+#: limit) and not 5xx, which are transient. musicbrainzngs already retries a
+#: 5xx up to 8 times itself, so a key that keeps failing costs up to 32 HTTP
+#: requests through the 4 attempts here; left as is (KAMP-856 follow-up).
+_NOT_RETRIED = frozenset({400, 401})
+
+
 def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Call a musicbrainzngs function, retrying on transient errors with exponential backoff."""
     delay = 1.0
@@ -1230,9 +1238,18 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
             # A 404 is deterministic — retrying only burns the backoff delay.
             cause = getattr(exc, "cause", None)
-            if getattr(cause, "code", None) == 404:
+            code = getattr(cause, "code", None)
+            if code == 404:
                 raise ReleaseNotFoundError(
                     f"MusicBrainz entity not found: {exc}"
+                ) from exc
+            if code in _NOT_RETRIED:
+                # So is a 400/401 (KAMP-856): the same request gets the same
+                # answer, so three retries were three wasted requests and 7 s
+                # of back-off. A TaggingError, not ReleaseNotFoundError, which
+                # _hydrate would swallow and so change the chosen release.
+                raise TaggingError(
+                    f"MusicBrainz refused the request (HTTP {code}): {exc}"
                 ) from exc
             if attempt == max_retries:
                 raise TaggingError(

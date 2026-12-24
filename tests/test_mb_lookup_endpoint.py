@@ -42,6 +42,9 @@ def _fake_release(mbid: str = "release-1") -> MagicMock:
     track.title = "MB Track 1"
     track.recording_mbid = "rec-1"
     track.artist = "MB Track Artist"
+    # Real values, not MagicMock attributes: the release model reads them
+    # (KAMP-844) and pydantic rejects a mock.
+    track.total_tracks = 1
 
     r = MagicMock()
     r.mbid = mbid
@@ -51,6 +54,8 @@ def _fake_release(mbid: str = "release-1") -> MagicMock:
     r.release_date = "2021"
     r.label = "MB Label"
     r.release_type = "Album"
+    r.original_date = "1999-04-01"
+    r.total_discs = 1
     r.tracks = {"1-1": track}
     return r
 
@@ -355,6 +360,35 @@ class TestGetMusicBrainzRelease:
         assert data["tracks"][0]["artist"] == "MB Track Artist"
         release_fn.assert_called_once_with("release-1")
 
+    def test_release_carries_original_date_and_totals(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        mock_queue: MagicMock,
+    ) -> None:
+        """KAMP-844: the dialog's More fields compare the release group's first
+        date, the disc count and each disc's track count."""
+        disc1, disc2 = MagicMock(), MagicMock()
+        disc1.number, disc1.disc, disc1.title, disc1.recording_mbid = 1, 1, "A", "r1"
+        disc2.number, disc2.disc, disc2.title, disc2.recording_mbid = 1, 2, "B", "r2"
+        disc1.artist = disc2.artist = ""
+        disc1.total_tracks, disc2.total_tracks = 9, 7
+        release = _fake_release()
+        release.total_discs = 2
+        release.tracks = {"1-1": disc1, "2-1": disc2}
+
+        app = create_app(
+            index=mock_index,
+            engine=mock_engine,
+            queue=mock_queue,
+            mb_release_fn=MagicMock(return_value=release),
+        )
+        data = TestClient(app).get("/api/v1/albums/musicbrainz/release/r").json()
+
+        assert data["original_date"] == "1999-04-01"
+        assert data["total_discs"] == 2
+        assert [t["total_tracks"] for t in data["tracks"]] == [9, 7]
+
     def test_tracks_sorted_by_disc_then_number(
         self,
         mock_index: MagicMock,
@@ -367,6 +401,7 @@ class TestGetMusicBrainzRelease:
         t3.number, t3.disc, t3.title, t3.recording_mbid = 1, 1, "First", "rec-1"
         for t in (t1, t2, t3):
             t.artist = "A"
+            t.total_tracks = 2
         release = _fake_release()
         release.tracks = {"1-2": t1, "2-1": t2, "1-1": t3}
 

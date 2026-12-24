@@ -1227,6 +1227,8 @@ export type MusicBrainzTrack = {
   // Credited track artist (KAMP-583) — diverges from the album artist on
   // compilations. Empty when MB has no credit for the track.
   artist: string
+  // Tracks on this track's disc (KAMP-844). 0 when MB lists no media.
+  total_tracks: number
 }
 
 // Shallow search candidate — deliberately has no tracks field, so an
@@ -1252,6 +1254,10 @@ export type MusicBrainzRelease = {
   label: string
   release_type: string
   tracks: MusicBrainzTrack[]
+  // KAMP-844 "More fields": the release group's first release date, and the
+  // number of discs.
+  original_date: string
+  total_discs: number
 }
 
 export async function fetchMusicBrainzCandidates(

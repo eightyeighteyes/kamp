@@ -21,6 +21,13 @@ export const TOOLTIPS = {
   LIBRARY_ADD_TO_QUEUE: 'Add to queue',
   LIBRARY_PLAY_NEXT: 'Play next',
 
+  // MusicBrainz dialog (KAMP-844)
+  MB_ALL_LOCAL: 'Keep every local value that differs (L)',
+  MB_ALL_MB: 'Use every MusicBrainz value that differs (A)',
+  MB_MIXED: 'Shows when some rows use local and some MusicBrainz; not a choice',
+  MB_DIFFS_ONLY: 'Show only the rows that differ',
+  MB_MORE_FIELDS: 'Disc and track numbers, totals, original date, release group',
+
   // Queue panel
   QUEUE_CLOSE: 'Close queue',
   QUEUE_ALBUM_VIEW: 'Album Queue',

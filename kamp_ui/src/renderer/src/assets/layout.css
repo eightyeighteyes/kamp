@@ -712,6 +712,8 @@ html[data-fullscreen='true'] .view-tabs {
 .mb-modal__btn:focus-visible,
 .mb-modal__nav-btn:focus-visible,
 .mb-modal__close-btn:focus-visible,
+.mb-filter__btn:focus-visible,
+.mb-more__toggle:focus-visible,
 .art-modal__choose-file-btn:focus-visible,
 .art-modal__cov-link:focus-visible,
 .magic-btn:focus-visible,
@@ -742,6 +744,8 @@ html[data-fullscreen='true'] .view-tabs {
 .view-mode-btn:focus-visible,
 /* KAMP-843: .mb-toggle is overflow:hidden, so an outward ring would be clipped. */
 .mb-toggle__btn:focus-visible,
+/* KAMP-844: .mb-bulk__segments is overflow:hidden for the same reason. */
+.mb-bulk__btn:focus-visible,
 .hero-art-btn:focus-visible,
 .search-clear:focus-visible,
 .track-title:focus-visible,

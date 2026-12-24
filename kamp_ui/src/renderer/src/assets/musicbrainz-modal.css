@@ -194,13 +194,15 @@
 /* MusicBrainz comparison modal (KAMP-230) ---------------------------------- */
 
 .mb-modal {
-  width: min(680px, 92vw);
+  /* 760 (was 680): room for the bulk bar and its count (KAMP-844). */
+  width: min(760px, 92vw);
   height: 80vh;
   max-height: 80vh;
   /* Grid lets the body row take whatever space the actual header/footer leave,
-     without a hardcoded magic number that breaks when header height changes. */
+     without a hardcoded magic number that breaks when header height changes.
+     Rows: header, page-level bulk bar (KAMP-844), body, footer. */
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto auto 1fr auto;
 }
 
 /* Header */

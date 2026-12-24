@@ -102,6 +102,10 @@ export function TrackList(): React.JSX.Element | null {
   const albumTitleRef = useRef<HTMLHeadingElement>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mbAbortRef = useRef<AbortController | null>(null)
+  // The MusicBrainz dialog returns focus here on close (KAMP-844). Not the
+  // element focused when it opened: the pill is disabled while searching, so
+  // focus may already have left it.
+  const mbPillRef = useRef<HTMLButtonElement>(null)
   const didDragRef = useRef(false)
   const dragStartYRef = useRef(0)
   const heroAtDragStartRef = useRef(HERO_DEFAULT)
@@ -516,6 +520,7 @@ export function TrackList(): React.JSX.Element | null {
       {/* MusicBrainz fetch pill — only for local albums in edit mode */}
       {album.source === 'local' && albumEditMode && (
         <button
+          ref={mbPillRef}
           className={`breadcrumb-edit-btn mb-pill${mbState.status === 'loading' ? ' mb-pill--loading' : mbState.status === 'error' ? ' mb-pill--error' : ''}`}
           disabled={mbState.status === 'loading'}
           {...tooltip(mbState.status === 'error' ? mbState.message : TOOLTIPS.LIBRARY_FETCH_MB)}
@@ -909,6 +914,7 @@ export function TrackList(): React.JSX.Element | null {
           localTracks={tracks}
           onApply={(payload) => void handleMBApply(payload)}
           onClose={() => setMbState({ status: 'idle' })}
+          returnFocusTo={mbPillRef}
         />
       )}
       {artSearchOpen && (

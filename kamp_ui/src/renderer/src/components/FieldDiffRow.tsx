@@ -20,6 +20,19 @@ type Props = {
    * value renders as nothing, which is what the track-title rows have always done.
    */
   emptyText?: string
+  // ---- KAMP-844, all optional: unset, the row renders exactly as before ----
+  /** Overrides `local !== mb`, for rows whose shown text isn't the compared value. */
+  differs?: boolean
+  /** Overrides the accessible name; a read-only row must not say "using ...". */
+  description?: string
+  /** A number difference that may mean a wrong pairing: drawn loudly. */
+  loud?: boolean
+  /** Short visible flag after the values, e.g. "Disc differs". */
+  flag?: string
+  /** Extra content under the values, e.g. the per-track breakdown. */
+  children?: React.ReactNode
+  /** Harness hook (`data-row`). */
+  rowId?: string
 }
 
 // One local-versus-MusicBrainz comparison: label, choice toggle, the local
@@ -33,18 +46,25 @@ export function FieldDiffRow({
   choice,
   onChoose,
   variant = 'field',
-  emptyText
+  emptyText,
+  differs: differsOverride,
+  description,
+  loud,
+  flag,
+  children,
+  rowId
 }: Props): React.JSX.Element {
-  const differs = isDiff(local, mb)
+  const differs = differsOverride ?? isDiff(local, mb)
   const overridden = isOverridden(choice, differs)
   const show = (v: string): React.ReactNode =>
     v || (emptyText === undefined ? v : <em style={{ opacity: 0.4 }}>{emptyText}</em>)
   const sub = variant === 'sub'
   return (
     <div
-      className={`mb-cmp-row${sub ? ' mb-cmp-row--sub' : ''}`}
+      className={`mb-cmp-row${sub ? ' mb-cmp-row--sub' : ''}${loud ? ' mb-cmp-row--loud' : ''}`}
       role="group"
-      aria-label={describeDiff(a11yName, local, mb, choice)}
+      aria-label={description ?? describeDiff(a11yName, local, mb, choice)}
+      data-row={rowId}
     >
       <span className={`mb-cmp-row__label${sub ? ' mb-cmp-row__label--sub' : ''}`}>{label}</span>
       {onChoose && (
@@ -65,6 +85,8 @@ export function FieldDiffRow({
         >
           {show(mb)}
         </span>
+        {flag && <span className="mb-cmp-row__flag">{flag}</span>}
+        {children}
       </div>
     </div>
   )

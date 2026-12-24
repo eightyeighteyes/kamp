@@ -7,13 +7,33 @@ import type {
   Track
 } from '../api/client'
 import {
-  artistDiffers,
   defaultAlbumSelection,
   defaultTrackArtistSelection,
   defaultTrackSelection,
+  describeReadOnly,
   findMBTrack,
   trackKey
 } from '../../../shared/mbCompare'
+import type { Choice } from '../../../shared/mbCompare'
+import {
+  applyAll,
+  buildRows,
+  bulkState,
+  choiceOf,
+  countDiffering,
+  dialogKeyAction,
+  differLabel,
+  moreExpanded,
+  moreFieldsSummary,
+  trackCountMismatch,
+  trapFocus,
+  visibleMoreRows,
+  visibleTrackRows
+} from '../../../shared/mbDialogState'
+import type { DialogRow, SelGroup } from '../../../shared/mbDialogState'
+import { useTooltip } from '../hooks/useTooltip'
+import { TOOLTIPS } from '../tooltipStrings'
+import { BulkChoice } from './BulkChoice'
 import { CandidateNav } from './CandidateNav'
 import { FieldDiffRow } from './FieldDiffRow'
 import { ReasonChip } from './ReasonChip'
@@ -56,31 +76,25 @@ type Props = {
   localTracks: Track[]
   onApply: (payload: MBApplyPayload) => void
   onClose: () => void
+  /** Focus goes back here on close; else to whatever was focused on open. */
+  returnFocusTo?: React.RefObject<HTMLElement | null>
 }
 
-const FIELD_LABELS: Record<FieldId, string> = {
-  title: 'Album',
-  album_artist: 'Artist',
-  release_date: 'Release Date',
-  label: 'Label'
-}
+type MoreOverride = { album: boolean | null; tracks: boolean | null }
 
-// Names for assistive tech: the visible labels alone ("Album", "Artist") would
-// leave "Artist" ambiguous between the album artist and a track's artist.
-const FIELD_A11Y_NAMES: Record<FieldId, string> = {
-  title: 'Album title',
-  album_artist: 'Album artist',
-  release_date: 'Release date',
-  label: 'Label'
-}
+const NO_MORE_OVERRIDE: MoreOverride = { album: null, tracks: null }
+
+const FOCUSABLE = 'button:not([disabled]), [href], input, select, textarea, [tabindex="0"]'
 
 export function MusicBrainzModal({
   candidates,
   localTracks,
   onApply,
-  onClose
+  onClose,
+  returnFocusTo
 }: Props): React.JSX.Element {
-  const localAlbum = localTracks[0]
+  const tooltip = useTooltip()
+  const dialogRef = useRef<HTMLDivElement>(null)
 
   const [candidateIndex, setCandidateIndex] = useState(0)
   const candidate = candidates[candidateIndex]
@@ -129,6 +143,13 @@ export function MusicBrainzModal({
     trackArtists: release ? defaultTrackArtistSelection(release, localTracks) : {}
   }))
 
+  // Diffs-only is on for every open and stays as the user set it while they
+  // page through candidates (not reset per candidate, not persisted).
+  const [diffsOnly, setDiffsOnly] = useState(true)
+  // Per-section More fields toggle: null means "open while something
+  // differs", derived at render because the data arrives with hydration.
+  const [moreOverride, setMoreOverride] = useState<MoreOverride>(NO_MORE_OVERRIDE)
+
   // Reset selection when the active candidate changes (render-time derived
   // state pattern), keyed by mbid so the shallow → hydrated swap of the same
   // candidate does NOT wipe the user's album-field toggles.
@@ -144,6 +165,7 @@ export function MusicBrainzModal({
       trackArtists: release ? defaultTrackArtistSelection(release, localTracks) : {}
     })
     setTrackDefaultsFor(release ? candidate.mbid : null)
+    setMoreOverride(NO_MORE_OVERRIDE)
   } else if (release && trackDefaultsFor !== candidate.mbid) {
     // Hydration just resolved for the viewed candidate: merge in the
     // per-track defaults without touching album-field selections.
@@ -155,22 +177,28 @@ export function MusicBrainzModal({
     }))
   }
 
-  useEffect(() => {
-    const handler = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', handler)
-    return () => document.removeEventListener('keydown', handler)
-  }, [onClose])
+  const currentReleaseGroup = candidates.find((c) => c.is_current)?.release_group_mbid
+  const rows = useMemo(
+    () => buildRows({ localTracks, candidate, release, currentReleaseGroup }),
+    [localTracks, candidate, release, currentReleaseGroup]
+  )
+  const pageRows = useMemo(() => [...rows.album, ...rows.tracks], [rows])
+  const isHydrated = release !== undefined
+  const mismatch = trackCountMismatch(localTracks, release)
 
-  const setAlbumField = (field: FieldId, v: 'local' | 'mb'): void =>
-    setSel((s) => ({ ...s, album: { ...s.album, [field]: v } }))
+  // Bulk choices wait for hydration: it replaces the track choices, so a
+  // choice made before it would be half lost and show as Mixed.
+  const chooseAll = (scope: DialogRow[], c: Choice): void => {
+    if (!isHydrated) return
+    setSel((s) => applyAll(scope, s, c))
+  }
 
-  const setTrackField = (key: TrackKey, v: 'local' | 'mb'): void =>
-    setSel((s) => ({ ...s, tracks: { ...s.tracks, [key]: v } }))
-
-  const setTrackArtistField = (key: TrackKey, v: 'local' | 'mb'): void =>
-    setSel((s) => ({ ...s, trackArtists: { ...s.trackArtists, [key]: v } }))
+  const setChoice = (where: { group: SelGroup; key: string }, v: Choice): void =>
+    setSel((s) => {
+      if (where.group === 'album') return { ...s, album: { ...s.album, [where.key]: v } }
+      if (where.group === 'tracks') return { ...s, tracks: { ...s.tracks, [where.key]: v } }
+      return { ...s, trackArtists: { ...s.trackArtists, [where.key]: v } }
+    })
 
   // Resolve local → MB once, at Apply, so the caller never re-derives keys.
   const buildApplyTracks = (r: MusicBrainzRelease): MBTrackApply[] => {
@@ -189,39 +217,174 @@ export function MusicBrainzModal({
     return out
   }
 
-  const albumFieldRows: Array<{ field: FieldId; localVal: string; mbVal: string }> = useMemo(
-    () => [
-      {
-        field: 'title',
-        localVal: localAlbum?.album ?? '',
-        mbVal: candidate.title
-      },
-      {
-        field: 'album_artist',
-        localVal: localAlbum?.album_artist ?? '',
-        mbVal: candidate.album_artist
-      },
-      {
-        field: 'release_date',
-        localVal: localAlbum?.release_date ?? '',
-        mbVal: candidate.release_date
-      },
-      {
-        field: 'label',
-        localVal: localAlbum?.label ?? '',
-        mbVal: candidate.label
+  const apply = (): void => {
+    if (release) onApply({ album: sel.album, tracks: buildApplyTracks(release), release })
+  }
+
+  // Keys. One document listener for the dialog's life, reading the latest
+  // render through a ref. It stops EVERY key: App's window shortcuts would
+  // otherwise skip tracks on the arrows and toggle playback on Space, and App
+  // blocking Space's default would stop a focused button activating. The
+  // focus-modality tracker is a window capture listener, so it has already
+  // seen the key (KAMP-791 key order).
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  useEffect(() => {
+    onKeyRef.current = (e: KeyboardEvent): void => {
+      e.stopPropagation() // KAMP-844: no key reaches App while the dialog is open
+      const dialog = dialogRef.current
+      if (!dialog) return
+      if (e.key === 'Tab') {
+        const focusables = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)]
+        const at = focusables.indexOf(document.activeElement as HTMLElement)
+        const to = trapFocus(at, focusables.length, e.shiftKey)
+        if (to !== null) {
+          e.preventDefault()
+          focusables[to].focus()
+        }
+        return
       }
-    ],
-    [candidate, localAlbum]
-  )
+      const action = dialogKeyAction(e, {
+        onContainer: document.activeElement === dialog,
+        applyEnabled: isHydrated,
+        bulkEnabled: isHydrated,
+        index: candidateIndex,
+        count: candidates.length
+      })
+      if (!action) return
+      e.preventDefault()
+      if (action === 'close') onClose()
+      else if (action === 'prev') setCandidateIndex(candidateIndex - 1)
+      else if (action === 'next') setCandidateIndex(candidateIndex + 1)
+      else if (action === 'all-local') chooseAll(pageRows, 'local')
+      else if (action === 'all-mb') chooseAll(pageRows, 'mb')
+      else if (action === 'apply') apply()
+    }
+  })
+  useEffect(() => {
+    const handler = (e: KeyboardEvent): void => onKeyRef.current(e)
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [])
+
+  // Focus the dialog on open and give focus back on close. The opener is
+  // read in the same effect, before focusing: StrictMode mounts twice in dev.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const target = returnFocusTo?.current ?? opener
+    dialogRef.current?.focus()
+    return () => {
+      // A rename on Apply can re-render the page; never focus a detached node.
+      if (target?.isConnected) target.focus()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const renderRow = (r: DialogRow): React.JSX.Element => {
+    if (r.kind === 'unmatched') {
+      return (
+        <div
+          key={r.id}
+          className="mb-cmp-row mb-cmp-row--unmatched"
+          role="group"
+          aria-label={`Track ${r.label}: no MusicBrainz match, keeps the local value`}
+          data-row={r.id}
+        >
+          <span className="mb-cmp-row__label">{r.label}</span>
+          <div className="mb-cmp-row__values" style={{ gridColumn: '2 / -1' }}>
+            <span className="mb-cmp-row__local">{r.local}</span>
+            <span className="mb-cmp-row__mb--no-match">no MB match: keeps the local value</span>
+          </div>
+        </div>
+      )
+    }
+    const where = r.sel
+    // A choice only where Apply can act on it: agreeing rows keep their
+    // toggle (as before), but a row whose MB value is empty has nothing to
+    // write, and More rows are comparison only.
+    const choosable = where !== undefined && (r.applicable || !r.differs)
+    const description = choosable
+      ? undefined
+      : describeReadOnly(
+          r.a11yName,
+          r.local,
+          r.mb,
+          r.kind === 'more'
+            ? 'comparison only, not applied'
+            : 'MusicBrainz has no value, keeps local'
+        )
+    return (
+      <FieldDiffRow
+        key={r.id}
+        rowId={r.id}
+        variant={r.kind === 'sub' ? 'sub' : 'field'}
+        label={r.label}
+        a11yName={r.a11yName}
+        local={r.local}
+        mb={r.mb}
+        choice={choiceOf(r, sel)}
+        onChoose={choosable && where ? (v) => setChoice(where, v) : undefined}
+        emptyText={r.kind === 'field' && r.section === 'tracks' ? undefined : 'empty'}
+        differs={r.differs}
+        description={description}
+        loud={r.loud}
+        flag={r.loud ? 'Disc differs' : undefined}
+      >
+        {r.breakdown.length > 0 && (
+          <ul className="mb-cmp-row__breakdown" aria-label={`${r.a11yName} per track`}>
+            {r.breakdown.map((b) => (
+              <li key={b.value}>
+                {b.value || 'empty'}: {b.count} {b.count === 1 ? 'track' : 'tracks'}
+              </li>
+            ))}
+          </ul>
+        )}
+      </FieldDiffRow>
+    )
+  }
+
+  const renderMore = (section: 'album' | 'tracks', moreRows: DialogRow[]): React.ReactNode => {
+    if (!release) return null
+    const summary = moreFieldsSummary(moreRows)
+    const expanded = moreExpanded(moreOverride[section], summary)
+    return (
+      <div className="mb-more" data-more={section}>
+        <button
+          type="button"
+          className="mb-more__toggle"
+          aria-expanded={expanded}
+          onClick={() => setMoreOverride((o) => ({ ...o, [section]: !expanded }))}
+          {...tooltip(TOOLTIPS.MB_MORE_FIELDS)}
+        >
+          <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+          <span>More fields</span>
+          <span className={`mb-more__count${summary.differs ? '' : ' mb-more__count--none'}`}>
+            {summary.differs} differ
+          </span>
+        </button>
+        {/* An instant display toggle: no height animation (kamp_ui/CLAUDE.md). */}
+        {expanded && (
+          <>
+            <div className="mb-more__note">
+              Comparison only: Apply doesn&apos;t write these yet.
+            </div>
+            {visibleMoreRows(moreRows, diffsOnly).map(renderRow)}
+          </>
+        )}
+      </div>
+    )
+  }
+
+  const tracksShown = visibleTrackRows(rows.tracks, diffsOnly)
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal mb-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="mb-modal-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -240,25 +403,67 @@ export function MusicBrainzModal({
           </div>
         </div>
 
+        {/* Page-level bulk choice, under the title */}
+        <div className="mb-modal__bulkbar">
+          <BulkChoice
+            scope="page"
+            label="All fields"
+            value={bulkState(pageRows, sel)}
+            onChoose={(c) => chooseAll(pageRows, c)}
+            countText={differLabel(countDiffering(pageRows), isHydrated)}
+            disabled={!isHydrated}
+          />
+        </div>
+
         {/* Body */}
         <div className="mb-modal__body">
           {/* Album-level fields */}
           <div className="mb-modal__section-label">Album</div>
-          {albumFieldRows.map(({ field, localVal, mbVal }) => (
-            <FieldDiffRow
-              key={field}
-              label={FIELD_LABELS[field]}
-              a11yName={FIELD_A11Y_NAMES[field]}
-              local={localVal}
-              mb={mbVal}
-              choice={sel.album[field]}
-              onChoose={(v) => setAlbumField(field, v)}
-              emptyText="empty"
-            />
-          ))}
+          <BulkChoice
+            scope="album"
+            label="Album"
+            value={bulkState(rows.album, sel)}
+            onChoose={(c) => chooseAll(rows.album, c)}
+            countText={differLabel(countDiffering(rows.album), isHydrated)}
+            disabled={!isHydrated}
+          />
+          {rows.album.map(renderRow)}
+          {renderMore('album', rows.moreAlbum)}
 
           {/* Track-level titles (available once the candidate is hydrated) */}
           <div className="mb-modal__section-label">Tracks</div>
+          {mismatch && (
+            <div className="mb-warning-banner" role="note">
+              Track count differs: {mismatch.local} in library, {mismatch.mb} on MusicBrainz.
+              Unmatched tracks keep their local values.
+            </div>
+          )}
+          <BulkChoice
+            scope="tracks"
+            label="Tracks"
+            value={bulkState(rows.tracks, sel)}
+            onChoose={(c) => chooseAll(rows.tracks, c)}
+            countText={differLabel(countDiffering(rows.tracks), isHydrated)}
+            disabled={!isHydrated}
+          />
+          {/* Also hides agreeing More fields rows in both sections. */}
+          <div className="mb-filter">
+            <button
+              type="button"
+              className="mb-filter__btn"
+              aria-pressed={diffsOnly}
+              onClick={() => setDiffsOnly((v) => !v)}
+              {...tooltip(TOOLTIPS.MB_DIFFS_ONLY)}
+            >
+              Differences only
+            </button>
+            {diffsOnly && tracksShown.hiddenTracks > 0 && (
+              <span className="mb-filter__hidden">
+                {tracksShown.hiddenTracks}{' '}
+                {tracksShown.hiddenTracks === 1 ? 'track matches' : 'tracks match'}, hidden
+              </span>
+            )}
+          </div>
           {!release && hydrationError[candidate.mbid] && (
             <div className="mb-cmp-row mb-cmp-row--unmatched">
               <div className="mb-cmp-row__values" style={{ gridColumn: '1 / -1' }}>
@@ -275,56 +480,8 @@ export function MusicBrainzModal({
               </div>
             </div>
           )}
-          {release &&
-            localTracks.map((local) => {
-              const mb = findMBTrack(release, local)
-              const key = trackKey(local.disc_number, local.track_number)
-
-              if (!mb) {
-                return (
-                  <div key={local.id} className="mb-cmp-row mb-cmp-row--unmatched">
-                    <span className="mb-cmp-row__label">
-                      {local.disc_number > 1 ? `${local.disc_number}-` : ''}
-                      {local.track_number}
-                    </span>
-                    <div className="mb-cmp-row__values" style={{ gridColumn: '2 / -1' }}>
-                      <span className="mb-cmp-row__local">{local.title}</span>
-                      <span className="mb-cmp-row__mb--no-match">no MB match</span>
-                    </div>
-                  </div>
-                )
-              }
-
-              // Artist gets its own row, but only where MB actually disagrees:
-              // on a single-artist album every track would otherwise carry a
-              // redundant row with nothing to choose (KAMP-583).
-              const showArtist = artistDiffers(mb, local)
-              const trackLabel = `${local.disc_number > 1 ? `${local.disc_number}-` : ''}${local.track_number}`
-              return (
-                <React.Fragment key={local.id}>
-                  <FieldDiffRow
-                    label={trackLabel}
-                    a11yName={`Track ${trackLabel} title`}
-                    local={local.title}
-                    mb={mb.title}
-                    choice={sel.tracks[key] ?? 'local'}
-                    onChoose={(v) => setTrackField(key, v)}
-                  />
-                  {showArtist && (
-                    <FieldDiffRow
-                      variant="sub"
-                      label="artist"
-                      a11yName={`Track ${trackLabel} artist`}
-                      local={local.artist}
-                      mb={mb.artist}
-                      choice={sel.trackArtists[key] ?? 'local'}
-                      onChoose={(v) => setTrackArtistField(key, v)}
-                      emptyText="empty"
-                    />
-                  )}
-                </React.Fragment>
-              )
-            })}
+          {tracksShown.rows.map(renderRow)}
+          {renderMore('tracks', rows.moreTracks)}
         </div>
 
         {/* Footer */}
@@ -336,9 +493,7 @@ export function MusicBrainzModal({
             className="mb-modal__btn mb-modal__btn--accent"
             type="button"
             disabled={!release}
-            onClick={() =>
-              release && onApply({ album: sel.album, tracks: buildApplyTracks(release), release })
-            }
+            onClick={apply}
           >
             Apply selected
           </button>

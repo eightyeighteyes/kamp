@@ -7,6 +7,7 @@ shape the product's own lookups see. No mocks, no network.
 
 from __future__ import annotations
 
+import json
 import random
 import subprocess
 import sys
@@ -17,13 +18,16 @@ import musicbrainzngs.mbxml as mbxml
 import pytest
 
 from kamp_core import album_evidence as ae
-from kamp_core.album_normalizer import PATCH_FIELDS
+from kamp_core.album_normalizer import BANDCAMP_PROVENANCE, PATCH_FIELDS, apply_patches
 from kamp_core.album_tags import COMPARED_FIELDS, TrackTags
 from kamp_core.recheck import REASONS as RECHECK_REASONS
 from kamp_core.release_scoring import ObservedTrack, ReleaseRanking, rank_releases
 from kamp_core.tag_provenance import TAG_FIELDS, from_patch_field
 from scripts.harness.isolation import REPO_ROOT
 from scripts.harness.tagcompare.standin import Catalogue
+from tests.test_album_normalizer import random_album
+
+R = ae.Reason
 
 ARTIST = "Evidence Ensemble"
 ALBUM = "Weighing Scales"
@@ -491,3 +495,346 @@ def test_the_module_loads_no_io_library() -> None:
         check=True,
     )
     assert out.stdout.strip() == "[]"
+
+
+# ------------------------------------------------------------ decide
+
+
+def _numbered(n: int, title: str = "Track {i}", **kw: Any) -> list[TrackTags]:
+    kw.setdefault("duration", 100)
+    return [_track(i, title.format(i=i), **kw) for i in range(1, n + 1)]
+
+
+def _release_of(n: int, *, number: int = 1, **kw: Any) -> dict[str, Any]:
+    tracks = [(f"Track {i}", 100000) for i in range(1, n + 1)]
+    return _raw(number, media=[("CD", tracks)], **kw)
+
+
+def _no_numbers(names: bool) -> list[TrackTags]:
+    out = []
+    for t in _album(number=None):
+        stem = t.filename_stem if names else t.title
+        out.append(replace(t, rel_path=f"{stem}.mp3", filename_stem=stem))
+    return out
+
+
+def _cases() -> dict[str, tuple[ae.AlbumEvidence, str, tuple[ae.Reason, ...]]]:
+    twin = _raw(2, date="2013-01-01")
+    year_off = _album()
+    year_off[3] = replace(year_off[3], date="1987")
+    late = [replace(t, duration=(t.duration or 0) + 40) for t in _album()]
+    unread = _album(4) + [_unreadable("05 - Echo.mp3")]
+    two_cd = _raw(
+        1,
+        media=[
+            ("CD", [(f"Track {i}", 100000) for i in range(1, 5)]),
+            ("CD", [(f"Track {i}", 100000) for i in range(5, 9)]),
+        ],
+    )
+    four = [(t, s * 1000) for t, s in zip(TITLES[:4], LENGTHS_S)]
+    first = _album()[0].rel_path
+    return {
+        "clean": (_evidence(_album(), _raw(1)), "auto_fix", ()),
+        "twin editions": (
+            _evidence(_album(), _raw(1), twin),
+            "fix_and_flag",
+            (R.SEVERAL_CLOSE_MATCHES,),
+        ),
+        "numbers from file names": (
+            _evidence(_no_numbers(names=True), _raw(1)),
+            "fix_and_flag",
+            (R.NO_TRACK_NUMBERS,),
+        ),
+        "no numbers anywhere": (
+            _evidence(_no_numbers(names=False), _raw(1)),
+            "hold",
+            (R.NO_TRACK_NUMBERS,),
+        ),
+        "one year off": (
+            _evidence(year_off, _raw(1)),
+            "fix_and_flag",
+            (R.YEAR_CONFLICT,),
+        ),
+        "six of eight": (
+            _evidence(_numbered(6), _release_of(8)),
+            "hold",
+            (R.INCOMPLETE_TRACKLIST,),
+        ),
+        "a whole disc missing": (
+            _evidence(_numbered(4, disc=1), two_cd),
+            "fix_and_flag",
+            (R.INCOMPLETE_TRACKLIST,),
+        ),
+        "more files than tracks": (
+            _evidence(_album(), _raw(1, media=[("CD", four)])),
+            "hold",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
+        "lengths far off": (
+            _evidence(late, _raw(1)),
+            "hold",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
+        "a weak score": (
+            _evidence(_album(), _raw(1, title="Another Record Entirely")),
+            "fix_and_flag",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
+        # Titles and lengths alone carry 31 of 54 points (KAMP-76's weights),
+        # so a release below the floor differs in its titles too.
+        "a score below the floor": (
+            _evidence(
+                _album(),
+                _raw(
+                    1,
+                    title="Another Record",
+                    artist="Nobody",
+                    media=[("CD", [(f"Unrelated {i}", 100000) for i in range(5)])],
+                ),
+            ),
+            "hold",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
+        "three tracks": (
+            _evidence(_numbered(3, duration=100), _release_of(3)),
+            "fix_and_flag",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
+        "no match": (_evidence(_album()), "hold", (R.NO_MATCH_FOUND,)),
+        "unranked": (
+            ae.build_album_evidence(_album(), None, unranked=True),
+            "hold",
+            (R.UNRANKED_MATCH,),
+        ),
+        "an unreadable file": (
+            _evidence(unread, _raw(1)),
+            "hold",
+            (R.UNREADABLE_TRACKS,),
+        ),
+        "a user title": (
+            _evidence(_album(), _raw(1), provenance={first: {"title": "user"}}),
+            "auto_fix",
+            (),
+        ),
+        "a user title differing": (
+            _evidence(
+                [replace(_album()[0], title="My Name")] + _album()[1:],
+                _raw(1),
+                provenance={first: {"title": "user"}},
+            ),
+            "fix_and_flag",
+            (R.USER_EDIT_KEPT,),
+        ),
+        # A hold and a flag together: the hold, with every reason (amendment 16).
+        "twin editions, two files short": (
+            _evidence(
+                _numbered(6),
+                _release_of(8),
+                _release_of(8, number=2, date="2013-01-01"),
+            ),
+            "hold",
+            (R.SEVERAL_CLOSE_MATCHES, R.INCOMPLETE_TRACKLIST),
+        ),
+    }
+
+
+CASES = _cases()
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_every_outcome_and_its_exact_reasons(name: str) -> None:
+    evidence, outcome, reasons = CASES[name]
+    decision = ae.decide(evidence)
+    assert (decision.outcome, decision.reasons) == (outcome, reasons)
+    if outcome == "hold":
+        assert decision.mb_fields == frozenset()
+        assert decision.writes_musicbrainz is False
+    else:
+        assert decision.writes_musicbrainz
+
+
+def test_the_table_covers_every_outcome_and_reason() -> None:
+    outcomes = {o for _, o, _ in CASES.values()}
+    assert outcomes == {"auto_fix", "fix_and_flag", "hold"}
+    seen = {r for _, _, rs in CASES.values() for r in rs}
+    # Missing artist or album has its own tests below (MB must fill it).
+    assert set(ae.Reason) - {R.MISSING_ARTIST_OR_ALBUM} <= seen
+
+
+def test_a_missing_album_tag_is_flagged() -> None:
+    blank = _album(album="")
+    decision = ae.decide(_evidence(blank, _raw(1)))
+    assert decision.outcome == "fix_and_flag"
+    assert R.MISSING_ARTIST_OR_ALBUM in decision.reasons
+    # MusicBrainz fills it.
+    assert (blank[0].rel_path, "album") in decision.mb_fields
+
+
+def test_an_album_artist_guessed_from_track_artists_is_flagged() -> None:
+    guessed = _album()
+    guessed = [replace(t, album_artist="") for t in guessed]
+    decision = ae.decide(_evidence(guessed, _raw(1)))
+    assert decision.reasons == (R.MISSING_ARTIST_OR_ALBUM,)
+
+
+def test_a_clean_match_writes_the_release_s_values() -> None:
+    tracks = _album()
+    decision = ae.decide(_evidence(tracks, _raw(1)))
+    rel = tracks[0].rel_path
+    for name in (
+        "title",
+        "artist",
+        "album",
+        "album_artist",
+        "date",
+        "original_date",
+        "release_mbid",
+        "release_group_mbid",
+        "recording_mbid",
+        "track_number",
+        "disc_number",
+        "track_total",
+        "disc_total",
+    ):
+        assert (rel, name) in decision.mb_fields, name
+    names = {f for _, f in decision.mb_fields}
+    assert not names & ae.NEVER_TOUCHED
+    # The stand-in carries no label: an empty value is never written.
+    assert "label" not in names
+    assert decision.mb_values[(rel, "recording_mbid")] == _mbid(100)
+
+
+def test_a_user_field_equal_to_musicbrainz_has_no_effect() -> None:
+    tracks = _album()
+    rel = tracks[0].rel_path
+    decision = ae.decide(
+        _evidence(tracks, _raw(1), provenance={rel: {"title": "user"}})
+    )
+    assert decision.outcome == "auto_fix" and decision.kept_user_fields == frozenset()
+    assert (rel, "title") not in decision.mb_fields
+
+
+def test_a_differing_user_field_is_kept_out_of_both_writers() -> None:
+    tracks = _album()
+    tracks[3] = replace(tracks[3], date="1987")
+    rel = tracks[3].rel_path
+    decision = ae.decide(
+        _evidence(tracks, _raw(1), provenance={rel: {"release_date": "user"}})
+    )
+    assert (rel, "date") in decision.kept_user_fields
+    assert (rel, "date") not in decision.mb_fields
+    assert rel not in [p.rel_path for p in decision.local_patches if p.field == "date"]
+    # The normaliser did want it: the user's edit is why it is not written.
+    assert any(
+        p.rel_path == rel and p.field == "date"
+        for p in _evidence(tracks, _raw(1)).local_patches
+    )
+    assert decision.reasons == (R.YEAR_CONFLICT, R.USER_EDIT_KEPT)
+
+
+@pytest.mark.parametrize("source", ["mb", "heuristic", "import"])
+def test_other_sources_may_be_overwritten(source: str) -> None:
+    tracks = [replace(_album()[0], title="Old Name")] + _album()[1:]
+    rel = tracks[0].rel_path
+    decision = ae.decide(
+        _evidence(tracks, _raw(1), provenance={rel: {"title": source}})
+    )
+    assert (rel, "title") in decision.mb_fields
+    assert decision.kept_user_fields == frozenset()
+
+
+def test_an_exempt_album_is_outside_the_model() -> None:
+    bought = [replace(t, sale_item_id="12345") for t in _album()]
+    decision = ae.decide(_evidence(bought, _raw(1)))
+    assert decision.outcome == "exempt" and decision.exempt == BANDCAMP_PROVENANCE
+    assert decision.reasons == () and decision.mb_fields == frozenset()
+    assert decision.local_patches == () and not decision.writes_musicbrainz
+
+
+def test_a_track_one_artist_difference_no_longer_skips_a_strong_match() -> None:
+    # The old gate (_mb_tags_conflict) kept every tag when track 1's artist
+    # differed from the release's; the evidence weighs the whole album.
+    tracks = _album()
+    tracks[0] = replace(tracks[0], artist="Guest Singer")
+    decision = ae.decide(_evidence(tracks, _raw(1)))
+    assert decision.writes_musicbrainz
+    assert (tracks[0].rel_path, "artist") in decision.mb_fields
+
+
+def test_files_that_all_carry_an_mbid_are_still_held_when_short() -> None:
+    # The old gate trusted any file with a release MBID (is_tagged).
+    tracks = [replace(t, release_mbid=_mbid(1)) for t in _numbered(6)]
+    decision = ae.decide(_evidence(tracks, _release_of(8)))
+    assert decision.outcome == "hold" and decision.mb_fields == frozenset()
+
+
+def test_match_confidence_is_one_seam_over_the_match_evidence() -> None:
+    assert ae.match_confidence(_evidence(_album(), _raw(1)).match) == "confident"
+    assert ae.match_confidence(_evidence(_album()).match) == "reject"
+    late = [replace(t, duration=(t.duration or 0) + 40) for t in _album()]
+    assert ae.match_confidence(_evidence(late, _raw(1)).match) == "reject"
+    three = _evidence(_numbered(3), _release_of(3)).match
+    assert ae.match_confidence(three) == "weak"
+
+
+def test_a_decision_round_trips_through_json() -> None:
+    tracks = _album()
+    tracks[3] = replace(tracks[3], date="1987")
+    decision = ae.decide(_evidence(tracks, _raw(1), _raw(2, date="2013-01-01")))
+    data = decision.to_json()
+    # Codes, in the ticket's order, are what KAMP-841 stores.
+    assert data["reasons"] == ["year_conflict", "several_close_matches"]
+    assert json.loads(json.dumps(data)) == data
+    assert ae.AlbumDecision.from_json(data) == decision
+
+
+# ------------------------------------------------------------ properties
+
+
+def _fuzz_case(seed: int) -> tuple[list[TrackTags], dict[str, Any]]:
+    """A damaged album (the normaliser's generator) and its clean release."""
+    rng = random.Random(seed)
+    tracks = [
+        replace(t, duration=150.0 + i) if t.read_ok else t
+        for i, t in enumerate(random_album(rng))
+    ]
+    count = sum(1 for t in tracks if t.read_ok)
+    release = _raw(
+        1,
+        title="Album",
+        artist="Artist",
+        date="2001",
+        media=[
+            ("CD", [(f"Song {i}", (150 + i - 1) * 1000) for i in range(1, count + 1)])
+        ],
+    )
+    return tracks, release
+
+
+def _fuzz_decision(
+    tracks: Sequence[TrackTags], raw: dict[str, Any]
+) -> ae.AlbumDecision:
+    ranking, release = _ranked(tracks, raw)
+    return ae.decide(ae.build_album_evidence(tracks, ranking, release=release))
+
+
+_SEVERITY = {"auto_fix": 0, "fix_and_flag": 1, "hold": 2, "exempt": 0}
+
+
+@pytest.mark.parametrize("seed", range(200))
+def test_decisions_are_safe_and_never_worse_after_local_repair(seed: int) -> None:
+    tracks, raw = _fuzz_case(seed)
+    decision = _fuzz_decision(tracks, raw)
+    # A hold never writes MusicBrainz data; every non-auto-fix says why.
+    if decision.outcome == "hold":
+        assert decision.mb_fields == frozenset()
+    assert bool(decision.reasons) == (decision.outcome in ("fix_and_flag", "hold"))
+    assert list(decision.reasons) == sorted(decision.reasons, key=ae.REASON_ORDER.index)
+    # Idempotence (amendment 2): after the local patches the outcome is never
+    # worse, a hold stays a hold, and no MusicBrainz data appears from none.
+    after = _fuzz_decision(apply_patches(tracks, decision.local_patches), raw)
+    assert _SEVERITY[after.outcome] <= _SEVERITY[decision.outcome]
+    if decision.outcome == "hold":
+        assert after.outcome == "hold"
+    if not decision.mb_fields:
+        assert not after.mb_fields

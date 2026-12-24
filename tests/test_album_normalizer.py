@@ -1070,8 +1070,12 @@ def test_every_repair_case_is_a_fixed_point_after_one_pass(name: str) -> None:
     assert_fixed_point(tracks, result)
 
 
-def _random_album(rng: random.Random) -> list[TrackTags]:
-    """A plausible album with random damage, including unknown tracks."""
+def random_album(rng: random.Random) -> list[TrackTags]:
+    """A plausible album with random damage, including unknown tracks.
+
+    Public: KAMP-839's evidence fuzz reuses this damage, so both features
+    are checked against the same albums.
+    """
     count = rng.randint(1, 14)
     disc = rng.choice([None, 1])
     tracks = album(
@@ -1117,7 +1121,7 @@ def test_random_damaged_albums_are_idempotent_deterministic_and_safe(
     seed: int,
 ) -> None:
     rng = random.Random(seed)
-    tracks = _random_album(rng)
+    tracks = random_album(rng)
     result = assess_album(tracks)
     assert_fixed_point(tracks, result)
 

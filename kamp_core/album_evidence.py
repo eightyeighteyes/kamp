@@ -32,7 +32,7 @@ never reads the DB.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Mapping, Sequence
 
@@ -648,4 +648,258 @@ def build_album_evidence(
             else _default_pairing(repaired, match.release)
         ),
         fingerprint=dict(fingerprint or {}),
+    )
+
+
+# ---------------------------------------------------------------- decide
+
+#: Below this KAMP-76 evidence score the best candidate is rejected (hold).
+#: Provisional: offline runs could not calibrate it (KAMP-839 build report).
+HOLD_BELOW = 0.6
+#: At or above this the best candidate is confident; between the two it is
+#: weak (fix and flag). Provisional, as above.
+CONFIDENT_AT = 0.85
+
+Confidence = Literal["confident", "weak", "reject"]
+Outcome = Literal["auto_fix", "fix_and_flag", "hold", "exempt"]
+
+
+def match_confidence(match: MatchEvidence) -> Confidence:
+    """How far the best candidate can be trusted: the one seam KAMP-858
+    replaces with a calibrated distance.
+
+    It takes the whole :class:`MatchEvidence` (best, runner-up, margin,
+    track-count comparison, durations), so 858 can change the body without
+    changing the signature. A missing track is not judged here: it is its
+    own reason (incomplete tracklist).
+    """
+    best = match.best
+    if best is None:
+        return "reject"
+    if (
+        best.evidence < HOLD_BELOW
+        or match.extra_files
+        or match.durations_agree is False
+    ):
+        return "reject"
+    # Unknown durations (three tracks or fewer, or no lengths) were never
+    # measured by KAMP-854's calibration: never confident on their own.
+    if best.evidence < CONFIDENT_AT or match.durations_agree is None:
+        return "weak"
+    return "confident"
+
+
+#: Normaliser rules that are guesses about missing artist or album tags.
+_ARTIST_GUESSES = frozenset(
+    {"album_artist.from_track_artists", "album_artist.various_artists"}
+)
+_FILENAME_NUMBERS = "track_number.filename"
+
+FieldKey = tuple[str, str]
+MbValue = str | int | bool
+
+
+@dataclass(frozen=True)
+class AlbumDecision:
+    """What the import should do with one album (plain values: KAMP-841
+    persists it through :meth:`to_json`)."""
+
+    outcome: Outcome
+    #: Every reason that applies, in :data:`REASON_ORDER`. Empty only for
+    #: auto-fix and exempt.
+    reasons: tuple[Reason, ...] = ()
+    #: (rel path, evidence field) -> the value MusicBrainz would write.
+    #: Always empty on a hold.
+    mb_values: Mapping[FieldKey, MbValue] = field(default_factory=dict)
+    #: The normaliser's import patches, minus fields the user edited.
+    local_patches: tuple[TagPatch, ...] = ()
+    #: (rel path, evidence field) a writer would have changed but the user
+    #: edited it.
+    kept_user_fields: frozenset[FieldKey] = frozenset()
+    exempt: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.outcome == "hold" and self.mb_values:
+            raise ValueError("a hold never carries MusicBrainz data")
+
+    @property
+    def mb_fields(self) -> frozenset[FieldKey]:
+        return frozenset(self.mb_values)
+
+    @property
+    def writes_musicbrainz(self) -> bool:
+        return bool(self.mb_values)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome,
+            "reasons": [r.value for r in self.reasons],
+            "mb_values": [
+                [rel, name, v] for (rel, name), v in sorted(self.mb_values.items())
+            ],
+            "local_patches": [
+                {
+                    "rel_path": p.rel_path,
+                    "field": p.field,
+                    "old": p.old,
+                    "new": p.new,
+                    "rule": p.rule,
+                    "basis": p.basis,
+                }
+                for p in self.local_patches
+            ],
+            "kept_user_fields": sorted(
+                [rel, name] for rel, name in self.kept_user_fields
+            ),
+            "exempt": self.exempt,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> AlbumDecision:
+        return cls(
+            outcome=data["outcome"],
+            reasons=tuple(Reason(r) for r in data["reasons"]),
+            mb_values={(rel, name): v for rel, name, v in data["mb_values"]},
+            local_patches=tuple(TagPatch(**p) for p in data["local_patches"]),
+            kept_user_fields=frozenset(
+                (rel, name) for rel, name in data["kept_user_fields"]
+            ),
+            exempt=data["exempt"],
+        )
+
+
+def _source(evidence: AlbumEvidence, rel: str, name: str) -> str | None:
+    prov = PROVENANCE_FIELD.get(name)
+    if prov is None:
+        return None
+    return evidence.provenance.get(rel, {}).get(prov)
+
+
+def _user_owned(evidence: AlbumEvidence, rel: str, name: str) -> bool:
+    source = _source(evidence, rel, name)
+    return source is not None and not mb_may_overwrite(parse_source(source))
+
+
+def _track_values(release: ReleaseValues, track: ReleaseTrack) -> dict[str, MbValue]:
+    """What MusicBrainz writes on one track (empty values are never written)."""
+    medium = next(m for m in release.media if m.position == track.disc)
+    values: dict[str, MbValue] = {
+        "title": track.title,
+        "artist": track.artist,
+        "album": release.title,
+        "album_artist": release.album_artist,
+        "date": release.date,
+        "original_date": release.original_date,
+        "label": release.label,
+        "release_mbid": release.mbid,
+        "release_group_mbid": release.release_group_mbid,
+        "recording_mbid": track.recording_mbid,
+        "track_number": track.position,
+        "disc_number": track.disc,
+        "track_total": medium.track_count,
+        "disc_total": len(release.audio_media),
+        "compilation": normalize_text(release.album_artist) == "various artists",
+    }
+    return {k: v for k, v in values.items() if v != "" and k in MB_OVERWRITE}
+
+
+def _same(name: str, current: Any, mb: MbValue) -> bool:
+    if isinstance(mb, str):
+        return normalize_text(str(current or "")) == normalize_text(mb)
+    return bool(current == mb)
+
+
+def _mb_values(
+    evidence: AlbumEvidence,
+) -> tuple[dict[FieldKey, MbValue], set[FieldKey]]:
+    """(what MusicBrainz would write, user fields it would have changed)."""
+    release = evidence.match.release
+    if release is None:
+        return {}, set()
+    by_path = {t.rel_path: t for t in evidence.tracks if t.read_ok}
+    out: dict[FieldKey, MbValue] = {}
+    kept: set[FieldKey] = set()
+    for rel, (disc, position) in sorted(evidence.pairing.items()):
+        track = release.track_at(disc, position)
+        current = by_path.get(rel)
+        if track is None or current is None:
+            continue
+        for name, value in _track_values(release, track).items():
+            # TrackTags has no label, so a user label is never known equal.
+            now = getattr(current, name, None)
+            if _user_owned(evidence, rel, name):
+                if now is None or not _same(name, now, value):
+                    kept.add((rel, name))
+                continue
+            out[(rel, name)] = value
+    return out, kept
+
+
+def decide(evidence: AlbumEvidence) -> AlbumDecision:
+    """Auto-fix, fix and flag, or hold one album.
+
+    One precedence: every hold reason and every flag reason is collected;
+    any hold reason makes it a hold (listing the flags too), else any flag
+    makes it fix-and-flag, else it is auto-fix. A hold carries no
+    MusicBrainz value. A field the user edited (KAMP-840) is written by
+    neither MusicBrainz nor the normaliser.
+    """
+    if evidence.exempt:
+        return AlbumDecision(outcome="exempt", exempt=evidence.exempt)
+    holds: set[Reason] = set()
+    flags: set[Reason] = set()
+    match = evidence.match
+    if evidence.completeness.unknown_tracks:
+        holds.add(Reason.UNREADABLE_TRACKS)
+    if match.tier == "none":
+        holds.add(Reason.NO_MATCH_FOUND)
+    elif match.tier == "unranked":
+        holds.add(Reason.UNRANKED_MATCH)
+    else:
+        confidence = match_confidence(match)
+        if confidence == "reject":
+            holds.add(Reason.LOW_CONFIDENCE_MATCH)
+        elif confidence == "weak":
+            flags.add(Reason.LOW_CONFIDENCE_MATCH)
+        if match.missing_tracks:
+            holds.add(Reason.INCOMPLETE_TRACKLIST)
+        if match.missing_media:
+            # One whole disc on its own: its tracks are all here.
+            flags.add(Reason.INCOMPLETE_TRACKLIST)
+        if match.close_runner_up:
+            flags.add(Reason.SEVERAL_CLOSE_MATCHES)
+
+    kept: set[FieldKey] = set()
+    local: list[TagPatch] = []
+    for patch in evidence.local_patches:
+        if _user_owned(evidence, patch.rel_path, patch.field):
+            kept.add((patch.rel_path, patch.field))
+        else:
+            local.append(patch)
+    rules = {p.rule for p in local}
+    known = [t for t in evidence.tracks if t.read_ok]
+    repaired = apply_patches(known, local)
+    if any(not t.track_number for t in repaired):
+        holds.add(Reason.NO_TRACK_NUMBERS)
+    elif _FILENAME_NUMBERS in rules:
+        flags.add(Reason.NO_TRACK_NUMBERS)
+    if len(evidence.consistency.distinct_years) > 1:
+        flags.add(Reason.YEAR_CONFLICT)
+    if (
+        any(not t.album.strip() or not t.shown_album_artist.strip() for t in known)
+        or rules & _ARTIST_GUESSES
+    ):
+        flags.add(Reason.MISSING_ARTIST_OR_ALBUM)
+
+    mb, mb_kept = _mb_values(evidence)
+    kept |= mb_kept
+    if kept:
+        flags.add(Reason.USER_EDIT_KEPT)
+    outcome: Outcome = "hold" if holds else "fix_and_flag" if flags else "auto_fix"
+    return AlbumDecision(
+        outcome=outcome,
+        reasons=tuple(r for r in REASON_ORDER if r in holds | flags),
+        mb_values={} if outcome == "hold" else mb,
+        local_patches=tuple(local),
+        kept_user_fields=frozenset(kept),
     )

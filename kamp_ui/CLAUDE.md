@@ -39,13 +39,13 @@ Playlists moved from a Library sub-tab to its own view. Use the same checklist f
 ## Sharing the Library album page's look — KAMP-818
 - **Extract the presentational pieces, not a variant of the whole page.** `TrackList` is about 1,000 stateful lines (tag editing, hero resize, art pan, MusicBrainz, collisions). The shared seam is `AlbumHero` (the hero and its overlay) and `AlbumPlayControls` (queue, next, play), both prop-driven. Every other piece is the `track-list-*` CSS classes. A `variant` threaded through `TrackList` would have put the Library page's editing logic at risk for the sake of a read-only page.
 - **Keep the data hooks, and keep a harness class on the element that replaced it.** The breadcrumb's Wishlist link keeps the old back button's `wishlist-album__back` class, which the CDP driver clicks. A check on button order becomes a check on the set when the layout reorders them.
-- **The CDP harness has no local library album,** so the Library page's side of a shared-component refactor is covered by typecheck and the user's visual pass, not by a driver check. Seeding a local album into `kamp_harness_server.py` would close that gap for the next ticket that touches `TrackList`.
+- **`scripts/kamp_harness_server.py` (the Wishlist CDP stand-in) has no local library album,** so the Library page's side of a shared-component refactor was covered by typecheck and the user's visual pass. Corrected in KAMP-844: the `ElectronRun` path (`scripts/harness`, a real daemon seeded with `build_library`) does have one, and `scripts/drive_mb_dialog.mjs` opens it in `TrackList`. Use that path for a Library-page check.
 
 ## Every view scrolls the same `.main-content` — KAMP-827
 The Library and Wishlist both swap their grid for an album page, so the grid unmounts and its offset is lost. `useRetainedScroll(key)` (`hooks/useRetainedScroll.ts`) keeps one offset per view across that swap. App's `viewScrollRef` already covers tab switches; the hook covers only the swap.
 - **Read and write the offset only while the grid's own pane is active** (`closest('.view-pane--active')`). Every pane stays mounted, and they all share one scroller. A grid that mounts or unmounts in the background (an album opened from another view, a bought wishlist page closing) would otherwise move the visible view or save its offset.
 - **Native `loading="lazy"` needs no help after a restore.** The layout effect scrolls before paint, so the cards are on screen when the browser decides what to load.
-- **The harness has no local library album** (the KAMP-818 note), so the Library's side of the shared hook is covered by typecheck only.
+- **`kamp_harness_server.py` has no local library album** (the KAMP-818 note), so the Library's side of the shared hook is covered by typecheck only. The `ElectronRun` path has one (KAMP-844).
 - **Run a new `verify_wishlist_view.mjs` phase in the full driver, not just `--only`.** The phases share one scratch DB. KAMP-826's purchase phase bought `a:1000010`, which the remove phase right-clicks later. Run alone, every phase passed. Run in full, the remove phase failed and the grid count was off by one. Before picking a seeded row for a phase that buys or removes, grep the driver for its id.
 
 ## A per-track "where does this go" rule is a shared helper — KAMP-828
@@ -68,6 +68,19 @@ Re-check can rename the open album: it strips "(Disc 1)" or joins an album artis
 - **A render-diff proves less than it looks.** `renderToStaticMarkup` of old inline markup against the new component (esbuild bundle, run in a scratchpad) shows the presentational markup is unchanged apart from the added a11y attributes. It runs no effects and no state, so hydration and selection behaviour are covered by typecheck, the unchanged state code and a visual pass. Give it a positive control (perturb a class, expect a diff).
 - **A button's `aria-label` must contain its visible text** (WCAG 2.5.3): "MB: use MusicBrainz value", not "Use MusicBrainz value".
 - **A control inside an `overflow: hidden` container goes in the INSET ring block** of the `:focus-visible` allowlist in `layout.css` (`.mb-toggle__btn`).
+
+## Bulk choice, diffs-only and More fields in the MusicBrainz dialog — KAMP-844
+The dialog's decisions are pure functions in `shared/mbDialogState.ts` (rows, counts, `bulkState`, `applyAll`, filters, keymap, focus trap); the modal renders them and keeps KAMP-843's state machine.
+- **A dialog that holds focus must stop EVERY key at its document listener, not just the keys it handles.** App's shortcuts are window listeners below it. Left/Right skipped tracks under the dialog, and Space toggled playback; worse, App's `preventDefault` on Space stopped the focused button activating at all. `preventDefault` only for the keys the dialog acts on, so Space and Enter still activate a focused button. Prove it with a window `keydown` spy plus a document capture spy (which shows the keys were delivered), and a mutant that removes the stop.
+- **Hydration replaces the track choices, so a bulk choice made before it is half lost** and the header reads Mixed. The bulk controls, A/L and Apply wait for the release; the count says "Loading…".
+- **A row whose MusicBrainz value is empty is not applicable:** not counted, not bulk-set, no toggle, default local. Apply would write `''` for a track title. Compare album rows against the hydrated release (what Apply writes), not the shallow candidate.
+- **Compare an album field across every local track.** Reading only the first hid a split album; a split reads "differs across tracks" with a per-track breakdown, and counts as differing even where MB agrees with most tracks.
+- **A read-only row must not announce a choice.** `FieldDiffRow`'s optional props (`differs`, `description`, `loud`, `flag`, `children`, `rowId`) render nothing when unset; a raw render-diff of KAMP-843's cases against the old component (22 cases) showed zero bytes changed.
+- **Return focus to a ref the caller passes (`returnFocusTo`), not only to the opener read at mount.** The pill is disabled while searching, so focus may have left it before the dialog opens.
+- **Derive "expanded" (`override ?? differs > 0`), don't store it:** the data arrives with hydration, after the candidate-change reset ran.
+- **Stub an external service in the Electron harness with CDP `Fetch`**, not a product change (`scripts/harness/README.md`, KAMP-844 example): CORS headers on every fulfilled response, answer a paused `OPTIONS`, listen on `app.ws` yourself, answer every paused request. Holding one request lets a driver check a loading state.
+- **For a mutant control, start each bulk check from a state set by per-row clicks,** or a failed check changes what the next one sees and the expected-failure list becomes order-dependent. Put a key-leak check last: a leaked `?` opens an overlay that swallows keys.
+- **`harness-electron.yml` is non-required and path-filtered** (harness and drivers, not `kamp_ui/src`). A renderer-only change to the dialog does not rerun it: use `workflow_dispatch`.
 
 ## Sandboxed iframes (community extensions)
 

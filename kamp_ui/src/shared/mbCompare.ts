@@ -57,19 +57,33 @@ export function trackKey(disc: number, num: number): string {
   return `${disc}-${num}`
 }
 
+/**
+ * The MB track that matches a local track, and how far the match had to move
+ * between discs: 0 for an exact match, +1 or -1 for the disc fallback
+ * (disc=0 vs disc=1 is common). The one matcher: `findMBTrack` is its `mb`,
+ * so the dialog, Apply and anything that reuses them can never pair tracks
+ * differently. A shift is shown loudly (KAMP-844): it may be a wrong pair.
+ */
+export function matchMBTrack<M extends MBTrackLike>(
+  release: { tracks: M[] },
+  local: { disc_number: number; track_number: number }
+): { mb: M; discShift: number } | undefined {
+  for (const shift of [0, 1, -1]) {
+    const mb = release.tracks.find(
+      (t) => t.disc_number === local.disc_number + shift && t.track_number === local.track_number
+    )
+    if (mb) return { mb, discShift: shift }
+  }
+  return undefined
+}
+
 // Look up the MB track that matches a local track, with disc-normalisation
 // fallback (disc=0 vs disc=1 mismatch is common).
 export function findMBTrack<M extends MBTrackLike>(
   release: { tracks: M[] },
   local: { disc_number: number; track_number: number }
 ): M | undefined {
-  const byKey = (d: number, n: number): M | undefined =>
-    release.tracks.find((t) => t.disc_number === d && t.track_number === n)
-  return (
-    byKey(local.disc_number, local.track_number) ??
-    byKey(local.disc_number + 1, local.track_number) ??
-    byKey(local.disc_number - 1, local.track_number)
-  )
+  return matchMBTrack(release, local)?.mb
 }
 
 // MB must actually have a credit, and it must differ from what we hold.
@@ -77,17 +91,66 @@ export function artistDiffers(mb: { artist: string }, local: { artist: string })
   return !!mb.artist && mb.artist !== local.artist
 }
 
+const LOCAL_ALBUM_FIELD: Record<AlbumFieldId, keyof LocalAlbumLike> = {
+  title: 'album',
+  album_artist: 'album_artist',
+  release_date: 'release_date',
+  label: 'label'
+}
+
+export type AlbumFieldComparison = {
+  /** The one local value when every track agrees, else ''. */
+  local: string
+  uniform: boolean
+  /** Split across tracks, or uniform and unlike MB's value. */
+  differs: boolean
+  /** Each local value with its track count, most common first; [] when uniform. */
+  breakdown: Array<{ value: string; count: number }>
+}
+
+/**
+ * Compare an album field across EVERY local track (KAMP-844). Reading only
+ * the first track hid a split album: one track dated 2023 among four dated
+ * 2024 looked like agreement. A split counts as differing even when MB agrees
+ * with most tracks, because choosing MB is what makes them agree.
+ */
+export function albumFieldComparison(
+  localTracks: LocalAlbumLike[],
+  field: AlbumFieldId,
+  mbValue: string
+): AlbumFieldComparison {
+  const counts = new Map<string, number>()
+  for (const t of localTracks) {
+    const v = t[LOCAL_ALBUM_FIELD[field]]
+    counts.set(v, (counts.get(v) ?? 0) + 1)
+  }
+  if (counts.size <= 1) {
+    const local = counts.size === 1 ? [...counts.keys()][0] : ''
+    return { local, uniform: true, differs: local !== mbValue, breakdown: [] }
+  }
+  const breakdown = [...counts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+  return { local: '', uniform: false, differs: true, breakdown }
+}
+
 // Album-level defaults come from the shallow candidate, so they're available
-// before hydration and survive the shallow -> hydrated swap untouched.
+// before hydration and survive the shallow -> hydrated swap untouched. MB is
+// the default only where it differs AND has a value: an empty MB value is
+// nothing to apply (KAMP-844).
 export function defaultAlbumSelection(
   candidate: CandidateLike,
   localTracks: LocalAlbumLike[]
 ): Record<AlbumFieldId, Choice> {
+  const pick = (field: AlbumFieldId): Choice =>
+    candidate[field] !== '' && albumFieldComparison(localTracks, field, candidate[field]).differs
+      ? 'mb'
+      : 'local'
   return {
-    title: candidate.title !== localTracks[0]?.album ? 'mb' : 'local',
-    album_artist: candidate.album_artist !== localTracks[0]?.album_artist ? 'mb' : 'local',
-    release_date: candidate.release_date !== localTracks[0]?.release_date ? 'mb' : 'local',
-    label: candidate.label !== localTracks[0]?.label ? 'mb' : 'local'
+    title: pick('title'),
+    album_artist: pick('album_artist'),
+    release_date: pick('release_date'),
+    label: pick('label')
   }
 }
 
@@ -99,8 +162,9 @@ export function defaultTrackSelection(
   for (const local of localTracks) {
     const mb = findMBTrack(release, local)
     if (!mb) continue
+    // An empty MB title would patch the title to '' on Apply: keep local.
     tracks[trackKey(local.disc_number, local.track_number)] =
-      mb.title !== local.title ? 'mb' : 'local'
+      mb.title !== '' && mb.title !== local.title ? 'mb' : 'local'
   }
   return tracks
 }
@@ -137,4 +201,11 @@ export function describeDiff(name: string, local: string, mb: string, choice: Ch
   const shownMb = mb === local ? 'same' : mb || 'empty'
   const using = choice === 'mb' ? 'MusicBrainz' : 'local'
   return `${name}: local ${shownLocal}, MusicBrainz ${shownMb}, using ${using}`
+}
+
+// Accessible name for a row with no choice (KAMP-844's number and info rows):
+// both values and what the row is, never "using ...", which it can't do.
+export function describeReadOnly(name: string, local: string, mb: string, note: string): string {
+  const shownMb = mb === local ? 'same' : mb || 'empty'
+  return `${name}: local ${local || 'empty'}, MusicBrainz ${shownMb}, ${note}`
 }

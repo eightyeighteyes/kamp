@@ -1,14 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  albumFieldComparison,
   artistDiffers,
   defaultAlbumSelection,
   defaultTrackArtistSelection,
   defaultTrackSelection,
   describeDiff,
+  describeReadOnly,
   findMBTrack,
   isDiff,
   isOverridden,
+  matchMBTrack,
   trackKey
 } from './mbCompare.ts'
 
@@ -88,13 +91,75 @@ const candidate = {
   label: ''
 }
 
-test('defaultAlbumSelection picks mb only where the field differs', () => {
+test('defaultAlbumSelection picks mb only where the field differs and MB has a value', () => {
+  // KAMP-844: the label differs, but MB's is empty, so there is nothing to
+  // apply (handleMBApply skips an empty MB label anyway): it stays local.
   assert.deepEqual(defaultAlbumSelection(candidate, [localTrack(1, 1)]), {
     title: 'local',
     album_artist: 'mb',
     release_date: 'local',
-    label: 'mb'
+    label: 'local'
   })
+})
+
+test('defaultAlbumSelection compares every local track, not just the first', () => {
+  const split = [localTrack(1, 1), localTrack(1, 2), { ...localTrack(1, 3), release_date: '2000' }]
+  assert.equal(defaultAlbumSelection(candidate, split).release_date, 'mb')
+})
+
+// ---------------------------------------------------------------- KAMP-844
+
+test('matchMBTrack reports the disc shift of the fallback, and findMBTrack is its mb', () => {
+  const release = { tracks: [mbTrack(1, 1, 'a'), mbTrack(2, 4, 'd')] }
+  assert.deepEqual(matchMBTrack(release, localTrack(1, 1)), { mb: release.tracks[0], discShift: 0 })
+  assert.deepEqual(matchMBTrack(release, localTrack(1, 4)), { mb: release.tracks[1], discShift: 1 })
+  assert.deepEqual(matchMBTrack(release, localTrack(2, 1)), {
+    mb: release.tracks[0],
+    discShift: -1
+  })
+  assert.equal(matchMBTrack(release, localTrack(1, 9)), undefined)
+  for (const local of [localTrack(1, 1), localTrack(1, 4), localTrack(2, 1), localTrack(1, 9)]) {
+    assert.equal(findMBTrack(release, local), matchMBTrack(release, local)?.mb)
+  }
+})
+
+test('albumFieldComparison on a uniform album', () => {
+  const c = albumFieldComparison([localTrack(1, 1), localTrack(1, 2)], 'release_date', '2001')
+  assert.deepEqual(c, { local: '2001', uniform: true, differs: false, breakdown: [] })
+})
+
+test('albumFieldComparison on a split album lists every value, most common first', () => {
+  const locals = [1, 2, 3, 4].map((n) => ({ ...localTrack(1, n), release_date: '2024' }))
+  locals.push({ ...localTrack(1, 5), release_date: '2023' })
+  const c = albumFieldComparison(locals, 'release_date', '2024')
+  assert.equal(c.uniform, false)
+  // Split, so it differs even though MB agrees with four of five tracks.
+  assert.equal(c.differs, true)
+  assert.equal(c.local, '')
+  assert.deepEqual(c.breakdown, [
+    { value: '2024', count: 4 },
+    { value: '2023', count: 1 }
+  ])
+})
+
+test('albumFieldComparison with no local tracks compares an empty local value', () => {
+  assert.deepEqual(albumFieldComparison([], 'label', 'L'), {
+    local: '',
+    uniform: true,
+    differs: true,
+    breakdown: []
+  })
+})
+
+test('defaultTrackSelection keeps local where MB has no title', () => {
+  const release = { tracks: [mbTrack(1, 1, '')] }
+  assert.deepEqual(defaultTrackSelection(release, [localTrack(1, 1, 'Kept')]), { '1-1': 'local' })
+})
+
+test('describeReadOnly never announces a choice', () => {
+  const d = describeReadOnly('Track 4 disc', '1', '2', 'comparison only, not applied')
+  assert.equal(d, 'Track 4 disc: local 1, MusicBrainz 2, comparison only, not applied')
+  assert.ok(!d.includes('using'))
 })
 
 test('defaultAlbumSelection with no local tracks treats every non-empty field as different', () => {

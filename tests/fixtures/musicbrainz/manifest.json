@@ -4,6 +4,6 @@
     "synthetic": true,
     "source_url": null,
     "licence": "Hand-written for this repository; no MusicBrainz data (so no CC0/CC BY-NC-SA terms apply).",
-    "note": "Invented releases shaped like MusicBrainz /ws/2 data. scripts/harness/tagcompare/standin.py renders them as MusicBrainz XML. Covers a clean single-disc album with a longer edition, a two-disc set whose track numbers restart per disc, a Various Artists compilation with per-track credits, and an EP whose files carry no track numbers. Built for KAMP-834 without any request to musicbrainz.org; real responses may be recorded later from a user-run baseline."
+    "note": "Invented releases shaped like MusicBrainz /ws/2 data. scripts/harness/tagcompare/standin.py renders them as MusicBrainz XML. Covers a clean single-disc album with a longer edition, a two-disc set whose track numbers restart per disc, a Various Artists compilation with per-track credits, and an EP whose files carry no track numbers. KAMP-76 added four multi-edition albums that share recordings across editions: identical digital, CD and 12-inch vinyl editions (vinyl side numbers A1..B2); a deluxe CD with two bonus tracks beside the plain digital edition; two digital-only editions whose lengths differ by 20 s per track; and an edition with no medium format and no track lengths beside a digital one. Built for KAMP-834 without any request to musicbrainz.org; real responses may be recorded later from a user-run baseline."
   }
 }

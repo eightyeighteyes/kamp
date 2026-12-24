@@ -8,6 +8,9 @@
   --text-dim: #888;
   --accent: #7c86e1;
   --accent-dim: #252b5c;
+  /* --error, --mb-warning and --mb-safe: first-paint fallback only. applyTheme
+     overrides them per palette from shared/theme.ts, where contrast.test.ts
+     guards them. */
   --error: #e06c75;
   --mb-warning: #e8a838;
   --mb-warning-bg: rgba(232, 168, 56, 0.1);

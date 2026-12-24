@@ -36,6 +36,12 @@ export type ThemeTokens = {
   accentDim: string
   /** Text rendered on a filled accent surface (e.g. play button label). Black or white depending on accent luminance. */
   textOnAccent: string
+  /** Error text and borders. */
+  error: string
+  /** MusicBrainz diff: the MB value differs from the local one. */
+  mbWarning: string
+  /** MusicBrainz diff: the MB value matches the local one. */
+  mbSafe: string
 }
 
 export const themes: Record<ThemeName, ThemeTokens> = {
@@ -48,7 +54,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#888888',
     accent: '#7c86e1',
     accentDim: '#252b5c',
-    textOnAccent: '#000000'
+    textOnAccent: '#000000',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'strawberry-switchblade': {
     bg: '#180107',
@@ -59,7 +68,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#9a7a82',
     accent: '#e8305a',
     accentDim: '#3d0d1a',
-    textOnAccent: '#ffffff'
+    textOnAccent: '#ffffff',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'beach-house': {
     bg: '#0c1014',
@@ -70,7 +82,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#6a8090',
     accent: '#5fb3c4',
     accentDim: '#102830',
-    textOnAccent: '#000000'
+    textOnAccent: '#000000',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   blackpink: {
     bg: '#000000',
@@ -81,7 +96,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#9a7088',
     accent: '#f72585',
     accentDim: '#3d0525',
-    textOnAccent: '#ffffff'
+    textOnAccent: '#ffffff',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'deep-purple': {
     bg: '#0a0810',
@@ -92,7 +110,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#7868a0',
     accent: '#9b5de5',
     accentDim: '#280d50',
-    textOnAccent: '#ffffff'
+    textOnAccent: '#ffffff',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'green-day': {
     bg: '#0d100a',
@@ -103,7 +124,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#7a9060',
     accent: '#78d42a',
     accentDim: '#1e3a08',
-    textOnAccent: '#000000'
+    textOnAccent: '#000000',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'foxy-brown': {
     bg: '#100c08',
@@ -114,7 +138,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#9a7a50',
     accent: '#c8882a',
     accentDim: '#3a2008',
-    textOnAccent: '#000000'
+    textOnAccent: '#000000',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   },
   'golden-smog': {
     bg: '#0f0e09',
@@ -125,7 +152,10 @@ export const themes: Record<ThemeName, ThemeTokens> = {
     textDim: '#8a8060',
     accent: '#c8a832',
     accentDim: '#322800',
-    textOnAccent: '#000000'
+    textOnAccent: '#000000',
+    error: '#e06c75',
+    mbWarning: '#e8a838',
+    mbSafe: '#4ec9a0'
   }
 }
 
@@ -149,4 +179,7 @@ export function applyTheme(name: ThemeName, el: HTMLElement): void {
   el.style.setProperty('--accent', t.accent)
   el.style.setProperty('--accent-dim', t.accentDim)
   el.style.setProperty('--text-on-accent', t.textOnAccent)
+  el.style.setProperty('--error', t.error)
+  el.style.setProperty('--mb-warning', t.mbWarning)
+  el.style.setProperty('--mb-safe', t.mbSafe)
 }

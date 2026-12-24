@@ -6,6 +6,17 @@ import type {
   MusicBrainzTrack,
   Track
 } from '../api/client'
+import {
+  artistDiffers,
+  defaultAlbumSelection,
+  defaultTrackArtistSelection,
+  defaultTrackSelection,
+  findMBTrack,
+  trackKey
+} from '../../../shared/mbCompare'
+import { CandidateNav } from './CandidateNav'
+import { FieldDiffRow } from './FieldDiffRow'
+import { ReasonChip } from './ReasonChip'
 
 // Fields that can be toggled between local and MB values.
 type FieldId = 'title' | 'album_artist' | 'release_date' | 'label'
@@ -47,104 +58,19 @@ type Props = {
   onClose: () => void
 }
 
-function trackKey(disc: number, num: number): TrackKey {
-  return `${disc}-${num}`
-}
-
-// Look up the MB track that matches a local track, with disc-normalisation
-// fallback (disc=0 vs disc=1 mismatch is common).
-function findMBTrack(
-  release: MusicBrainzRelease,
-  local: Track
-): (typeof release.tracks)[number] | undefined {
-  const byKey = (d: number, n: number): (typeof release.tracks)[number] | undefined =>
-    release.tracks.find((t) => t.disc_number === d && t.track_number === n)
-  return (
-    byKey(local.disc_number, local.track_number) ??
-    byKey(local.disc_number + 1, local.track_number) ??
-    byKey(local.disc_number - 1, local.track_number)
-  )
-}
-
-// Album-level defaults come from the shallow candidate, so they're available
-// before hydration and survive the shallow → hydrated swap untouched.
-function defaultAlbumSelection(
-  candidate: MusicBrainzCandidate,
-  localTracks: Track[]
-): Record<FieldId, 'local' | 'mb'> {
-  return {
-    title: candidate.title !== localTracks[0]?.album ? 'mb' : 'local',
-    album_artist: candidate.album_artist !== localTracks[0]?.album_artist ? 'mb' : 'local',
-    release_date: candidate.release_date !== localTracks[0]?.release_date ? 'mb' : 'local',
-    label: candidate.label !== localTracks[0]?.label ? 'mb' : 'local'
-  }
-}
-
-function defaultTrackSelection(
-  release: MusicBrainzRelease,
-  localTracks: Track[]
-): Record<TrackKey, 'local' | 'mb'> {
-  const tracks: Record<TrackKey, 'local' | 'mb'> = {}
-  for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb) continue
-    const key = trackKey(local.disc_number, local.track_number)
-    tracks[key] = mb.title !== local.title ? 'mb' : 'local'
-  }
-  return tracks
-}
-
-// An artist row only exists where MB and local disagree, so its default is
-// always 'mb' — there is nothing to choose on rows that already agree.
-function defaultTrackArtistSelection(
-  release: MusicBrainzRelease,
-  localTracks: Track[]
-): Record<TrackKey, 'local' | 'mb'> {
-  const artists: Record<TrackKey, 'local' | 'mb'> = {}
-  for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb || !artistDiffers(mb, local)) continue
-    artists[trackKey(local.disc_number, local.track_number)] = 'mb'
-  }
-  return artists
-}
-
-// MB must actually have a credit, and it must differ from what we hold.
-function artistDiffers(mb: MusicBrainzTrack, local: Track): boolean {
-  return !!mb.artist && mb.artist !== local.artist
-}
-
-function Toggle({
-  side,
-  onChange
-}: {
-  side: 'local' | 'mb'
-  onChange: (v: 'local' | 'mb') => void
-}): React.JSX.Element {
-  return (
-    <div className="mb-toggle" role="group" aria-label="Choose value">
-      <button
-        className={`mb-toggle__btn${side === 'local' ? ' mb-toggle__btn--active' : ''}`}
-        onClick={() => onChange('local')}
-        type="button"
-      >
-        Local
-      </button>
-      <button
-        className={`mb-toggle__btn${side === 'mb' ? ' mb-toggle__btn--active' : ''}`}
-        onClick={() => onChange('mb')}
-        type="button"
-      >
-        MB
-      </button>
-    </div>
-  )
-}
-
 const FIELD_LABELS: Record<FieldId, string> = {
   title: 'Album',
   album_artist: 'Artist',
   release_date: 'Release Date',
+  label: 'Label'
+}
+
+// Names for assistive tech: the visible labels alone ("Album", "Artist") would
+// leave "Artist" ambiguous between the album artist and a track's artist.
+const FIELD_A11Y_NAMES: Record<FieldId, string> = {
+  title: 'Album title',
+  album_artist: 'Album artist',
+  release_date: 'Release date',
   label: 'Label'
 }
 
@@ -304,35 +230,13 @@ export function MusicBrainzModal({
             MusicBrainz — {candidate.title}
           </h2>
           <div className="mb-modal__header-right">
-            {candidates.length > 1 && (
-              <div className="mb-modal__nav" role="group" aria-label="Switch candidate">
-                <button
-                  className="mb-modal__nav-btn"
-                  type="button"
-                  aria-label="Previous candidate"
-                  disabled={candidateIndex === 0}
-                  onClick={() => setCandidateIndex((i) => i - 1)}
-                >
-                  ‹
-                </button>
-                <span className="mb-modal__nav-count">
-                  {candidateIndex + 1} / {candidates.length}
-                </span>
-                <button
-                  className="mb-modal__nav-btn"
-                  type="button"
-                  aria-label="Next candidate"
-                  disabled={candidateIndex === candidates.length - 1}
-                  onClick={() => setCandidateIndex((i) => i + 1)}
-                >
-                  ›
-                </button>
-              </div>
-            )}
-            {candidate.is_current && <span className="mb-modal__release-type">Current</span>}
-            {candidate.release_type && (
-              <span className="mb-modal__release-type">{candidate.release_type}</span>
-            )}
+            <CandidateNav
+              index={candidateIndex}
+              count={candidates.length}
+              onSelect={setCandidateIndex}
+            />
+            {candidate.is_current && <ReasonChip>Current</ReasonChip>}
+            {candidate.release_type && <ReasonChip>{candidate.release_type}</ReasonChip>}
           </div>
         </div>
 
@@ -340,28 +244,18 @@ export function MusicBrainzModal({
         <div className="mb-modal__body">
           {/* Album-level fields */}
           <div className="mb-modal__section-label">Album</div>
-          {albumFieldRows.map(({ field, localVal, mbVal }) => {
-            const isDiff = localVal !== mbVal
-            const chosen = sel.album[field]
-            return (
-              <div key={field} className="mb-cmp-row">
-                <span className="mb-cmp-row__label">{FIELD_LABELS[field]}</span>
-                <Toggle side={sel.album[field]} onChange={(v) => setAlbumField(field, v)} />
-                <div className="mb-cmp-row__values">
-                  <span
-                    className={`mb-cmp-row__local${chosen === 'mb' && isDiff ? ' mb-cmp-row__local--overridden' : ''}`}
-                  >
-                    {localVal || <em style={{ opacity: 0.4 }}>empty</em>}
-                  </span>
-                  <span
-                    className={`mb-cmp-row__mb${isDiff ? ' mb-cmp-row__mb--diff' : ' mb-cmp-row__mb--same'}`}
-                  >
-                    {mbVal || <em style={{ opacity: 0.4 }}>empty</em>}
-                  </span>
-                </div>
-              </div>
-            )
-          })}
+          {albumFieldRows.map(({ field, localVal, mbVal }) => (
+            <FieldDiffRow
+              key={field}
+              label={FIELD_LABELS[field]}
+              a11yName={FIELD_A11Y_NAMES[field]}
+              local={localVal}
+              mb={mbVal}
+              choice={sel.album[field]}
+              onChoose={(v) => setAlbumField(field, v)}
+              emptyText="empty"
+            />
+          ))}
 
           {/* Track-level titles (available once the candidate is hydrated) */}
           <div className="mb-modal__section-label">Tracks</div>
@@ -401,47 +295,32 @@ export function MusicBrainzModal({
                 )
               }
 
-              const isDiff = local.title !== mb.title
-              const chosen = sel.tracks[key] ?? 'local'
               // Artist gets its own row, but only where MB actually disagrees:
               // on a single-artist album every track would otherwise carry a
               // redundant row with nothing to choose (KAMP-583).
               const showArtist = artistDiffers(mb, local)
-              const artistChosen = sel.trackArtists[key] ?? 'local'
+              const trackLabel = `${local.disc_number > 1 ? `${local.disc_number}-` : ''}${local.track_number}`
               return (
                 <React.Fragment key={local.id}>
-                  <div className="mb-cmp-row">
-                    <span className="mb-cmp-row__label">
-                      {local.disc_number > 1 ? `${local.disc_number}-` : ''}
-                      {local.track_number}
-                    </span>
-                    <Toggle side={chosen} onChange={(v) => setTrackField(key, v)} />
-                    <div className="mb-cmp-row__values">
-                      <span
-                        className={`mb-cmp-row__local${chosen === 'mb' && isDiff ? ' mb-cmp-row__local--overridden' : ''}`}
-                      >
-                        {local.title}
-                      </span>
-                      <span
-                        className={`mb-cmp-row__mb${isDiff ? ' mb-cmp-row__mb--diff' : ' mb-cmp-row__mb--same'}`}
-                      >
-                        {mb.title}
-                      </span>
-                    </div>
-                  </div>
+                  <FieldDiffRow
+                    label={trackLabel}
+                    a11yName={`Track ${trackLabel} title`}
+                    local={local.title}
+                    mb={mb.title}
+                    choice={sel.tracks[key] ?? 'local'}
+                    onChoose={(v) => setTrackField(key, v)}
+                  />
                   {showArtist && (
-                    <div className="mb-cmp-row mb-cmp-row--sub">
-                      <span className="mb-cmp-row__label mb-cmp-row__label--sub">artist</span>
-                      <Toggle side={artistChosen} onChange={(v) => setTrackArtistField(key, v)} />
-                      <div className="mb-cmp-row__values">
-                        <span
-                          className={`mb-cmp-row__local${artistChosen === 'mb' ? ' mb-cmp-row__local--overridden' : ''}`}
-                        >
-                          {local.artist || <em style={{ opacity: 0.4 }}>empty</em>}
-                        </span>
-                        <span className="mb-cmp-row__mb mb-cmp-row__mb--diff">{mb.artist}</span>
-                      </div>
-                    </div>
+                    <FieldDiffRow
+                      variant="sub"
+                      label="artist"
+                      a11yName={`Track ${trackLabel} artist`}
+                      local={local.artist}
+                      mb={mb.artist}
+                      choice={sel.trackArtists[key] ?? 'local'}
+                      onChoose={(v) => setTrackArtistField(key, v)}
+                      emptyText="empty"
+                    />
                   )}
                 </React.Fragment>
               )

@@ -740,6 +740,8 @@ html[data-fullscreen='true'] .view-tabs {
 /* KAMP-598: inset ring for controls inside overflow:hidden / tight containers,
    where a 2px OUTWARD outline would be clipped (audited cases). */
 .view-mode-btn:focus-visible,
+/* KAMP-843: .mb-toggle is overflow:hidden, so an outward ring would be clipped. */
+.mb-toggle__btn:focus-visible,
 .hero-art-btn:focus-visible,
 .search-clear:focus-visible,
 .track-title:focus-visible,

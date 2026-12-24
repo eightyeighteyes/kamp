@@ -165,6 +165,179 @@
   border-bottom: 1px solid var(--border);
 }
 
+/* KAMP-844: bulk choice, diffs-only filter, More fields --------------------
+   New text uses --text, --mb-warning or --mb-safe (contrast-tested in every
+   palette), never --text-dim. Show/hide is a display toggle, never a height
+   animation (kamp_ui/CLAUDE.md). */
+
+/* All local | Mixed | All MusicBrainz */
+.mb-bulk {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+}
+
+.mb-bulk__label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 72px;
+}
+
+.mb-bulk__segments {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mb-bulk__btn {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  background: none;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.1s,
+    color 0.1s;
+}
+
+.mb-bulk__btn + .mb-bulk__btn {
+  border-left: 1px solid var(--border);
+}
+
+.mb-bulk__btn--active {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+/* Mixed reflects the rows; it is never a choice. */
+.mb-bulk__btn--mixed {
+  cursor: default;
+  font-style: italic;
+}
+
+.mb-bulk__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.mb-bulk__count {
+  font-size: 11px;
+  color: var(--mb-warning);
+  white-space: nowrap;
+}
+
+/* The page-level bar sits between the header and the scrolling body. */
+.mb-modal__bulkbar {
+  padding: 4px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Diffs-only filter line */
+.mb-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 0 6px;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.mb-filter__btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.mb-filter__btn[aria-pressed='true'] {
+  background: var(--surface-hover);
+}
+
+/* More fields: a header button that shows or hides its rows instantly. */
+.mb-more {
+  margin: 4px 0 8px;
+}
+
+.mb-more__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 0;
+  background: none;
+  border: none;
+  border-top: 1px dashed var(--border);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mb-more__count {
+  color: var(--mb-warning);
+  font-weight: 500;
+}
+
+.mb-more__count--none {
+  color: var(--mb-safe);
+}
+
+.mb-more__note {
+  font-size: 11px;
+  font-style: italic;
+  color: var(--text);
+  padding: 0 0 4px;
+}
+
+/* A number difference that may be a wrong pairing: loud, not subtle. */
+.mb-cmp-row--loud {
+  box-shadow: inset 3px 0 0 var(--mb-warning);
+  padding-left: 8px;
+}
+
+.mb-cmp-row--loud .mb-cmp-row__label {
+  color: var(--mb-warning);
+  font-weight: 700;
+}
+
+.mb-cmp-row__flag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--mb-warning);
+}
+
+/* "differs across tracks": each local value with its track count. */
+.mb-cmp-row__breakdown {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  font-size: 11px;
+  color: var(--text);
+}
+
+/* Local and MusicBrainz track counts differ. */
+.mb-warning-banner {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--mb-warning);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
 /* Unmatched track row */
 .mb-cmp-row--unmatched .mb-cmp-row__label,
 .mb-cmp-row--unmatched .mb-cmp-row__local {

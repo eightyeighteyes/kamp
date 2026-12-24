@@ -30,7 +30,9 @@ FATAL_EXIT = 70
 @dataclass
 class ChildResult:
     exit_code: int | None
-    outcomes: list[dict[str, str]] = field(default_factory=list)
+    #: One record per item: strings, plus ``release_score`` (a dict) when
+    #: the tree logged a KAMP-76 choice.
+    outcomes: list[dict[str, Any]] = field(default_factory=list)
     index_watch: dict[str, Any] = field(default_factory=dict)
     index_library: dict[str, Any] = field(default_factory=dict)
     log: str = ""

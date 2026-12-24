@@ -68,15 +68,28 @@ class KampMusicBrainzTagger(BaseTagger):
             failure (propagated to host).
         """
         # Lazy imports: probe runs at module import time; keep module-level clean.
+        from kamp_core.release_scoring import ObservedTrack
         from kamp_daemon.tagger import lookup_release_from_tracks
 
-        # Only (artist, title, album) go into the query: what MusicBrainz is
-        # asked is unchanged by KAMP-837 (KAMP-76 owns that).
-        track_data = [(t.artist, t.title, t.album) for t in tracks]
+        # Only artist, title and album go into the queries (unchanged by
+        # KAMP-76). The rest is evidence: KAMP-76 scores each candidate
+        # release against the files' numbers, discs and lengths.
+        observed = [
+            ObservedTrack(
+                title=t.title,
+                artist=t.artist,
+                album=t.album,
+                album_artist=t.album_artist,
+                track_number=t.track_number,
+                disc_number=t.disc_number,
+                duration=t.duration,
+            )
+            for t in tracks
+        ]
 
         # Let TaggingError propagate — the host (pipeline_impl.py) is responsible
         # for deciding whether to quarantine on lookup failure.
-        release = lookup_release_from_tracks(track_data)
+        release = lookup_release_from_tracks(observed)
         matches = match_release_tracks(tracks, release, copy_keys)
         return [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
 

@@ -40,6 +40,10 @@ class TrackMetadata:
     total_discs: int = 0
     total_tracks: int = 0  # tracks on this track's disc (the medium)
     original_date: str = ""  # first release of the release group
+    # KAMP-76: the file's length in seconds, 0.0 = unknown. Appended last and
+    # defaulted like the KAMP-837 fields. The MusicBrainz tagger compares it
+    # with each candidate release's track lengths.
+    duration: float = 0.0
 
 
 @dataclass

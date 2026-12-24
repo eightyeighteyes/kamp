@@ -643,6 +643,9 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
     repairs = {
         o["item"]: o.get("local_repair", "") for o in (child.outcomes if child else [])
     }
+    release_scores = {
+        o["item"]: o.get("release_score") for o in (child.outcomes if child else [])
+    }
 
     results: list[AlbumResult] = []
     for key in keys:
@@ -673,6 +676,7 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
                 t.rel_path for t in originals[key] if t.harness_id not in by_id
             ),
             control=control_by_key[key].variant if key in control_by_key else "",
+            release_score=release_scores.get(key),
         )
         result.rows = diff_album(key, states, ref.info)
         results.append(result)

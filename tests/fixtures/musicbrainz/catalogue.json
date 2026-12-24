@@ -106,6 +106,188 @@
           {"number": "4", "title": "Night", "length": 183000, "recording_id": "00000000-0000-4000-8000-000000001054"}
         ]}
       ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000301",
+      "title": "Pressing Matters",
+      "artist_credit": [
+        {"name": "Edition Ensemble", "artist_id": "00000000-0000-4000-8000-000000000193", "sort_name": "Edition Ensemble"}
+      ],
+      "date": "2019-03-01",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000929", "primary_type": "Album", "first_release_date": "2019"},
+      "media": [
+        {"position": 1, "format": "Digital Media", "tracks": [
+          {"number": "1", "title": "Pressed Flowers", "length": 61000, "recording_id": "00000000-0000-4000-8000-000000003012"},
+          {"number": "2", "title": "Lacquer Cut", "length": 47000, "recording_id": "00000000-0000-4000-8000-000000003013"},
+          {"number": "3", "title": "Test Pressing", "length": 80000, "recording_id": "00000000-0000-4000-8000-000000003014"},
+          {"number": "4", "title": "Run-Out Groove", "length": 105000, "recording_id": "00000000-0000-4000-8000-000000003015"},
+          {"number": "5", "title": "Matrix Number", "length": 92000, "recording_id": "00000000-0000-4000-8000-000000003016"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000302",
+      "title": "Pressing Matters",
+      "artist_credit": [
+        {"name": "Edition Ensemble", "artist_id": "00000000-0000-4000-8000-000000000193", "sort_name": "Edition Ensemble"}
+      ],
+      "date": "2019-03-01",
+      "country": "XE",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000929", "primary_type": "Album", "first_release_date": "2019"},
+      "media": [
+        {"position": 1, "format": "CD", "tracks": [
+          {"number": "1", "title": "Pressed Flowers", "length": 61000, "recording_id": "00000000-0000-4000-8000-000000003012"},
+          {"number": "2", "title": "Lacquer Cut", "length": 47000, "recording_id": "00000000-0000-4000-8000-000000003013"},
+          {"number": "3", "title": "Test Pressing", "length": 80000, "recording_id": "00000000-0000-4000-8000-000000003014"},
+          {"number": "4", "title": "Run-Out Groove", "length": 105000, "recording_id": "00000000-0000-4000-8000-000000003015"},
+          {"number": "5", "title": "Matrix Number", "length": 92000, "recording_id": "00000000-0000-4000-8000-000000003016"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000303",
+      "title": "Pressing Matters",
+      "artist_credit": [
+        {"name": "Edition Ensemble", "artist_id": "00000000-0000-4000-8000-000000000193", "sort_name": "Edition Ensemble"}
+      ],
+      "date": "2019-05-01",
+      "country": "GB",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000929", "primary_type": "Album", "first_release_date": "2019"},
+      "media": [
+        {"position": 1, "format": "12\" Vinyl", "tracks": [
+          {"number": "A1", "title": "Pressed Flowers", "length": 61000, "recording_id": "00000000-0000-4000-8000-000000003012"},
+          {"number": "A2", "title": "Lacquer Cut", "length": 47000, "recording_id": "00000000-0000-4000-8000-000000003013"},
+          {"number": "A3", "title": "Test Pressing", "length": 80000, "recording_id": "00000000-0000-4000-8000-000000003014"},
+          {"number": "B1", "title": "Run-Out Groove", "length": 105000, "recording_id": "00000000-0000-4000-8000-000000003015"},
+          {"number": "B2", "title": "Matrix Number", "length": 92000, "recording_id": "00000000-0000-4000-8000-000000003016"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000311",
+      "title": "Counted Out",
+      "artist_credit": [
+        {"name": "Tally Quartet", "artist_id": "00000000-0000-4000-8000-000000000194", "sort_name": "Tally Quartet"}
+      ],
+      "date": "2018-01-01",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000930", "primary_type": "Album", "first_release_date": "2018"},
+      "media": [
+        {"position": 1, "format": "CD", "tracks": [
+          {"number": "1", "title": "Tally One", "length": 70000, "recording_id": "00000000-0000-4000-8000-000000003112"},
+          {"number": "2", "title": "Tally Two", "length": 75000, "recording_id": "00000000-0000-4000-8000-000000003113"},
+          {"number": "3", "title": "Tally Three", "length": 66000, "recording_id": "00000000-0000-4000-8000-000000003114"},
+          {"number": "4", "title": "Tally Four", "length": 88000, "recording_id": "00000000-0000-4000-8000-000000003115"},
+          {"number": "5", "title": "Tally Five", "length": 59000, "recording_id": "00000000-0000-4000-8000-000000003116"},
+          {"number": "6", "title": "Tally Bonus Six", "length": 50000, "recording_id": "00000000-0000-4000-8000-000000003121"},
+          {"number": "7", "title": "Tally Bonus Seven", "length": 52000, "recording_id": "00000000-0000-4000-8000-000000003122"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000312",
+      "title": "Counted Out",
+      "artist_credit": [
+        {"name": "Tally Quartet", "artist_id": "00000000-0000-4000-8000-000000000194", "sort_name": "Tally Quartet"}
+      ],
+      "date": "2018-01-01",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000930", "primary_type": "Album", "first_release_date": "2018"},
+      "media": [
+        {"position": 1, "format": "Digital Media", "tracks": [
+          {"number": "1", "title": "Tally One", "length": 70000, "recording_id": "00000000-0000-4000-8000-000000003112"},
+          {"number": "2", "title": "Tally Two", "length": 75000, "recording_id": "00000000-0000-4000-8000-000000003113"},
+          {"number": "3", "title": "Tally Three", "length": 66000, "recording_id": "00000000-0000-4000-8000-000000003114"},
+          {"number": "4", "title": "Tally Four", "length": 88000, "recording_id": "00000000-0000-4000-8000-000000003115"},
+          {"number": "5", "title": "Tally Five", "length": 59000, "recording_id": "00000000-0000-4000-8000-000000003116"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000321",
+      "title": "Nothing Physical",
+      "artist_credit": [
+        {"name": "Stream Only Trio", "artist_id": "00000000-0000-4000-8000-000000000195", "sort_name": "Stream Only Trio"}
+      ],
+      "date": "2020-02-02",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000931", "primary_type": "Album", "first_release_date": "2020"},
+      "media": [
+        {"position": 1, "format": "Digital Media", "tracks": [
+          {"number": "1", "title": "Buffer Zone", "length": 84000, "recording_id": "00000000-0000-4000-8000-000000003212"},
+          {"number": "2", "title": "Bitrate Blues", "length": 113000, "recording_id": "00000000-0000-4000-8000-000000003213"},
+          {"number": "3", "title": "Codec Lament", "length": 91000, "recording_id": "00000000-0000-4000-8000-000000003214"},
+          {"number": "4", "title": "Packet Loss", "length": 102000, "recording_id": "00000000-0000-4000-8000-000000003215"},
+          {"number": "5", "title": "Stream End", "length": 78000, "recording_id": "00000000-0000-4000-8000-000000003216"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000322",
+      "title": "Nothing Physical",
+      "artist_credit": [
+        {"name": "Stream Only Trio", "artist_id": "00000000-0000-4000-8000-000000000195", "sort_name": "Stream Only Trio"}
+      ],
+      "date": "2020-02-02",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000931", "primary_type": "Album", "first_release_date": "2020"},
+      "media": [
+        {"position": 1, "format": "Digital Media", "tracks": [
+          {"number": "1", "title": "Buffer Zone", "length": 64000, "recording_id": "00000000-0000-4000-8000-000000003212"},
+          {"number": "2", "title": "Bitrate Blues", "length": 93000, "recording_id": "00000000-0000-4000-8000-000000003213"},
+          {"number": "3", "title": "Codec Lament", "length": 71000, "recording_id": "00000000-0000-4000-8000-000000003214"},
+          {"number": "4", "title": "Packet Loss", "length": 82000, "recording_id": "00000000-0000-4000-8000-000000003215"},
+          {"number": "5", "title": "Stream End", "length": 58000, "recording_id": "00000000-0000-4000-8000-000000003216"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000331",
+      "title": "Missing Facts",
+      "artist_credit": [
+        {"name": "Unknown Quantities", "artist_id": "00000000-0000-4000-8000-000000000196", "sort_name": "Unknown Quantities"}
+      ],
+      "date": "2016-01-01",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000932", "primary_type": "Album", "first_release_date": "2016"},
+      "media": [
+        {"position": 1, "tracks": [
+          {"number": "1", "title": "Unmarked One", "recording_id": "00000000-0000-4000-8000-000000003312"},
+          {"number": "2", "title": "Unmarked Two", "recording_id": "00000000-0000-4000-8000-000000003313"},
+          {"number": "3", "title": "Unmarked Three", "recording_id": "00000000-0000-4000-8000-000000003314"},
+          {"number": "4", "title": "Unmarked Four", "recording_id": "00000000-0000-4000-8000-000000003315"},
+          {"number": "5", "title": "Unmarked Five", "recording_id": "00000000-0000-4000-8000-000000003316"}
+        ]}
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000332",
+      "title": "Missing Facts",
+      "artist_credit": [
+        {"name": "Unknown Quantities", "artist_id": "00000000-0000-4000-8000-000000000196", "sort_name": "Unknown Quantities"}
+      ],
+      "date": "2016-06-01",
+      "country": "XW",
+      "status": "Official",
+      "release_group": {"id": "00000000-0000-4000-8000-000000000932", "primary_type": "Album", "first_release_date": "2016"},
+      "media": [
+        {"position": 1, "format": "Digital Media", "tracks": [
+          {"number": "1", "title": "Unmarked One", "length": 55000, "recording_id": "00000000-0000-4000-8000-000000003312"},
+          {"number": "2", "title": "Unmarked Two", "length": 67000, "recording_id": "00000000-0000-4000-8000-000000003313"},
+          {"number": "3", "title": "Unmarked Three", "length": 73000, "recording_id": "00000000-0000-4000-8000-000000003314"},
+          {"number": "4", "title": "Unmarked Four", "length": 61000, "recording_id": "00000000-0000-4000-8000-000000003315"},
+          {"number": "5", "title": "Unmarked Five", "length": 90000, "recording_id": "00000000-0000-4000-8000-000000003316"}
+        ]}
+      ]
     }
   ]
 }

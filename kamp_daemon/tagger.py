@@ -8,16 +8,23 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import musicbrainzngs
 import mutagen
 import mutagen.flac
 import mutagen.id3 as id3
+import mutagen.mp3
 import mutagen.mp4
 import mutagen.oggvorbis
 
 from kamp_core.album_normalizer import effective_release_date
+from kamp_core.release_scoring import (
+    ObservedTrack,
+    ReleaseRanking,
+    date_sort_key,
+    rank_releases,
+)
 from kamp_core.tag_writer import require_existing_file
 from kamp_daemon.ext.types import TrackMetadata
 
@@ -214,6 +221,9 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
     disc_number = 0
     genre = ""
     label = ""
+    # KAMP-76: the stream length (seconds; 0.0 = unknown), which the
+    # MusicBrainz tagger compares with each candidate's track lengths.
+    duration = 0.0
     suffix = path.suffix.lower()
 
     def _number(value: object) -> int:
@@ -239,6 +249,7 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
             label = str(tags.get("TPUB")) if tags.get("TPUB") else ""
         elif suffix == ".m4a":
             audio = mutagen.mp4.MP4(str(path))
+            duration = _stream_length(audio)
             if audio.tags is not None:
                 t = audio.tags
                 art_v = t.get("\xa9ART")
@@ -273,6 +284,7 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                     )
         elif suffix == ".flac":
             audio_f = mutagen.flac.FLAC(str(path))
+            duration = _stream_length(audio_f)
             if audio_f.tags is not None:
                 tf = audio_f.tags
                 art_v2 = tf.get("ARTIST")
@@ -298,6 +310,7 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                 label = lbl_v2[0] if lbl_v2 else ""
         elif suffix == ".ogg":
             audio_o = mutagen.oggvorbis.OggVorbis(str(path))
+            duration = _stream_length(audio_o)
             if audio_o.tags is not None:
                 to = audio_o.tags
                 art_v3 = to.get("ARTIST")
@@ -323,6 +336,10 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
                 label = lbl_v3[0] if lbl_v3 else ""
     except Exception as exc:
         logger.debug("Could not read tags from %s: %s", path, exc)
+    if suffix == ".mp3":
+        # Separately from the tags: mutagen.mp3 parses the MPEG stream and
+        # refuses files with no real frames, which must still give their tags.
+        duration = _mp3_length(path)
 
     # Do not fall back to path.stem for title — an empty title causes the
     # extension tagger to skip tier-1 recording search for this track and
@@ -339,7 +356,25 @@ def read_track_metadata_from_file(path: Path) -> TrackMetadata:
         genre=genre,
         label=label,
         disc_number=disc_number,
+        duration=duration,
     )
+
+
+def _stream_length(audio: object) -> float:
+    """``audio.info.length`` in seconds, or 0.0 when it isn't a number."""
+    length = getattr(getattr(audio, "info", None), "length", None)
+    if isinstance(length, (int, float)) and not isinstance(length, bool):
+        return max(0.0, float(length))
+    return 0.0
+
+
+def _mp3_length(path: Path) -> float:
+    """An MP3's length in seconds, 0.0 when its stream can't be read."""
+    try:
+        return _stream_length(mutagen.mp3.MP3(str(path)))
+    except Exception as exc:
+        logger.debug("Could not read the length of %s: %s", path, exc)
+        return 0.0
 
 
 def write_tags_from_track_metadata(
@@ -987,74 +1022,158 @@ def _lookup_release_by_recordings(audio_files: list[Path]) -> ReleaseInfo:
     return _parse_release(detail["release"])
 
 
-def lookup_release_from_tracks(
-    tracks: list[tuple[str, str, str]],
-) -> ReleaseInfo:
-    """Look up a MusicBrainz release from (artist, title, album) tuples.
+@dataclass(frozen=True)
+class ReleaseChoice:
+    """The release tier 1 or 2 chose, and tier 1's ranking (KAMP-76).
 
-    Equivalent to the tier-1 + tier-2 path in tag_directory, but accepts
-    pre-parsed metadata instead of reading from audio files.  Does not
-    perform AcoustID fingerprinting (tier-0) since that requires audio data.
-
-    Used by KampMusicBrainzTagger (the extension wrapper) which receives
-    TrackMetadata objects and has no access to the underlying audio files.
-
-    Args:
-        tracks: Sequence of (artist, title, album) strings, one per track.
-
-    Returns:
-        ReleaseInfo resolved from MusicBrainz.
-
-    Raises:
-        TaggingError: If no release can be found.
+    *ranking* is every hydrated candidate, best first, with its component
+    scores, the margin and the close-runner-up flag; None when tier 2 (the
+    album search) chose, which ranks nothing.
     """
-    if not tracks:
-        raise TaggingError("No tracks provided for MusicBrainz lookup")
 
-    # Tier 1: per-track recording search — vote on release MBID across all tracks
+    release: ReleaseInfo
+    ranking: ReleaseRanking | None = None
+
+
+def _as_observed(track: tuple[str, str, str] | ObservedTrack) -> ObservedTrack:
+    if isinstance(track, ObservedTrack):
+        return track
+    artist, title, album = track
+    return ObservedTrack(title=title, artist=artist, album=album)
+
+
+def _tier_one_candidates(observed: list[ObservedTrack]) -> list[str]:
+    """Release MBIDs to hydrate, best first, at most _MAX_MB_CANDIDATES.
+
+    Each track's top recording hit votes for every release it is on. Rank
+    by votes, then the earliest date any search result gave, then MBID:
+    every edition of an album carries the same recordings, so their votes
+    tie, and the old insertion-order tie-break picked whichever edition
+    MusicBrainz listed first. The scorer then decides among these only.
+    """
     votes: Counter[str] = Counter()
-    for artist, title, album in tracks:
-        if not title:
+    dates: dict[str, str] = {}
+    for t in observed:
+        if not t.title:
             logger.debug("Skipping per-track vote: no title in provided metadata")
             continue
         result = _mb_call(
             musicbrainzngs.search_recordings,
-            recording=title,
-            artist=artist,
-            release=album,
+            recording=t.title,
+            artist=t.artist,
+            release=t.album,
             limit=3,
         )
         recordings = result.get("recording-list", [])
         if not recordings:
             continue
-        top = recordings[0]
-        for rel in top.get("release-list", []):
+        for rel in recordings[0].get("release-list", []):
             rel_id = rel.get("id", "")
-            if rel_id:
-                votes[rel_id] += 1
+            if not rel_id:
+                continue
+            votes[rel_id] += 1
+            date = rel.get("date", "") or ""
+            if date and date_sort_key(date) < date_sort_key(dates.get(rel_id, "")):
+                dates[rel_id] = date
+    ranked = sorted(
+        votes, key=lambda m: (-votes[m], date_sort_key(dates.get(m, "")), m)
+    )
+    logger.debug("Per-track candidates: %s", [(m, votes[m]) for m in ranked[:10]])
+    return ranked[:_MAX_MB_CANDIDATES]
 
-    if votes:
-        winning_mbid = votes.most_common(1)[0][0]
-        logger.debug(
-            "lookup_release_from_tracks: winning release=%s (votes=%s)",
-            winning_mbid,
-            dict(votes.most_common(5)),
+
+def _hydrate(mbids: list[str]) -> list[dict[str, Any]]:
+    """Full release dicts for *mbids*, in order; missing and unparseable
+    releases are skipped (the vinyl "A1" case is parsed, see _parse_release).
+    A transient MusicBrainz failure still raises, as before KAMP-76: a
+    network error must not quietly change which release is chosen."""
+    raws: list[dict[str, Any]] = []
+    for mbid in mbids:
+        try:
+            detail = _mb_call(
+                musicbrainzngs.get_release_by_id, mbid, includes=_BASE_INCLUDES
+            )
+            raw: dict[str, Any] = detail["release"]
+            _parse_release(raw)
+        except ReleaseNotFoundError:
+            logger.debug("Candidate release %s not found; skipped", mbid)
+            continue
+        except (ValueError, KeyError) as exc:
+            logger.debug("Skipping candidate release %s: %s", mbid, exc)
+            continue
+        raws.append(raw)
+    return raws
+
+
+def choose_release(
+    tracks: Sequence[tuple[str, str, str] | ObservedTrack],
+) -> ReleaseChoice:
+    """Choose a MusicBrainz release for one album's tracks (KAMP-76).
+
+    Tier 1: per-track recording searches collect candidate releases
+    (:func:`_tier_one_candidates`), up to _MAX_MB_CANDIDATES are hydrated,
+    and :func:`kamp_core.release_scoring.rank_releases` picks the one the
+    files' evidence supports best. Requests: one search per titled track
+    plus at most _MAX_MB_CANDIDATES lookups (one before KAMP-76).
+
+    Tier 2, when no track yields a candidate or none hydrates: the
+    album-level search on the first track's artist and album, unchanged.
+
+    *tracks* are :class:`ObservedTrack` (with lengths, discs and numbers,
+    which the scorer uses) or bare ``(artist, title, album)`` tuples.
+    Raises TaggingError if no release can be found.
+    """
+    if not tracks:
+        raise TaggingError("No tracks provided for MusicBrainz lookup")
+    observed = [_as_observed(t) for t in tracks]
+
+    raws = _hydrate(_tier_one_candidates(observed))
+    if raws:
+        ranking = rank_releases(observed, raws)
+        best = ranking.best
+        margin = ranking.margin
+        # Read by the tag-compare harness's child (score histogram); keep
+        # the wording or update scripts/harness/tagcompare/child.py with it.
+        logger.info(
+            "Release scoring: chose %s score=%.3f margin=%s candidates=%d%s",
+            best.mbid,
+            best.score,
+            "none" if margin is None else f"{margin:.3f}",
+            len(ranking.ranked),
+            " close-runner-up" if ranking.close_runner_up else "",
         )
-        detail = _mb_call(
-            musicbrainzngs.get_release_by_id,
-            winning_mbid,
-            includes=_BASE_INCLUDES,
-        )
-        return _parse_release(detail["release"])
+        winner = next(r for r in raws if r.get("id") == best.mbid)
+        return ReleaseChoice(_parse_release(winner), ranking)
 
     # Tier 2: album-level artist + album search using first track's data
-    artist, _, album = tracks[0]
+    first = observed[0]
     logger.debug(
-        "No per-track votes; falling back to album-level search: artist=%r album=%r",
-        artist,
-        album,
+        "No per-track candidates; falling back to album-level search:"
+        " artist=%r album=%r",
+        first.artist,
+        first.album,
     )
-    return _search_release(artist, album)
+    return ReleaseChoice(_search_release(first.artist, first.album))
+
+
+def lookup_release_from_tracks(
+    tracks: Sequence[tuple[str, str, str] | ObservedTrack],
+) -> ReleaseInfo:
+    """Look up a MusicBrainz release for one album's tracks.
+
+    Equivalent to the tier-1 + tier-2 path in tag_directory, but accepts
+    pre-parsed metadata instead of reading from audio files, and since
+    KAMP-76 chooses among tier 1's candidates by evidence (see
+    :func:`choose_release`, which also returns the ranking). Does not
+    perform AcoustID fingerprinting (tier-0) since that requires audio data.
+
+    Used by KampMusicBrainzTagger (the extension wrapper) which receives
+    TrackMetadata objects and has no access to the underlying audio files.
+
+    Raises:
+        TaggingError: If no release can be found.
+    """
+    return choose_release(tracks).release
 
 
 _MAX_MB_CANDIDATES = 5

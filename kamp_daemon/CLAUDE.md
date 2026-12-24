@@ -121,6 +121,13 @@ A two-disc rip used to lose half its files: the matcher looked tracks up by numb
 - **"MusicBrainz wins when confident" means the existing matcher and gate applied the release.** There is no confidence score. An applied release's disc count replaces the folder count; a gated or unmatched one leaves it. `test_pipeline_multidisc.py` pins both halves. The broader clear-match policy is KAMP-839/842's.
 - **Prove "red on main" with main's code and only the new types.** Tests that construct `TrackMetadata(disc_number=...)` fail main at collection; copying only `ext/types.py` into a main worktree makes them fail for the behavioural reason instead.
 
+## Tier 1 chooses the release by evidence — KAMP-76
+`tagger.choose_release` ranks per-track candidates (votes, earliest search date, MBID), hydrates up to `_MAX_MB_CANDIDATES` and lets `kamp_core/release_scoring.py` pick.
+- **Editions tie on votes by construction.** They share recordings, so every track votes for every edition. Any "most votes wins" rule is really "first listed wins". A tie-break needs evidence the files carry: lengths, per-disc counts.
+- **Unknown is left out of the mean, never scored 0.** A missing length or format scored as 0 ranks a sparse MusicBrainz entry below a complete one for no reason. The test pins this with an edition that has neither.
+- **More lookups per album is a cache change.** The offline tag-compare cache filled before KAMP-76 misses. Say so in the PR. An agent can't refill it; the user's online fill can.
+- **A harness positive control must hit a case where the old rule is wrong.** In `missing-facts` the right edition has the lowest MBID, so `main` gets it right by luck. Pick the MBIDs so the old order picks the wrong edition, and list each lucky pass among the expected passes.
+
 ## Re-check writes tags in the library itself — KAMP-838
 - **An in-place tag save fires no event the library watcher acts on.** The watcher ignores file-modified, so after Re-check writes, the DB would keep the old tags. The daemon's `on_tags_rewritten` calls `scan_now()` itself.
 - **Suppress before the write, not after.** An MP3 whose ID3 tag grows past its padding is rewritten, so FSEvents delivers file-created and dir-modified events during the save. Suppressing in `on_tags_rewritten` was too late, and the harness counted two scans per apply. The server calls `before_tags_rewrite` (suppress only) before it hands the unit to the worker. Unit tests could not see this. Only the scratch daemon showed it, by counting "Library change detected" lines in daemon.log after the apply.

@@ -84,7 +84,7 @@ class TestSchema:
                 )
             }
             assert {"track_tag_sources", "pending_tag_sources"} <= names
-            assert _version(index) == _SCHEMA_VERSION == 67
+            assert _version(index) == _SCHEMA_VERSION
         finally:
             index.close()
 
@@ -144,7 +144,7 @@ class TestV67Migration:
 
         index = LibraryIndex(db)
         try:
-            assert _version(index) == 67
+            assert _version(index) == _SCHEMA_VERSION
             assert _rows(index) == sorted(
                 (tid, f, "import") for tid in ids for f in TAG_FIELDS
             )
@@ -166,7 +166,7 @@ class TestV67Migration:
         _make_v66(db, [])
         index = LibraryIndex(db)
         try:
-            assert _version(index) == 67
+            assert _version(index) == _SCHEMA_VERSION
             assert _rows(index) == []
         finally:
             index.close()
@@ -188,7 +188,7 @@ class TestV67Migration:
                 index.close()
         index = LibraryIndex(db)
         try:
-            assert _version(index) == 67
+            assert _version(index) == _SCHEMA_VERSION
             assert len(_rows(index)) == len(TAG_FIELDS)
         finally:
             index.close()
@@ -218,7 +218,7 @@ class TestV67Migration:
         assert len(calls) == 3
         index = LibraryIndex(db)
         try:
-            assert _version(index) == 67
+            assert _version(index) == _SCHEMA_VERSION
             assert len(_rows(index)) == 2 * len(TAG_FIELDS)
         finally:
             index.close()

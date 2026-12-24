@@ -12,7 +12,7 @@ import sys
 import threading
 import time as _time
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +47,7 @@ import mutagen.mp3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from . import curation_review as cr
 from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
@@ -333,7 +334,93 @@ def _credential_backend_id() -> str:
 
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a", ".flac", ".ogg"})
 
-_SCHEMA_VERSION = 67
+_SCHEMA_VERSION = 68
+
+#: The review store (KAMP-841), kept out of _DDL so the v68 presence check
+#: means something: _DDL runs on every open, so a table in it is always
+#: "present". One statement per entry, run with execute() inside one
+#: BEGIN IMMEDIATE: executescript() COMMITs an open transaction first, so a
+#: failure mid-way would leave some tables at v67 and the presence check
+#: would then read them as there.
+#:
+#: - curation_reviews: one row per album Kamp flagged. status has no CHECK
+#:   (an unknown value reads as stale). The decision (KAMP-839) lives in
+#:   evidence_json under "decision". The album labels are snapshots for
+#:   display, never keys. undo_claimed_at is the cross-process undo claim.
+#: - curation_review_tracks: the review's identity, the SET of its tracks.
+#:   ON DELETE CASCADE on tracks: a removed track leaves the review short
+#:   of track_count, which reads stale. A KAMP-552 style rebuild of tracks
+#:   must preserve these rows like the other children. expected_hash is
+#:   the state this review's own write (undo) will leave, so the scan that
+#:   reads it back re-baselines instead of marking the row stale.
+#: - curation_review_changes: what Kamp changed. track_id has no foreign
+#:   key, so the history outlives a removed or merged-away track.
+_CURATION_REVIEW_DDL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS curation_reviews (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        status            TEXT NOT NULL,
+        outcome           TEXT NOT NULL DEFAULT '',
+        reasons_json      TEXT NOT NULL DEFAULT '[]',
+        evidence_json     TEXT NOT NULL DEFAULT '{}',
+        evidence_version  INTEGER NOT NULL DEFAULT 1,
+        candidate_mbid    TEXT NOT NULL DEFAULT '',
+        state_hash        TEXT NOT NULL DEFAULT '',
+        track_count       INTEGER NOT NULL,
+        album_track_count INTEGER NOT NULL DEFAULT 0,
+        album_artist_label TEXT NOT NULL DEFAULT '',
+        album_label       TEXT NOT NULL DEFAULT '',
+        resolution        TEXT,
+        last_undo_json    TEXT,
+        undo_claimed_at   REAL,
+        created_at        REAL NOT NULL,
+        updated_at        REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_curation_reviews_status"
+    " ON curation_reviews(status)",
+    """CREATE TABLE IF NOT EXISTS curation_review_tracks (
+        review_id     INTEGER NOT NULL
+                      REFERENCES curation_reviews(id) ON DELETE CASCADE,
+        track_id      INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        state_hash    TEXT NOT NULL,
+        expected_hash TEXT,
+        PRIMARY KEY (review_id, track_id)
+    ) WITHOUT ROWID""",
+    "CREATE INDEX IF NOT EXISTS idx_curation_review_tracks_track"
+    " ON curation_review_tracks(track_id)",
+    """CREATE TABLE IF NOT EXISTS curation_review_changes (
+        review_id       INTEGER NOT NULL
+                        REFERENCES curation_reviews(id) ON DELETE CASCADE,
+        track_id        INTEGER NOT NULL,
+        field           TEXT NOT NULL,
+        previous_json   TEXT NOT NULL,
+        new_json        TEXT NOT NULL,
+        previous_source TEXT NOT NULL DEFAULT 'import',
+        undone_at       REAL,
+        PRIMARY KEY (review_id, track_id, field)
+    ) WITHOUT ROWID""",
+)
+
+_CURATION_TABLES: tuple[str, ...] = (
+    "curation_reviews",
+    "curation_review_tracks",
+    "curation_review_changes",
+)
+
+#: How long an undo's claim on a review holds (KAMP-841). Undo writes one
+#: album's files; a claim older than this belongs to a process that died
+#: between the write and finish_undo, so another undo may take over.
+UNDO_CLAIM_TTL = 900.0
+
+_REVIEW_HASHED = frozenset(cr.REVIEW_HASH_FIELDS)
+
+
+class ReviewStoreUnavailable(RuntimeError):
+    """The review tables are missing (the v68 step could not run yet)."""
+
+
+class ReviewConflict(ValueError):
+    """A track already belongs to another active review."""
+
 
 #: How long a pending tag source waits for the scan that uses it (KAMP-840).
 #: The pipeline's move and Re-check's write are followed by a scan within
@@ -1577,12 +1664,32 @@ class LibraryIndex:
         # _load_merge_map() during _migrate; empty here so _set_track_genres is a
         # safe no-op if it runs before the load (e.g. the v56 backfill).
         self._merge_map: dict[str, str] = {}
+        # KAMP-841: called after a commit that changed a review's row or
+        # status; the server wires it to library.changed. Only this process's
+        # changes notify: another process (the pipeline child, the syncer, the
+        # CLI) changes statuses without telling the server, which picks them
+        # up on its next library.changed (any scan) or its next open's sweep.
+        self.on_review_changed: Callable[[], None] | None = None
+        # True once the review tables are known to exist. Derived from table
+        # presence, never from "my migration ran": a peer process may have
+        # created them after this one opened without them.
+        self._curation_ready = False
+        # KAMP-841: set once _backup_db succeeds in this open, so the v68 step
+        # does not take a second backup right after 840's (same-second names).
+        self._backed_up_this_open = False
         # Correct permissions on existing installs where the file was created
         # with the default umask (644).
         if db_path.exists():
             db_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self._migrate()
         self._create_tracks_with_stats_view()
+        # KAMP-841: catch what changed while no hook ran (an older build, a
+        # writer that records nothing). A failure must never make the DB
+        # unopenable.
+        try:
+            self._sweep_review_staleness()
+        except Exception:  # pragma: no cover - defensive
+            logger.warning("KAMP-841 review sweep failed", exc_info=True)
         # KAMP-812: on every open, not once by version. A fork can come back
         # after a downgrade and re-upgrade. One SELECT when there's nothing to
         # do, which is almost always.
@@ -1704,10 +1811,13 @@ class LibraryIndex:
             # KAMP-552: tracks_sale_item_id_idx is gone (the column it indexed is
             # dropped), so a fresh DB never creates it.
             self._create_artist_name_nocase_index()
+            for statement in _CURATION_REVIEW_DDL:
+                self._conn.execute(statement)
             self._conn.execute(
                 "INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,)
             )
             self._conn.commit()
+            self._curation_ready = True
             return
 
         version = row["version"]
@@ -3403,7 +3513,16 @@ class LibraryIndex:
             # backup or the backfill fails, and retries on the next open;
             # that is safe, because a missing row already reads as import.
             if self._backfill_tag_sources_v67():
-                version = 67  # noqa: F841
+                version = 67
+
+        if version == 67:
+            # v67 -> v68 (KAMP-841): the review store. Stays at 67 when the
+            # backup or the DDL fails; every hook checks for the tables, and
+            # the next store call or open retries.
+            if self._migrate_curation_store():
+                version = 68  # noqa: F841
+        if version >= 68:
+            self._curation_tables_present()
 
     def _create_artist_name_nocase_index(self) -> None:
         """Enforce case-insensitive uniqueness on artists.name (KAMP-545).
@@ -3734,6 +3853,13 @@ class LibraryIndex:
         """
         ts = _time.strftime("%Y%m%d-%H%M%S")
         backup_path = self._db_path.with_name(f"{self._db_path.name}.bak-{ts}")
+        # KAMP-841: two heals in one open can run within one second, and
+        # connect() + backup() onto an existing name overwrites the earlier
+        # restore point. Never reuse a name.
+        n = 2
+        while backup_path.exists():
+            backup_path = self._db_path.with_name(f"{self._db_path.name}.bak-{ts}-{n}")
+            n += 1
         try:
             # Create under the same restrictive umask _make_conn uses, so the
             # snapshot is 0600 rather than inheriting the ambient umask (which
@@ -3776,6 +3902,7 @@ class LibraryIndex:
                 label,
                 backup_path,
             )
+            self._backed_up_this_open = True
             return True
         except Exception as exc:  # pragma: no cover - backup is best-effort
             logger.warning("%s: backup failed (%s); skipping heal", label, exc)
@@ -3892,6 +4019,15 @@ class LibraryIndex:
         DDL). A later row for the same (uri, field) replaces an earlier one.
         Returns the number of rows written.
         """
+        n = self._insert_pending_tag_sources(entries)
+        if n:
+            self._conn.commit()
+        return n
+
+    def _insert_pending_tag_sources(
+        self, entries: "Iterable[tuple[Path | str, str, TagSource]]"
+    ) -> int:
+        """:meth:`add_pending_tag_sources` in the caller's transaction."""
         now = _time.time()
         params = [
             (_pending_uri_key(path), name, source, now)
@@ -3904,7 +4040,6 @@ class LibraryIndex:
                 " (uri, field, source, created_at) VALUES (?, ?, ?, ?)",
                 params,
             )
-            self._conn.commit()
         return len(params)
 
     def discard_pending_tag_sources(
@@ -3976,8 +4111,11 @@ class LibraryIndex:
         new_ids: dict[str, int],
         before: dict[int, tuple[Any, ...]],
         uris_of: dict[int, list[str]],
-    ) -> None:
+    ) -> dict[int, list[str]]:
         """The scanner's provenance step, inside ``_upsert_many``'s transaction.
+
+        Returns the existing tracks whose TAG_FIELDS changed in this upsert
+        (track id -> field names), for the review store's stale check.
 
         *new_ids* maps each new track's uri to its id; *before* holds the
         existing tracks' TAG_FIELDS values from before this upsert wrote
@@ -4016,7 +4154,7 @@ class LibraryIndex:
             if names:
                 changed[tid] = names
         if not changed:
-            return
+            return changed
         current = self.tag_sources_for(changed)
         updates: dict[int, dict[str, TagSource]] = {}
         for tid, names in changed.items():
@@ -4028,6 +4166,1099 @@ class LibraryIndex:
                 if source is not None and source != current[tid][name]:
                     updates.setdefault(tid, {})[name] = source
         self._record_tag_sources(updates)
+        return changed
+
+    def _record_edit_tag_sources(
+        self,
+        tag_sources: "TagSourceChanges | None",
+        track_ids: "Iterable[int]" = (),
+    ) -> None:
+        """An edit's provenance and its review stale check, in one transaction.
+
+        Every mutator that changes a tag column calls this, not
+        ``_record_tag_sources``. The stale check is keyed on the tracks the
+        mutator touched, never on *tag_sources*: the scanner's moved-by-MBID
+        ``move_track`` passes no sources when the old title was ``user``,
+        yet the title column still changes (KAMP-841 review F2). A merge is
+        not an edit and keeps calling ``_record_tag_sources``.
+        """
+        changes = tag_sources or {}
+        self._record_tag_sources(changes)
+        self._note_review_tag_changes([*track_ids, *changes], honour_expected=False)
+
+    # ------------------------------------------------------------------
+    # Review store (KAMP-841)
+    # ------------------------------------------------------------------
+
+    def _curation_tables_present(self) -> bool:
+        """Whether the review tables exist; cached once they do.
+
+        Read from sqlite_master, not from "this open migrated": a peer process
+        can create them after this one opened without them (review F7), and
+        the migration heals call merge helpers long before v68.
+        """
+        if self._curation_ready:
+            return True
+        n = self._conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name IN (?, ?, ?)",
+            _CURATION_TABLES,
+        ).fetchone()[0]
+        self._curation_ready = n == len(_CURATION_TABLES)
+        return self._curation_ready
+
+    def _migrate_curation_store(self) -> bool:
+        """v67 -> v68: presence check, backup, one BEGIN IMMEDIATE. True at 68.
+
+        The KAMP-552 recipe. The backup is skipped when this open already
+        took one (840's backfill, a heal): both would be named for the same
+        second, and the later one would overwrite the earlier restore point.
+        The version is re-read inside the lock, so a peer that migrated in
+        the meantime leaves nothing to do.
+        """
+        self._conn.commit()
+        if not self._curation_tables_present():
+            if not self._backed_up_this_open and not self._backup_db(
+                "KAMP-841 v68 review store"
+            ):
+                return False
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT version FROM schema_version").fetchone()
+            if row is not None and row[0] == 67:
+                for statement in _CURATION_REVIEW_DDL:
+                    self._conn.execute(statement)
+                self._conn.execute("UPDATE schema_version SET version = 68")
+            self._conn.commit()
+        except Exception as exc:
+            self._conn.rollback()
+            logger.warning("KAMP-841 review store migration failed (%s); at v67", exc)
+            return False
+        return self._curation_tables_present()
+
+    def _require_store(self) -> None:
+        """Raise ReviewStoreUnavailable unless the tables exist.
+
+        Retries the v68 step lazily when this open could not run it (its
+        backup failed, or it lost a race), so a long-lived process is not
+        left without the store.
+        """
+        if self._curation_tables_present():
+            return
+        if not self._conn.in_transaction:
+            row = self._conn.execute("SELECT version FROM schema_version").fetchone()
+            if row is not None and row[0] == 67:
+                self._migrate_curation_store()
+        if not self._curation_tables_present():
+            raise ReviewStoreUnavailable(
+                "the review store is not available yet (the v68 step has not run)"
+            )
+
+    def _review_changed(self) -> None:
+        self._local.review_dirty = True
+
+    def _flush_review_notice(self) -> None:
+        """Call on_review_changed once, after the commit that changed a review."""
+        if not getattr(self._local, "review_dirty", False):
+            return
+        self._local.review_dirty = False
+        callback = self.on_review_changed
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # pragma: no cover - a notifier must never break a write
+            logger.warning("on_review_changed failed", exc_info=True)
+
+    def _drop_review_notice(self) -> None:
+        """Forget a pending notice: its transaction rolled back."""
+        self._local.review_dirty = False
+
+    def _current_track_hashes(self, track_ids: "Iterable[int]") -> dict[int, str]:
+        values = self._tag_values(list(dict.fromkeys(track_ids)))
+        return {
+            tid: cr.track_state_hash(dict(zip(TAG_FIELDS, row)))
+            for tid, row in values.items()
+        }
+
+    def _active_memberships(self, track_ids: "Iterable[int]") -> list[sqlite3.Row]:
+        """Membership rows of *track_ids* in any review that is not resolved.
+
+        ``!= 'resolved'`` rather than a list of statuses: an unknown status
+        reads as stale, so it is active too.
+        """
+        rows: list[sqlite3.Row] = []
+        for chunk in _chunks(list(dict.fromkeys(track_ids))):
+            ph = ",".join("?" * len(chunk))
+            rows.extend(
+                self._conn.execute(
+                    "SELECT m.review_id, m.track_id, m.state_hash, m.expected_hash,"
+                    " r.status, r.undo_claimed_at"
+                    " FROM curation_review_tracks m"
+                    " JOIN curation_reviews r ON r.id = m.review_id"
+                    f" WHERE m.track_id IN ({ph}) AND r.status != ?",
+                    (*chunk, cr.RESOLVED),
+                ).fetchall()
+            )
+        return rows
+
+    def _note_review_tag_changes(
+        self, track_ids: "Iterable[int]", *, honour_expected: bool
+    ) -> None:
+        """Mark stale the active reviews whose members' tag state moved.
+
+        Runs in the caller's transaction. A member whose state equals the
+        ``expected_hash`` its own review's undo left (while that undo's claim
+        is live) is re-baselined instead: that write was this review's, not
+        an outside change (review F5). Any other change, by the user, another
+        tool or another Kamp writer (Re-check, the pipeline), marks stale.
+        A resolved review keeps its status; undo's per-field check protects
+        it. The scan path honours the expected state; an edit never does.
+        """
+        ids = list(dict.fromkeys(track_ids))
+        if not ids or not self._curation_tables_present():
+            return
+        members = self._active_memberships(ids)
+        if not members:
+            return
+        current = self._current_track_hashes(m["track_id"] for m in members)
+        claim_floor = _time.time() - UNDO_CLAIM_TTL
+        stale: set[int] = set()
+        rebased: set[int] = set()
+        for m in members:
+            now = current.get(m["track_id"])
+            if now is None or now == m["state_hash"]:
+                continue
+            claimed = m["undo_claimed_at"] is not None and (
+                m["undo_claimed_at"] >= claim_floor
+            )
+            if honour_expected and claimed and m["expected_hash"] == now:
+                self._conn.execute(
+                    "UPDATE curation_review_tracks SET state_hash = ?,"
+                    " expected_hash = NULL WHERE review_id = ? AND track_id = ?",
+                    (now, m["review_id"], m["track_id"]),
+                )
+                rebased.add(m["review_id"])
+                continue
+            stale.add(m["review_id"])
+        self._refresh_review_hashes(rebased)
+        self._mark_reviews_stale(stale)
+
+    def _mark_reviews_stale(self, review_ids: "Iterable[int]") -> None:
+        ids = sorted(set(review_ids))
+        if not ids:
+            return
+        ph = ",".join("?" * len(ids))
+        cur = self._conn.execute(
+            f"UPDATE curation_reviews SET status = ?, updated_at = ?"
+            f" WHERE id IN ({ph}) AND status IN (?, ?)",
+            (cr.STALE, _time.time(), *ids, cr.OPEN, cr.DISMISSED),
+        )
+        if cur.rowcount:
+            self._review_changed()
+
+    def _refresh_review_hashes(self, review_ids: "Iterable[int]") -> None:
+        """Recompute each review's album hash from its stored track hashes."""
+        for rid in sorted(set(review_ids)):
+            per_track = {
+                r[0]: r[1]
+                for r in self._conn.execute(
+                    "SELECT track_id, state_hash FROM curation_review_tracks"
+                    " WHERE review_id = ?",
+                    (rid,),
+                )
+            }
+            self._conn.execute(
+                "UPDATE curation_reviews SET state_hash = ? WHERE id = ?",
+                (cr.album_state_hash(per_track), rid),
+            )
+
+    def _rebaseline_review_tracks(self, track_ids: "Iterable[int]") -> None:
+        """Take *track_ids*' current state as their active reviews' baseline.
+
+        For Kamp's own writes that are not edits: a merge (identity fields
+        COALESCE-filled from the loser) and the Bandcamp date backfill. Without
+        it the open sweep would later read them as outside changes (review F3).
+        """
+        ids = list(dict.fromkeys(track_ids))
+        if not ids or not self._curation_tables_present():
+            return
+        members = self._active_memberships(ids)
+        if not members:
+            return
+        current = self._current_track_hashes(m["track_id"] for m in members)
+        rebased: set[int] = set()
+        for m in members:
+            now = current.get(m["track_id"])
+            if now is not None and now != m["state_hash"]:
+                self._conn.execute(
+                    "UPDATE curation_review_tracks SET state_hash = ?"
+                    " WHERE review_id = ? AND track_id = ?",
+                    (now, m["review_id"], m["track_id"]),
+                )
+                rebased.add(m["review_id"])
+        self._refresh_review_hashes(rebased)
+
+    def _album_size(self, review_id: int) -> int:
+        """Tracks in the albums the review's members belong to (wishlist aside)."""
+        return int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM tracks WHERE album_id IN ("
+                " SELECT DISTINCT t.album_id FROM curation_review_tracks m"
+                " JOIN tracks t ON t.id = m.track_id"
+                " WHERE m.review_id = ? AND t.album_id IS NOT NULL)",
+                (review_id,),
+            ).fetchone()[0]
+        )
+
+    def _grown_reviews(self, review_ids: "Iterable[int]") -> set[int]:
+        """Reviews whose members' albums now hold more tracks than at save.
+
+        A downloaded missing track or a bonus track makes the stored evidence
+        ("Incomplete tracklist") wrong, so the row is stale (review F15).
+        """
+        grown: set[int] = set()
+        for rid in sorted(set(review_ids)):
+            row = self._conn.execute(
+                "SELECT album_track_count FROM curation_reviews WHERE id = ?", (rid,)
+            ).fetchone()
+            if row is not None and self._album_size(rid) > row[0]:
+                grown.add(rid)
+        return grown
+
+    def _check_review_growth(self, album_ids: "Iterable[int | None]") -> None:
+        """Mark stale the open/dismissed reviews of *album_ids* that grew."""
+        ids = sorted({a for a in album_ids if a is not None})
+        if not ids or not self._curation_tables_present():
+            return
+        ph = ",".join("?" * len(ids))
+        candidates = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT DISTINCT m.review_id FROM curation_review_tracks m"
+                " JOIN tracks t ON t.id = m.track_id"
+                " JOIN curation_reviews r ON r.id = m.review_id"
+                f" WHERE t.album_id IN ({ph}) AND r.status IN (?, ?)",
+                (*ids, cr.OPEN, cr.DISMISSED),
+            )
+        ]
+        self._mark_reviews_stale(self._grown_reviews(candidates))
+
+    def _sweep_review_staleness(self) -> None:
+        """At open: mark stale what changed while no hook ran.
+
+        Edits made by an older build, writers that record nothing, an album
+        that grew. Honours a live undo's expected state, so a peer process
+        opening mid-undo doesn't stale the row under it.
+        """
+        if not self._curation_tables_present():
+            return
+        rows = self._conn.execute(
+            "SELECT m.review_id, m.track_id FROM curation_review_tracks m"
+            " JOIN curation_reviews r ON r.id = m.review_id"
+            " WHERE r.status IN (?, ?)",
+            (cr.OPEN, cr.DISMISSED),
+        ).fetchall()
+        if not rows:
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._note_review_tag_changes(
+                [r["track_id"] for r in rows], honour_expected=True
+            )
+            self._mark_reviews_stale(
+                self._grown_reviews({r["review_id"] for r in rows})
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            self._drop_review_notice()
+            raise
+        self._flush_review_notice()
+
+    def _repoint_review_refs(self, loser_id: int, survivor_id: int) -> None:
+        """A merge moves the loser's review membership and history (KAMP-841).
+
+        One track, one active review (review F4):
+        - both in the same review: the review now has one track fewer, and
+          nothing about its tags changed, so it shrinks and stays as it is;
+        - the survivor already in another active review: the loser's review
+          loses the track and is stale (its evidence counted a track that is
+          now someone else's);
+        - otherwise the membership moves to the survivor. Its stored hash is
+          the loser's until _merge_track_into re-baselines the survivor.
+        Change rows follow the track for every review, resolved ones too.
+        """
+        if not self._curation_tables_present():
+            return
+        c = self._conn
+
+        def active_reviews(tid: int) -> set[int]:
+            return {m["review_id"] for m in self._active_memberships([tid])}
+
+        mine = active_reviews(loser_id)
+        theirs = active_reviews(survivor_id)
+        for rid in sorted(mine):
+            if rid in theirs:
+                c.execute(
+                    "DELETE FROM curation_review_tracks"
+                    " WHERE review_id = ? AND track_id = ?",
+                    (rid, loser_id),
+                )
+                c.execute(
+                    "UPDATE curation_reviews SET track_count = track_count - 1,"
+                    " album_track_count = MAX(album_track_count - 1, 0)"
+                    " WHERE id = ?",
+                    (rid,),
+                )
+            elif theirs:
+                c.execute(
+                    "DELETE FROM curation_review_tracks"
+                    " WHERE review_id = ? AND track_id = ?",
+                    (rid, loser_id),
+                )
+                self._mark_reviews_stale([rid])
+        c.execute(
+            "UPDATE OR IGNORE curation_review_tracks SET track_id = ?"
+            " WHERE track_id = ?",
+            (survivor_id, loser_id),
+        )
+        c.execute("DELETE FROM curation_review_tracks WHERE track_id = ?", (loser_id,))
+        c.execute(
+            "UPDATE OR IGNORE curation_review_changes SET track_id = ?"
+            " WHERE track_id = ?",
+            (survivor_id, loser_id),
+        )
+        c.execute("DELETE FROM curation_review_changes WHERE track_id = ?", (loser_id,))
+
+    # ---- reading
+
+    def _review_row(self, review_id: int) -> sqlite3.Row | None:
+        row: sqlite3.Row | None = self._conn.execute(
+            "SELECT * FROM curation_reviews WHERE id = ?", (review_id,)
+        ).fetchone()
+        return row
+
+    def _review_members(self, review_id: int) -> list[int]:
+        # The JOIN matters on a connection with foreign keys off (a raw
+        # sqlite3 tool): a member whose track is gone must not count.
+        return [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT m.track_id FROM curation_review_tracks m"
+                " JOIN tracks t ON t.id = m.track_id"
+                " WHERE m.review_id = ? ORDER BY m.track_id",
+                (review_id,),
+            )
+        ]
+
+    def _review_changes(self, review_id: int) -> list[cr.ReviewChange]:
+        return [
+            cr.ReviewChange(
+                track_id=r["track_id"],
+                field=r["field"],
+                previous=json.loads(r["previous_json"]),
+                new=json.loads(r["new_json"]),
+                previous_source=r["previous_source"],
+                undone_at=r["undone_at"],
+            )
+            for r in self._conn.execute(
+                "SELECT * FROM curation_review_changes WHERE review_id = ?"
+                " ORDER BY track_id, field",
+                (review_id,),
+            )
+        ]
+
+    def _effective_status(self, row: sqlite3.Row, members: int) -> str:
+        """The stored status, except that a row missing members reads stale."""
+        status = cr.parse_status(row["status"])
+        if status in cr.ACTIVE_STATUSES and members < row["track_count"]:
+            return cr.STALE
+        return status
+
+    def _review_from_row(self, row: sqlite3.Row) -> cr.Review:
+        members = self._review_members(row["id"])
+
+        def load(raw: str | None, default: Any) -> Any:
+            try:
+                return json.loads(raw) if raw else default
+            except ValueError:
+                return default
+
+        evidence = load(row["evidence_json"], {})
+        return cr.Review(
+            id=row["id"],
+            status=self._effective_status(row, len(members)),
+            outcome=row["outcome"],
+            reasons=tuple(str(r) for r in load(row["reasons_json"], [])),
+            evidence=evidence if isinstance(evidence, dict) else {},
+            evidence_version=row["evidence_version"],
+            candidate_mbid=row["candidate_mbid"],
+            track_ids=tuple(members),
+            track_count=row["track_count"],
+            changes=tuple(self._review_changes(row["id"])),
+            album_artist_label=row["album_artist_label"],
+            album_label=row["album_label"],
+            resolution=row["resolution"],
+            last_undo=load(row["last_undo_json"], None),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_review(self, review_id: int) -> cr.Review | None:
+        """The review with *review_id*, or None."""
+        self._require_store()
+        row = self._review_row(review_id)
+        return self._review_from_row(row) if row is not None else None
+
+    def list_reviews(self, status: str | None = None) -> list[cr.Review]:
+        """Every review, newest first; only those whose effective status is *status*."""
+        self._require_store()
+        rows = self._conn.execute(
+            "SELECT * FROM curation_reviews ORDER BY id DESC"
+        ).fetchall()
+        reviews = [self._review_from_row(r) for r in rows]
+        return [r for r in reviews if status is None or r.status == status]
+
+    def active_review_for_tracks(self, track_ids: "Iterable[int]") -> cr.Review | None:
+        """The active review holding any of *track_ids*, or None."""
+        self._require_store()
+        members = self._active_memberships(track_ids)
+        if not members:
+            return None
+        return self.get_review(min(m["review_id"] for m in members))
+
+    # ---- writing
+
+    def save_review(
+        self,
+        track_ids: "Iterable[int]",
+        *,
+        decision: Any,
+        evidence: Any = None,
+        candidate_mbid: str = "",
+        changes: "Iterable[cr.ReviewChange | Mapping[str, Any]]" = (),
+        replaces: "Iterable[int] | int | None" = None,
+    ) -> int:
+        """Store a flagged album; return its id. Commits.
+
+        *decision* is KAMP-839's ``AlbumDecision`` (or its ``to_json()``
+        mapping): the whole of it goes to ``evidence_json["decision"]``, and
+        its outcome and reason codes to their own columns. *evidence* is
+        anything ``to_jsonable`` takes. *changes* are what Kamp wrote, with
+        DB-visible values (KAMP-842 saves after the scan that read them).
+
+        Raises ValueError for an unknown track or a field undo can't restore,
+        and ReviewConflict when a track already belongs to another active
+        review that *replaces* does not name. A replaced review is resolved
+        as superseded and keeps its change rows; its changes that were not
+        undone are carried into this one, with their original previous
+        values, so undoing this review still restores the pre-fix state
+        (review F11).
+        """
+        self._require_store()
+        ids = list(dict.fromkeys(int(t) for t in track_ids))
+        if not ids:
+            raise ValueError("a review needs at least one track")
+        decision_json = _decision_json(decision)
+        wanted = [_review_change(c) for c in changes]
+        seen: set[tuple[int, str]] = set()
+        for ch in wanted:
+            if ch.field not in cr.UNDOABLE_FIELDS:
+                raise ValueError(f"undo cannot restore {ch.field!r}")
+            if ch.track_id not in ids:
+                raise ValueError(f"change for track {ch.track_id} outside the review")
+            if (ch.track_id, ch.field) in seen:
+                raise ValueError(f"two changes for track {ch.track_id} {ch.field}")
+            seen.add((ch.track_id, ch.field))
+        if replaces is None:
+            replaced: set[int] = set()
+        elif isinstance(replaces, int):
+            replaced = {replaces}
+        else:
+            replaced = {int(r) for r in replaces}
+        evidence_json = json.dumps(
+            {
+                "decision": decision_json,
+                "evidence": cr.to_jsonable(evidence) if evidence is not None else None,
+            },
+            sort_keys=True,
+        )
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            values = self._tag_values(ids)
+            missing = [t for t in ids if t not in values]
+            if missing:
+                raise ValueError(f"no such tracks: {missing}")
+            others = {m["review_id"] for m in self._active_memberships(ids)} - replaced
+            if others:
+                raise ReviewConflict(
+                    f"tracks already belong to active review(s) {sorted(others)}"
+                )
+            replaced = {
+                rid
+                for rid in replaced
+                if (row := self._review_row(rid)) is not None
+                and row["status"] != cr.RESOLVED
+            }
+            merged = self._carry_forward(wanted, replaced, set(ids))
+            per_track = {
+                tid: cr.track_state_hash(dict(zip(TAG_FIELDS, v)))
+                for tid, v in values.items()
+            }
+            first = dict(zip(TAG_FIELDS, values[ids[0]]))
+            now = _time.time()
+            album_ids = set(self._album_ids_of(ids).values())
+            album_size = (
+                int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM tracks WHERE album_id IN ("
+                        + ",".join("?" * len(album_ids))
+                        + ")",
+                        sorted(album_ids),
+                    ).fetchone()[0]
+                )
+                if album_ids
+                else 0
+            )
+            cur = self._conn.execute(
+                "INSERT INTO curation_reviews (status, outcome, reasons_json,"
+                " evidence_json, evidence_version, candidate_mbid, state_hash,"
+                " track_count, album_track_count, album_artist_label, album_label,"
+                " created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    cr.OPEN,
+                    str(decision_json.get("outcome", "")),
+                    json.dumps([str(r) for r in decision_json.get("reasons", [])]),
+                    evidence_json,
+                    cr.EVIDENCE_VERSION,
+                    candidate_mbid,
+                    cr.album_state_hash(per_track),
+                    len(ids),
+                    album_size,
+                    str(first["album_artist"] or ""),
+                    str(first["album"] or ""),
+                    now,
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid or 0)
+            if replaced:
+                ph = ",".join("?" * len(replaced))
+                self._conn.execute(
+                    f"UPDATE curation_reviews SET status = ?, resolution = ?,"
+                    f" updated_at = ? WHERE id IN ({ph})",
+                    (cr.RESOLVED, cr.SUPERSEDED, now, *sorted(replaced)),
+                )
+            self._conn.executemany(
+                "INSERT INTO curation_review_tracks (review_id, track_id, state_hash)"
+                " VALUES (?, ?, ?)",
+                [(rid, tid, per_track[tid]) for tid in ids],
+            )
+            self._conn.executemany(
+                "INSERT INTO curation_review_changes (review_id, track_id, field,"
+                " previous_json, new_json, previous_source) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        rid,
+                        ch.track_id,
+                        ch.field,
+                        json.dumps(cr.to_jsonable(ch.previous)),
+                        json.dumps(cr.to_jsonable(ch.new)),
+                        ch.previous_source,
+                    )
+                    for ch in merged
+                ],
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            self._drop_review_notice()
+            raise
+        self._review_changed()
+        self._flush_review_notice()
+        return rid
+
+    def _carry_forward(
+        self,
+        wanted: list[cr.ReviewChange],
+        replaced: set[int],
+        members: set[int],
+    ) -> list[cr.ReviewChange]:
+        """*wanted*, plus the replaced reviews' changes not yet undone.
+
+        When both name a field and the new change starts where the old one
+        ended, the new change keeps the old previous value and source.
+        """
+        if not replaced:
+            return wanted
+        by_key = {(c.track_id, c.field): c for c in wanted}
+        out = list(wanted)
+        for rid in sorted(replaced):
+            for old in self._review_changes(rid):
+                if old.undone_at is not None or old.track_id not in members:
+                    continue
+                key = (old.track_id, old.field)
+                new = by_key.get(key)
+                if new is None:
+                    carried = cr.ReviewChange(
+                        old.track_id,
+                        old.field,
+                        old.previous,
+                        old.new,
+                        old.previous_source,
+                    )
+                    by_key[key] = carried
+                    out.append(carried)
+                elif new.previous == old.new:
+                    joined = cr.ReviewChange(
+                        new.track_id,
+                        new.field,
+                        old.previous,
+                        new.new,
+                        old.previous_source,
+                    )
+                    out[out.index(new)] = joined
+                    by_key[key] = joined
+        return out
+
+    def _set_review_status(
+        self, review_id: int, status: str, *, allowed: "Iterable[str]"
+    ) -> bool:
+        """Move a review between statuses; True when it changed. Commits."""
+        self._require_store()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._review_row(review_id)
+            if row is None:
+                raise KeyError(review_id)
+            current = self._effective_status(row, len(self._review_members(review_id)))
+            if current == status or current not in set(allowed):
+                self._conn.commit()
+                return False
+            self._conn.execute(
+                "UPDATE curation_reviews SET status = ?, updated_at = ? WHERE id = ?",
+                (status, _time.time(), review_id),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        self._review_changed()
+        self._flush_review_notice()
+        return True
+
+    def dismiss_review(self, review_id: int) -> bool:
+        """Set an open or stale review aside. True when its status changed."""
+        return self._set_review_status(
+            review_id, cr.DISMISSED, allowed=(cr.OPEN, cr.STALE)
+        )
+
+    def restore_review(self, review_id: int) -> str:
+        """Bring a dismissed review back: ``open``, or ``stale`` if it moved.
+
+        Returns the status it has afterwards. A review that is not dismissed
+        is left as it is.
+        """
+        self._require_store()
+        row = self._review_row(review_id)
+        if row is None:
+            raise KeyError(review_id)
+        if cr.parse_status(row["status"]) != cr.DISMISSED:
+            return self._review_from_row(row).status
+        members = self._review_members(review_id)
+        stored = {
+            r[0]: r[1]
+            for r in self._conn.execute(
+                "SELECT track_id, state_hash FROM curation_review_tracks"
+                " WHERE review_id = ?",
+                (review_id,),
+            )
+        }
+        moved = (
+            len(members) < row["track_count"]
+            or self._current_track_hashes(members) != stored
+            or bool(self._grown_reviews([review_id]))
+        )
+        target = cr.STALE if moved else cr.OPEN
+        self._set_review_status(review_id, target, allowed=(cr.DISMISSED,))
+        return target
+
+    def _files_changed(self, track_ids: "Iterable[int]") -> tuple[set[int], set[int]]:
+        """(tracks whose file mtime moved since the last scan, tracks whose file is gone).
+
+        The scanner's own exact comparison against track_sources.file_mtime.
+        A tagger that preserves timestamps is not seen (no size is stored);
+        the tag hash in check_proposal is the other half of the guard.
+        """
+        changed: set[int] = set()
+        gone: set[int] = set()
+        for tid, uri, mtime in self._file_sources(track_ids):
+            now = _get_mtime(Path(uri))
+            if now is None:
+                gone.add(tid)
+            elif now != mtime:
+                changed.add(tid)
+        return changed, gone
+
+    def _file_sources(
+        self, track_ids: "Iterable[int]"
+    ) -> list[tuple[int, str, float | None]]:
+        """(track id, uri, file_mtime) of each track's first file source."""
+        out: dict[int, tuple[int, str, float | None]] = {}
+        for chunk in _chunks(list(dict.fromkeys(track_ids))):
+            ph = ",".join("?" * len(chunk))
+            for r in self._conn.execute(
+                "SELECT track_id, uri, file_mtime FROM track_sources"
+                f" WHERE kind = 'file' AND track_id IN ({ph}) ORDER BY id",
+                chunk,
+            ):
+                out.setdefault(
+                    r["track_id"], (r["track_id"], r["uri"], r["file_mtime"])
+                )
+        return list(out.values())
+
+    def _check_proposal_locked(self, review_id: int) -> cr.ProposalCheck:
+        """The proposal check, inside the caller's BEGIN IMMEDIATE.
+
+        Persists ``stale`` when the tags moved, so a refusal also updates
+        the list.
+        """
+        row = self._review_row(review_id)
+        if row is None:
+            raise KeyError(review_id)
+        stored_status = cr.parse_status(row["status"])
+        if stored_status in (cr.RESOLVED, cr.DISMISSED):
+            return cr.refuse(cr.REVIEW_NOT_OPEN)
+        members = self._review_members(review_id)
+        if len(members) < row["track_count"]:
+            return cr.refuse(cr.TRACKS_MISSING)
+        if stored_status != cr.OPEN:
+            return cr.refuse(cr.REVIEW_STALE)
+        changed, gone = self._files_changed(members)
+        if changed or gone:
+            return cr.refuse(cr.FILES_CHANGED)
+        stored = {
+            r[0]: r[1]
+            for r in self._conn.execute(
+                "SELECT track_id, state_hash FROM curation_review_tracks"
+                " WHERE review_id = ?",
+                (review_id,),
+            )
+        }
+        if self._current_track_hashes(members) != stored:
+            self._mark_reviews_stale([review_id])
+            return cr.refuse(cr.TAGS_CHANGED)
+        if self._grown_reviews([review_id]):
+            self._mark_reviews_stale([review_id])
+            return cr.refuse(cr.REVIEW_STALE)
+        return cr.PROPOSAL_OK
+
+    def _in_write_txn(self, body: "Callable[[], Any]") -> Any:
+        """Run *body* in BEGIN IMMEDIATE; commit, then send any notice."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            out = body()
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            self._drop_review_notice()
+            raise
+        self._flush_review_notice()
+        return out
+
+    def check_proposal(self, review_id: int) -> cr.ProposalCheck:
+        """Whether a stored proposal still describes the album. Commits a stale.
+
+        Advisory on its own: KAMP-842/845 apply a proposal through
+        :meth:`resolve_review`, which runs the same check inside its own
+        transaction, so a change between this call and the apply is refused.
+        """
+        self._require_store()
+        check: cr.ProposalCheck = self._in_write_txn(
+            lambda: self._check_proposal_locked(review_id)
+        )
+        return check
+
+    def resolve_review(self, review_id: int) -> cr.ProposalCheck:
+        """Accept an open proposal: resolved, accepted. Refused if it went stale.
+
+        The check runs inside this call's transaction (review F9).
+        """
+        self._require_store()
+
+        def body() -> cr.ProposalCheck:
+            check = self._check_proposal_locked(review_id)
+            if check.ok:
+                self._conn.execute(
+                    "UPDATE curation_reviews SET status = ?, resolution = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (cr.RESOLVED, cr.ACCEPTED, _time.time(), review_id),
+                )
+                self._review_changed()
+            return check
+
+        check: cr.ProposalCheck = self._in_write_txn(body)
+        return check
+
+    # ---- undo, in three phases (KAMP-838: whole-album tag I/O stays out of
+    # the API process; KAMP-845 runs phase two, write_undo, in a spawn child)
+
+    def plan_undo(self, review_id: int) -> "cr.UndoPlan | cr.ProposalCheck":
+        """Phase one: decide what to write, claim the review, leave pending rows.
+
+        Allowed from open, dismissed, stale and accepted (review F1/F14): a
+        user edit must not make a fix un-undoable. Safety is per field: a
+        field that no longer holds Kamp's value is a conflict and is never
+        written. Refused: superseded, nothing left to undo, a file the scanner
+        has not seen change (files_changed), or another undo holding the
+        claim (undo_in_progress). The claim is a conditional UPDATE, so it
+        covers the CLI and other processes, and expires after UNDO_CLAIM_TTL
+        so a crash can't strand the row (review F16).
+
+        Pending tag sources (the previous source per written field) are left
+        BEFORE any write (KAMP-840), so the scan that reads the files back
+        restores provenance.
+        """
+        self._require_store()
+        result: cr.UndoPlan | cr.ProposalCheck = self._in_write_txn(
+            lambda: self._plan_undo_locked(review_id)
+        )
+        return result
+
+    def _plan_undo_locked(self, review_id: int) -> "cr.UndoPlan | cr.ProposalCheck":
+        row = self._review_row(review_id)
+        if row is None:
+            raise KeyError(review_id)
+        if row["resolution"] == cr.SUPERSEDED:
+            return cr.refuse(cr.REVIEW_SUPERSEDED)
+        todo = [c for c in self._review_changes(review_id) if c.undone_at is None]
+        if row["resolution"] == cr.UNDONE or not todo:
+            return cr.refuse(cr.NOTHING_TO_UNDO)
+        now = _time.time()
+        claimed = self._conn.execute(
+            "UPDATE curation_reviews SET undo_claimed_at = ? WHERE id = ?"
+            " AND (undo_claimed_at IS NULL OR undo_claimed_at < ?)",
+            (now, review_id, now - UNDO_CLAIM_TTL),
+        ).rowcount
+        if not claimed:
+            return cr.refuse(cr.UNDO_IN_PROGRESS)
+        tids = list(dict.fromkeys(c.track_id for c in todo))
+        values = {
+            tid: dict(zip(TAG_FIELDS, v)) for tid, v in self._tag_values(tids).items()
+        }
+        files = {tid: (uri, mtime) for tid, uri, mtime in self._file_sources(tids)}
+        missing: dict[int, str] = {}
+        plans: list[cr.UndoTrackPlan] = []
+        for tid in tids:
+            if tid not in values:
+                missing[tid] = cr.TRACK_MISSING
+                continue
+            if tid not in files:
+                missing[tid] = cr.NO_FILE
+                continue
+            writes: dict[str, Any] = {}
+            already: list[str] = []
+            conflicts: list[str] = []
+            refused: dict[str, str] = {}
+            for ch in (c for c in todo if c.track_id == tid):
+                kind = cr.classify_undo(
+                    previous=ch.previous, new=ch.new, current=values[tid][ch.field]
+                )
+                if kind == "already":
+                    already.append(ch.field)
+                elif kind == "conflict":
+                    conflicts.append(ch.field)
+                elif ch.field in ("track_number", "disc_number") and not ch.previous:
+                    # The writer writes positive numbers only (KAMP-836).
+                    refused[ch.field] = cr.CANNOT_CLEAR_NUMBER
+                else:
+                    writes[ch.field] = ch.previous
+            uri, mtime = files[tid]
+            plans.append(
+                cr.UndoTrackPlan(
+                    track_id=tid,
+                    path=uri,
+                    mtime=mtime,
+                    writes=writes,
+                    already=tuple(already),
+                    conflicts=tuple(conflicts),
+                    refused=refused,
+                )
+            )
+        writing = [p for p in plans if p.writes]
+        changed, _gone = self._files_changed(p.track_id for p in writing)
+        if changed:
+            # Nothing may be written from a plan over files the DB hasn't
+            # read: roll back the claim with everything else.
+            self._conn.rollback()
+            return cr.refuse(cr.FILES_CHANGED)
+        for p in writing:
+            expected = {**values[p.track_id], **p.writes}
+            self._conn.execute(
+                "UPDATE curation_review_tracks SET expected_hash = ?"
+                " WHERE review_id = ? AND track_id = ?",
+                (cr.track_state_hash(expected), review_id, p.track_id),
+            )
+        sources = {(c.track_id, c.field): c.previous_source for c in todo}
+        self._insert_pending_tag_sources(
+            [
+                (p.path, f, parse_source(sources[(p.track_id, f)]))
+                for p in writing
+                for f in p.writes
+            ]
+        )
+        return cr.UndoPlan(review_id=review_id, tracks=tuple(plans), missing=missing)
+
+    def finish_undo(
+        self,
+        review_id: int,
+        plan: cr.UndoPlan,
+        results: "Sequence[cr.UndoTrackResult]",
+    ) -> str:
+        """Phase three: index what was written, record the outcome. Returns the status.
+
+        No file I/O here: the write phase re-read the files it wrote (only
+        those) and returned them as ``reread``. All tracks restored or already
+        right -> resolved / undone. Anything else -> open (stale if a member's
+        tags moved), with the failures in last_undo_json; never resolved.
+        """
+        self._require_store()
+        by_track = {r.track_id: r for r in results}
+        self.discard_pending_tag_sources(
+            [
+                (p.path, f)
+                for p in plan.tracks
+                for f in p.writes
+                if f not in (by_track.get(p.track_id) or _NO_RESULT).restored
+            ]
+        )
+        reread = [r.reread for r in results if r.reread is not None]
+        if reread:
+            self.upsert_many(reread)
+
+        def body() -> str:
+            now = _time.time()
+            self._conn.executemany(
+                "UPDATE curation_review_changes SET undone_at = ?"
+                " WHERE review_id = ? AND track_id = ? AND field = ?"
+                " AND undone_at IS NULL",
+                [
+                    (now, review_id, r.track_id, f)
+                    for r in results
+                    for f in (*r.restored, *r.already)
+                ],
+            )
+            written = [r.track_id for r in results if r.reread is not None]
+            current = self._current_track_hashes(written)
+            self._conn.executemany(
+                "UPDATE curation_review_tracks SET state_hash = ?"
+                " WHERE review_id = ? AND track_id = ?",
+                [(h, review_id, tid) for tid, h in current.items()],
+            )
+            self._conn.execute(
+                "UPDATE curation_review_tracks SET expected_hash = NULL"
+                " WHERE review_id = ?",
+                (review_id,),
+            )
+            self._refresh_review_hashes([review_id])
+            left = self._conn.execute(
+                "SELECT COUNT(*) FROM curation_review_changes"
+                " WHERE review_id = ? AND undone_at IS NULL",
+                (review_id,),
+            ).fetchone()[0]
+            row = self._review_row(review_id)
+            assert row is not None
+            resolution = row["resolution"]
+            if cr.undo_complete(results) and not left:
+                status, resolution = cr.RESOLVED, cr.UNDONE
+            else:
+                members = self._review_members(review_id)
+                stored = {
+                    r[0]: r[1]
+                    for r in self._conn.execute(
+                        "SELECT track_id, state_hash FROM curation_review_tracks"
+                        " WHERE review_id = ?",
+                        (review_id,),
+                    )
+                }
+                moved = len(members) < row["track_count"] or (
+                    self._current_track_hashes(members) != stored
+                )
+                status = cr.STALE if moved else cr.OPEN
+                if resolution == cr.ACCEPTED:
+                    resolution = None
+            self._conn.execute(
+                "UPDATE curation_reviews SET status = ?, resolution = ?,"
+                " last_undo_json = ?, undo_claimed_at = NULL, updated_at = ?"
+                " WHERE id = ?",
+                (
+                    status,
+                    resolution,
+                    json.dumps([_undo_result_json(r) for r in results]),
+                    now,
+                    review_id,
+                ),
+            )
+            self._review_changed()
+            return status
+
+        status: str = self._in_write_txn(body)
+        return status
+
+    def release_undo(self, review_id: int, plan: cr.UndoPlan) -> None:
+        """Give up an undo before its write: drop the pending rows and the claim."""
+        self._require_store()
+        self.discard_pending_tag_sources(
+            [(p.path, f) for p in plan.tracks for f in p.writes]
+        )
+
+        def body() -> None:
+            self._conn.execute(
+                "UPDATE curation_review_tracks SET expected_hash = NULL"
+                " WHERE review_id = ?",
+                (review_id,),
+            )
+            self._conn.execute(
+                "UPDATE curation_reviews SET undo_claimed_at = NULL WHERE id = ?",
+                (review_id,),
+            )
+
+        self._in_write_txn(body)
+
+    def undo_review(
+        self,
+        review_id: int,
+        *,
+        write: "Callable[[cr.UndoPlan], list[cr.UndoTrackResult]] | None" = None,
+        before_write: "Callable[[list[str]], None] | None" = None,
+    ) -> "list[cr.UndoTrackResult] | cr.ProposalCheck":
+        """Plan, write, finish. Returns the per-track results, or the refusal.
+
+        *write* defaults to ``curation_undo.write_undo`` in this process,
+        which is right for tests and the CLI. The server must pass a writer
+        that runs in a spawn child, and a *before_write* that suppresses the
+        watcher for the paths (KAMP-838's ``before_tags_rewrite``); that is
+        KAMP-845's obligation. Undo restores tag values only, never file
+        paths: a fix that renamed files leaves them where the fix put them.
+        """
+        plan = self.plan_undo(review_id)
+        if isinstance(plan, cr.ProposalCheck):
+            return plan
+        if write is None:
+            from .curation_undo import write_undo
+
+            write = write_undo
+        try:
+            if before_write is not None:
+                before_write(plan.paths)
+            results = write(plan)
+        except BaseException:
+            self.release_undo(review_id, plan)
+            raise
+        self.finish_undo(review_id, plan, results)
+        return results
 
     def _backfill_canonical_children(self) -> None:
         """Populate track_sources/track_stats from existing tracks rows (KAMP-540).
@@ -4206,6 +5437,8 @@ class LibraryIndex:
                 c.execute(
                     "UPDATE queue_state SET tracks = ? WHERE id = 1", (json.dumps(ids),)
                 )
+        # KAMP-841: review membership and change history (no-op before v68).
+        self._repoint_review_refs(loser_id, survivor_id)
 
     def _merge_track_into(self, survivor_id: int, loser_id: int) -> None:
         """Merge the loser track row into the survivor (KAMP-541, design §7).
@@ -4293,6 +5526,10 @@ class LibraryIndex:
         # Realign the survivor's identity file_path to its (now combined) preferred
         # source so it is found by the local path once a file joins a stream.
         self._sync_tracks_row_to_preferred_source(survivor_id)
+        # KAMP-841: a merge is not an edit. The survivor's COALESCE-filled
+        # fields become its reviews' baseline, and a membership repointed from
+        # the loser drops the loser's hash (review F3).
+        self._rebaseline_review_tracks([survivor_id])
 
     def _merged_tag_sources(
         self, survivor_id: int, loser_id: int, track_cols: set[str]
@@ -5963,6 +7200,8 @@ class LibraryIndex:
             "UPDATE tracks SET release_date = ?" + where, (release_date, *like)
         )
         self._record_tag_sources({tid: {"release_date": "import"} for tid in changed})
+        # KAMP-841: Kamp's own backfill, not an outside change (review F3).
+        self._rebaseline_review_tracks(changed)
         self._conn.commit()
 
     def local_tracks_for_sale_item_id(self, sale_item_id: str) -> "list[Track]":
@@ -7179,10 +8418,11 @@ class LibraryIndex:
         self._conn.execute(
             "UPDATE tracks SET display_title = ? WHERE id = ?", (value, track_id)
         )
-        self._record_tag_sources(tag_sources or {})
+        self._record_edit_tag_sources(tag_sources, [track_id])
         # Update FTS so the new display title is immediately searchable.
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
+        self._flush_review_notice()
         return self.get_track_by_id(track_id)
 
     def update_track_display_artist(
@@ -7203,9 +8443,10 @@ class LibraryIndex:
         self._conn.execute(
             "UPDATE tracks SET display_artist = ? WHERE id = ?", (value, track_id)
         )
-        self._record_tag_sources(tag_sources or {})
+        self._record_edit_tag_sources(tag_sources, [track_id])
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
+        self._flush_review_notice()
         return self.get_track_by_id(track_id)
 
     def update_track_artist(
@@ -7227,9 +8468,10 @@ class LibraryIndex:
         )
         if cur.rowcount == 0:
             return None
-        self._record_tag_sources(tag_sources or {})
+        self._record_edit_tag_sources(tag_sources, [track_id])
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
+        self._flush_review_notice()
         # Magic playlists filter on track.artist — recompute and push.
         if self.on_fields_changed:
             self.on_fields_changed({"track.artist"})
@@ -7266,7 +8508,6 @@ class LibraryIndex:
             "UPDATE tracks SET display_album = ?, display_album_artist = ? WHERE album_id = ?",
             (d_album, d_artist, album_id),
         )
-        self._record_tag_sources(tag_sources or {})
         # Rebuild FTS for all affected tracks.
         track_ids = [
             r["id"]
@@ -7274,9 +8515,11 @@ class LibraryIndex:
                 "SELECT id FROM tracks WHERE album_id = ?", (album_id,)
             ).fetchall()
         ]
+        self._record_edit_tag_sources(tag_sources, track_ids)
         for tid in track_ids:
             self._refresh_track_fts_row(tid)
         self._conn.commit()
+        self._flush_review_notice()
         results = self.albums()
         for a in results:
             if (
@@ -8348,6 +9591,7 @@ class LibraryIndex:
             self._upsert_many(tracks)
         except Exception:
             self._conn.rollback()
+            self._drop_review_notice()
             raise
 
     def _upsert_many(self, tracks: list[Track]) -> None:
@@ -8680,7 +9924,15 @@ class LibraryIndex:
         # KAMP-840: record where the values came from. After every write to
         # the tag columns above (Step 2, the genre rewrite, the single attach)
         # and before Step 6, whose merges carry the new rows' sources.
-        self._record_scanned_tag_sources(new_ids, tags_before, uris_of)
+        changed = self._record_scanned_tag_sources(new_ids, tags_before, uris_of)
+        # KAMP-841: a member track whose tag state moved makes its review
+        # stale, unless its own review's undo wrote exactly this. Only tracks
+        # with a hashed field changed: an mtime-only rescan (changed empty)
+        # and a genre-only change run no statement against the review tables.
+        self._note_review_tag_changes(
+            [t for t, names in changed.items() if set(names) & _REVIEW_HASHED],
+            honour_expected=True,
+        )
 
         # Step 4: collect the touched album ids (refresh is deferred to after Step 5,
         # below). Include albums reached only through provenance linking
@@ -8788,10 +10040,19 @@ class LibraryIndex:
         self._prune_albums_emptied_by_move(
             set(prior_album_of.values()) - populated, prior_album_of
         )
+        # KAMP-841: a track that joined a reviewed album (a new one, or one
+        # retagged into it) makes the stored evidence wrong. After Step 6, so
+        # a download merged into its stream sibling doesn't count as growth.
+        joined = list(new_ids.values()) + [
+            t for t, names in changed.items() if {"album", "album_artist"} & set(names)
+        ]
+        if joined:
+            self._check_review_growth(self._album_ids_of(joined).values())
 
         # Rebuild the FTS index so new/updated tracks are immediately searchable.
         self._rebuild_fts()
         self._conn.commit()
+        self._flush_review_notice()
         if self.on_fields_changed:
             self.on_fields_changed(
                 {
@@ -9111,9 +10372,12 @@ class LibraryIndex:
                 (new_title, tid),
             )
         self._rename_file_source(old_path, new_path, new_mtime)
-        self._record_tag_sources(tag_sources or {})
+        # KAMP-841: the stale check runs even with no sources (the scanner's
+        # moved-by-MBID call over a user title passes none; review F2).
+        self._record_edit_tag_sources(tag_sources, [tid] if tid is not None else [])
         self._rebuild_fts()
         self._conn.commit()
+        self._flush_review_notice()
 
     def rename_album_track(
         self,
@@ -9138,8 +10402,10 @@ class LibraryIndex:
                 (new_album, new_album_artist, tid),
             )
         self._rename_file_source(old_path, new_path, new_mtime)
+        self._record_edit_tag_sources(None, [tid] if tid is not None else [])
         self._rebuild_fts()
         self._conn.commit()
+        self._flush_review_notice()
 
     def rename_album_tracks_bulk(
         self,
@@ -9178,10 +10444,12 @@ class LibraryIndex:
                 ).fetchone()
                 album_id = r["album_id"] if r else None
 
+        touched: list[int] = []
         try:
             for old_path, new_path in path_pairs:
                 tid = self._resolve_track_id(old_path)  # before source repoint
                 if tid is not None:
+                    touched.append(tid)
                     self._conn.execute(
                         """UPDATE tracks
                            SET album = ?,
@@ -9205,12 +10473,14 @@ class LibraryIndex:
                     "UPDATE albums SET album_artist = ?, album = ? WHERE id = ?",
                     (new_album_artist, new_album, album_id),
                 )
-            self._record_tag_sources(tag_sources or {})
+            self._record_edit_tag_sources(tag_sources, touched)
             self._rebuild_fts()
             self._conn.commit()
         except Exception:
             self._conn.rollback()
+            self._drop_review_notice()
             raise
+        self._flush_review_notice()
 
     # ------------------------------------------------------------------
     # Deferred ops (KAMP-309)
@@ -9814,10 +11084,11 @@ class LibraryIndex:
                 "UPDATE tracks SET artist=? WHERE id=?",
                 (new_artist, track_id),
             )
-        self._record_tag_sources(tag_sources or {})
+        self._record_edit_tag_sources(tag_sources, [track_id])
         # Rebuild FTS for the affected row.
         self._refresh_track_fts_row(track_id)
         self._conn.commit()
+        self._flush_review_notice()
 
     def remove_track(self, file_path: Path) -> None:
         """Remove a local file from the index (KAMP-541).
@@ -10688,6 +11959,17 @@ class LibraryIndex:
             f"UPDATE tracks SET {', '.join(sets)} WHERE album_id = ?",
             params,
         )
+        # KAMP-841: the edit's stale check, after the UPDATE it checks. The
+        # provenance above is recorded first for the early returns.
+        self._note_review_tag_changes(
+            [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT id FROM tracks WHERE album_id = ?", (album_id,)
+                )
+            ],
+            honour_expected=False,
+        )
         # Keep the albums row in sync with track-level metadata fields.
         album_sets: list[str] = []
         album_meta: list[object] = []
@@ -10707,6 +11989,7 @@ class LibraryIndex:
                 album_meta,
             )
         self._conn.commit()
+        self._flush_review_notice()
         return self.tracks_for_album(album_artist, album)
 
     def mark_album_art_embedded(
@@ -10759,8 +12042,9 @@ class LibraryIndex:
             "UPDATE tracks SET mb_recording_id = ? WHERE id = ?",
             (mb_recording_id, track_id),
         )
-        self._record_tag_sources(tag_sources or {})
+        self._record_edit_tag_sources(tag_sources, [track_id])
         self._conn.commit()
+        self._flush_review_notice()
         row = self._conn.execute(
             "SELECT * FROM tracks_with_stats WHERE id = ?", (track_id,)
         ).fetchone()
@@ -11524,11 +12808,23 @@ class LibraryIndex:
         if row and safe:
             set_clause = ", ".join(f"{k} = ?" for k in safe)
             params: list[Any] = [*safe.values(), mbid]
+            # KAMP-841: read before the UPDATE, which may rewrite the id.
+            touched = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT id FROM tracks WHERE mb_recording_id = ?", (mbid,)
+                )
+            ]
             self._conn.execute(
                 f"UPDATE tracks SET {set_clause} WHERE mb_recording_id = ?",
                 params,
             )
+            # KAMP-841: an extension is "another tool": its change makes a
+            # member's review stale now, not at the next open (review F18). It
+            # still records no provenance (KAMP-840 follow-up 6).
+            self._note_review_tag_changes(touched, honour_expected=False)
         self._conn.commit()
+        self._flush_review_notice()
 
     def apply_set_artwork(
         self,
@@ -12406,6 +13702,50 @@ def _chunks(items: "Sequence[Any]", size: int = 500) -> "list[list[Any]]":
     return [list(items[i : i + size]) for i in range(0, len(items), size)]
 
 
+def _decision_json(decision: Any) -> dict[str, Any]:
+    """KAMP-839's decision as stored JSON: its ``to_json()``, or a mapping.
+
+    Duck-typed so the store imports nothing from album_evidence; the
+    decision's own codec stays the one source of its shape.
+    """
+    to_json = getattr(decision, "to_json", None)
+    data = cr.to_jsonable(to_json() if callable(to_json) else decision)
+    if not isinstance(data, dict):
+        raise TypeError(f"a decision must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def _review_change(value: "cr.ReviewChange | Mapping[str, Any]") -> cr.ReviewChange:
+    if isinstance(value, cr.ReviewChange):
+        return value
+    return cr.ReviewChange(
+        track_id=int(value["track_id"]),
+        field=str(value["field"]),
+        previous=value["previous"],
+        new=value["new"],
+        previous_source=str(value.get("previous_source", "import")),
+    )
+
+
+#: Stands in for a track the write phase returned no result for.
+_NO_RESULT = cr.UndoTrackResult(track_id=0, path="", status=cr.UNDO_FAILED)
+
+
+def _undo_result_json(result: cr.UndoTrackResult) -> dict[str, Any]:
+    """One track's undo result for last_undo_json (the re-read Track aside)."""
+    return {
+        "track_id": result.track_id,
+        "path": result.path,
+        "status": result.status,
+        "code": result.code,
+        "message": result.message,
+        "restored": list(result.restored),
+        "already": list(result.already),
+        "conflicts": list(result.conflicts),
+        "failed": list(result.failed),
+    }
+
+
 def _derive_source_fields(
     file_path: "Path | str", source: str, sale_item_id: "str | None"
 ) -> "tuple[str, str, str, str | None]":
@@ -13062,6 +14402,18 @@ def _read_tags(path: Path) -> Track | None:
     return None
 
 
+def read_indexable_track(path: Path) -> Track | None:
+    """One file as the scanner indexes it: its tags, plus a folder cover.
+
+    The scanner's per-file read. Undo's write phase (KAMP-841) calls it for
+    the files it wrote, so the DB step that follows needs no file I/O.
+    """
+    track = _read_tags(path)
+    if track is not None and not track.embedded_art and _has_cover_file(path.parent):
+        track.embedded_art = True
+    return track
+
+
 # ---------------------------------------------------------------------------
 # Scanner
 # ---------------------------------------------------------------------------
@@ -13118,10 +14470,8 @@ class LibraryScanner:
         total = len(to_process)
         tracks_to_upsert: list[Track] = []
         for current, path in enumerate(to_process, start=1):
-            track = _read_tags(path)
+            track = read_indexable_track(path)
             if track is not None:
-                if not track.embedded_art and _has_cover_file(path.parent):
-                    track.embedded_art = True
                 tracks_to_upsert.append(track)
             else:
                 logger.warning("Skipped unreadable file: %s", path)

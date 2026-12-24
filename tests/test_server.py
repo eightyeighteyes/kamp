@@ -1686,6 +1686,50 @@ class TestPlayerWebSocket:
             ws.send_text("ping")
             assert ws.receive_json()["type"] == "player.state"
 
+    def test_a_review_change_reloads_the_library_view(
+        self, tmp_path: Path, mock_engine: MagicMock, mock_queue: MagicMock
+    ) -> None:
+        """A dismissed or undone review reaches the renderer (KAMP-841)."""
+        from kamp_core.library import LibraryIndex  # noqa: PLC0415
+
+        mock_engine.state = PlaybackState()
+        index = LibraryIndex(tmp_path / "library.db")
+        try:
+            index.upsert_many(
+                [
+                    Track(
+                        file_path=tmp_path / "a.mp3",
+                        title="A",
+                        artist="B",
+                        album_artist="B",
+                        album="C",
+                        release_date="",
+                        track_number=1,
+                        disc_number=1,
+                        ext="mp3",
+                        embedded_art=False,
+                        mb_release_id="",
+                        mb_recording_id="",
+                    )
+                ]
+            )
+            tid = index.all_tracks()[0].id
+            assert tid is not None
+            rid = index.save_review(
+                [tid], decision={"outcome": "flag_only", "reasons": ["year_conflict"]}
+            )
+            app = create_app(index=index, engine=mock_engine, queue=mock_queue)
+            c = TestClient(app)
+            with c.websocket_connect("/api/v1/ws") as ws:
+                ws.receive_json()  # initial state
+                assert index.dismiss_review(rid)
+                # A ping bounds the read: without the push, the first frame
+                # back is the ping's player.state, and the test never hangs.
+                ws.send_text("ping")
+                assert ws.receive_json()["type"] == "library.changed"
+        finally:
+            index.close()
+
     def test_websocket_state_updates_on_poll(
         self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
     ) -> None:

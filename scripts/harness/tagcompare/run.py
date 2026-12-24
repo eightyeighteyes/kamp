@@ -105,6 +105,9 @@ class RunOptions:
     #: Only the control pass (an offline run whose cache has no beets
     #: entries for the real albums yet).
     beets_controls_only: bool = False
+    #: The reference and Kamp run offline against the cache; only the beets
+    #: real pass may go upstream (a beets-only refill of a filled cache).
+    beets_online_only: bool = False
     beets_any_version: bool = False
     beets_timeout: float = 2 * 3600
 
@@ -334,10 +337,22 @@ def _beets_checks(
         checks.check(False, "beets real: not run (the run aborted before it)")
     state: dict[str, dict[str, TrackTags]] = {}
     by_key: dict[str, list[dict[str, Any]]] = {}
+    failed: list[str] = []
     for outcome, keys in passes:
         for ok, what in beets_side.pass_checks(outcome, keys):
             checks.check(ok, what)
         p = outcome.beets_pass
+        lost = beets_side.upstream_failed_keys(
+            outcome.result.records, outcome.requests, p.in_dir
+        )
+        # Listed, never silently dropped; the pass itself stops (and fails
+        # its checks) past MAX_PASS_FAILURES.
+        checks.check(
+            True,
+            f"beets {p.name}: {len(lost)} album(s) {beets_side.UPSTREAM_FAILED},"
+            f" excluded from the comparison {lost}",
+        )
+        failed += lost
         # The module-level reader, so a test's stampless mutant reaches it.
         state.update(beets_side.read_state(p, id_owner, reader=read_tags))
         by_key.update(beets_side.records_by_key(outcome.result.records, p.in_dir))
@@ -351,7 +366,7 @@ def _beets_checks(
         if (r.control and control_beets is not None)
         or (not r.control and real_beets is not None)
     ]
-    beets_side.attach_beets(covered, state, by_key)
+    beets_side.attach_beets(covered, state, by_key, failed=failed)
     for r in covered:
         if r.control:
             ok, what = beets_side.control_check(control_by_key[r.key], r)
@@ -373,6 +388,7 @@ def _beets_checks(
             }
             for o, _ in passes
         },
+        "upstream_failed": sorted(failed),
         **beets_side.beets_summary(covered),
     }
 
@@ -527,6 +543,10 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
         ) as cache,
         CacheServer(cache) as server,
     ):
+        # Built online (so the User-Agent and interval are validated), then
+        # held offline until beets' pass: a miss aborts rather than redoing
+        # Kamp's upstream work.
+        cache.offline = opts.offline or opts.beets_online_only
         mb_source = MusicBrainzSource()
         control_source = CatalogueSource(control_albums.control_catalogue())
         with musicbrainzngs_at(server.port):
@@ -547,8 +567,14 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
                 timeout=opts.child_timeout,
             )
         real_beets: beets_side.PassOutcome | None = None
+        # beets' failures are its albums' business (excluded, listed); the
+        # run-wide check covers the reference and Kamp.
+        failures_before_beets = cache.stats.upstream_failures
         if real_pass is not None and not cache.aborted.is_set():
             assert opts.beets_python is not None
+            # --beets-online-only: the reference and Kamp ran offline
+            # against the cache; only beets' own lookups may go upstream.
+            cache.offline = opts.offline
             real_beets = beets_side.run_pass(
                 real_pass,
                 server,
@@ -582,10 +608,10 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             f"offline cache complete ({len(stats.offline_misses)} miss(es), first"
             f" {stats.offline_misses[0]})",
         )
-    if stats.upstream_failures:
+    if failures_before_beets:
         checks.check(
             False,
-            f"no upstream failures ({stats.upstream_failures}, first"
+            f"no upstream failures before beets ({failures_before_beets}, first"
             f" {stats.failure_samples[:3]})",
         )
     if child is not None:

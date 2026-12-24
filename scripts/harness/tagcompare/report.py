@@ -66,6 +66,10 @@ class AlbumResult:
 #: Columns of the beets CSVs: the Kamp columns plus beets.
 BEETS_STATES: tuple[str, ...] = (*STATES, "beets")
 
+#: beets outcomes kept out of the comparison (listed under ``excluded``).
+BEETS_UPSTREAM_FAILED = "upstream failed"
+BEETS_EXCLUDED = ("not imported", BEETS_UPSTREAM_FAILED)
+
 #: The beets report files (written only when beets ran).
 BEETS_FILES = ("beets_albums.csv", "beets_tracks.csv", "kamp_vs_beets.csv")
 
@@ -168,10 +172,22 @@ def kamp_vs_beets_csv(albums: Sequence[AlbumResult]) -> str:
 
 
 def beets_section(albums: Sequence[AlbumResult]) -> dict[str, Any]:
-    """summary.json's ``beets`` key: metrics, classes, outcomes, per album."""
+    """summary.json's ``beets`` key: metrics, classes, outcomes, per album.
+
+    The counts cover only the albums beets decided on its own. An album it
+    never reached (``not imported``) still has its original files, and one
+    whose lookups failed upstream was decided on part of its candidates:
+    both are listed under ``excluded``, never silently dropped, and are left
+    out of Kamp's side of each comparison too.
+    """
     real = [a for a in albums if not a.control]
-    same: dict[str, dict[str, int]] = {}
+    excluded: dict[str, list[str]] = {}
     for a in real:
+        if a.beets_outcome in BEETS_EXCLUDED:
+            excluded.setdefault(a.beets_outcome, []).append(a.key)
+    compared = [a for a in real if a.beets_outcome not in BEETS_EXCLUDED]
+    same: dict[str, dict[str, int]] = {}
+    for a in compared:
         beets = {r.field: r for r in a.beets_rows}
         for row in a.rows:
             b = beets.get(row.field)
@@ -181,8 +197,11 @@ def beets_section(albums: Sequence[AlbumResult]) -> dict[str, Any]:
             counts = same.setdefault(row.field, {"same": 0, "differ": 0})
             counts["same" if agree else "differ"] += 1
     return {
-        "state": _state_metrics(real, "beets"),
-        "field_classes": summarize(r for a in real for r in a.beets_rows),
+        "compared": len(compared),
+        "excluded": {k: sorted(v) for k, v in sorted(excluded.items())},
+        "state": _state_metrics(compared, "beets"),
+        "kamp_state": _state_metrics(compared, "kamp"),
+        "field_classes": summarize(r for a in compared for r in a.beets_rows),
         "outcomes": dict(sorted(Counter(a.beets_outcome for a in real).items())),
         "kamp_vs_beets": dict(sorted(same.items())),
         "files_lost_after_beets": sorted(
@@ -209,10 +228,18 @@ def _rounded(detail: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _beets_markdown(section: Mapping[str, Any], kamp: Mapping[str, Any]) -> list[str]:
+def _beets_markdown(section: Mapping[str, Any]) -> list[str]:
+    kamp = section["kamp_state"]
     lines = [
         "",
         "## beets (KAMP-854)",
+        "",
+        f"Compared on {section['compared']} album(s) beets decided on its own;"
+        " the same albums on both sides.",
+    ]
+    for outcome, keys in section["excluded"].items():
+        lines.append(f"Excluded, {outcome} {len(keys)}: {', '.join(keys)}")
+    lines += [
         "",
         "| metric | kamp | beets |",
         "|---|---|---|",
@@ -295,7 +322,7 @@ def summary_markdown(summary: Mapping[str, Any]) -> str:
             f"| {name} | " + " | ".join(str(counts[c]) for c in CLASSES) + " |"
         )
     if "beets" in summary:
-        lines += _beets_markdown(summary["beets"], states["kamp"])
+        lines += _beets_markdown(summary["beets"])
     return "\n".join(lines) + "\n"
 
 

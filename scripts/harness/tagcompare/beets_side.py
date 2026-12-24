@@ -32,7 +32,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Collection, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
 from kamp_core.album_tags import TrackTags
@@ -44,7 +44,7 @@ from .control_albums import BEETS_FIELDS, ControlSpec, control_catalogue
 from .guard import ProductionPaths, _relation
 from .mbcache import CacheRequest, CacheServer, MusicBrainzCache
 from .reader import audio_files, read_tags, write_silent_mp3
-from .report import AlbumResult
+from .report import BEETS_UPSTREAM_FAILED, AlbumResult
 from .standin import ProbeListener, StandInMusicBrainz
 from .stamp import write_stamp
 
@@ -65,6 +65,13 @@ FATAL_EXIT = 70
 
 #: ``--beets-config-mutant`` values (positive controls).
 MUTANTS = ("no-musicbrainz",)
+
+#: Upstream failures one pass may meet before it stops. Past this,
+#: MusicBrainz is shedding load, and more requests are the wrong answer.
+MAX_PASS_FAILURES = 15
+
+#: The outcome of an album whose lookups met an upstream failure.
+UPSTREAM_FAILED = BEETS_UPSTREAM_FAILED
 
 #: Where a real beets would keep its config; a run must not create them.
 #: Fixed at import, so a test's HOME patch can't hide a real one.
@@ -481,11 +488,14 @@ def run_pass(
     abort: Callable[[], bool] = lambda: False,
     timeout: float = 2 * 3600,
 ) -> PassOutcome:
-    """One pass through *server*; stops on *abort* or a new upstream failure.
+    """One pass through *server*; stops on *abort* or too many upstream failures.
 
-    beets retries a 5xx six times and the cache retries upstream three, so
-    one outage would stall the pass for minutes: the first upstream failure
-    stops it.
+    An upstream failure no longer stops the pass: live MusicBrainz lets the
+    odd 503 through every back-off, and stopping on it left beets at 26 of
+    132 albums. The album it hit is marked ``upstream failed`` afterwards
+    (:func:`upstream_failed_keys`) and kept out of the comparison. More than
+    :data:`MAX_PASS_FAILURES` failed lookups means MusicBrainz is shedding
+    load, and the pass stops.
     """
     p.create()
     write_config(p, beets_config(p, server.port, mutant=mutant))
@@ -496,7 +506,7 @@ def run_pass(
         return (
             abort()
             or server.cache.aborted.is_set()
-            or server.cache.stats.upstream_failures > failures
+            or server.cache.stats.upstream_failures - failures > MAX_PASS_FAILURES
         )
 
     result = runner(
@@ -567,6 +577,35 @@ def records_by_key(
     return out
 
 
+def upstream_failed_keys(
+    records: Sequence[Mapping[str, Any]],
+    requests: Sequence[CacheRequest],
+    in_dir: Path,
+) -> list[str]:
+    """Album keys whose lookups included a 5xx.
+
+    beets runs unthreaded, so an album's requests fall after the previous
+    album's ``choice`` record and at or before its own. beets logs a failed
+    search and carries on with fewer candidates, so that album's decision
+    is not beets' real one. A failure after the last record belongs to an
+    album that never got one: it is already ``not imported``.
+    """
+    timed = []
+    for rec in records:
+        key = next(iter(records_by_key([rec], in_dir)), None)
+        if key is not None and isinstance(rec.get("t"), (int, float)):
+            timed.append((float(rec["t"]), key))
+    timed.sort()
+    failed: set[str] = set()
+    for req in requests:
+        if req.status < 500:
+            continue
+        owner = next((key for t, key in timed if req.at <= t), None)
+        if owner is not None:
+            failed.add(owner)
+    return sorted(failed)
+
+
 def outcome_of(records: Sequence[Mapping[str, Any]]) -> str:
     """``applied (strong)``, ``as-is (medium)``, ``skipped (none)``... or
     ``not imported`` when the probe never saw the album."""
@@ -621,8 +660,14 @@ def attach_beets(
     results: Sequence[AlbumResult],
     state: Mapping[str, Mapping[str, TrackTags]],
     by_key: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    failed: Collection[str] = (),
 ) -> None:
-    """Add the ``beets`` state, its diff rows and outcome to each result."""
+    """Add the ``beets`` state, its diff rows and outcome to each result.
+
+    An album in *failed* gets the outcome ``upstream failed``; the report
+    lists it and keeps it out of every beets count.
+    """
     for r in results:
         found = state.get(r.key, {})
         r.states["beets"] = [
@@ -637,7 +682,7 @@ def attach_beets(
         # is just named in the call (kamp_core.tag_compare stays as it is).
         r.beets_rows = diff_album(r.key, r.states, r.reference, subject="beets")
         records = by_key.get(r.key, [])
-        r.beets_outcome = outcome_of(records)
+        r.beets_outcome = UPSTREAM_FAILED if r.key in failed else outcome_of(records)
         r.beets_detail = _detail(records, r.states.get("reference", []))
 
 
@@ -675,7 +720,8 @@ def pass_checks(outcome: PassOutcome, keys: Sequence[str]) -> list[tuple[bool, s
         (res.probe_connections == 0, f"{name}: no connection reached the probe"),
         (
             not res.killed_for_abort,
-            f"{name}: not stopped by a cache miss or upstream failure",
+            f"{name}: not stopped by a cache miss or more than"
+            f" {MAX_PASS_FAILURES} upstream failures",
         ),
         (not res.timed_out, f"{name}: finished before its deadline"),
         (

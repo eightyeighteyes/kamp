@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 
 from beets.plugins import BeetsPlugin
@@ -85,6 +86,9 @@ class KampProbe(BeetsPlugin):  # type: ignore[misc]
             "chosen": getattr(getattr(match, "info", None), "album_id", None),
             "distance": _distance(match) if match is not None else None,
             "candidates": [_candidate(c) for c in candidates],
+            # Wall clock, to line the album up with the cache server's
+            # request log: a 5xx before this record belongs to this album.
+            "t": time.time(),
         }
         path = os.environ.get("KAMP_BEETS_PROBE_LOG")
         if path:

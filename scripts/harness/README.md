@@ -617,13 +617,30 @@ guard, self-tests against TEST-NET and the parent's probe, writes
 HOME/XDG/TMPDIR/BEETSDIR, the dead proxy, and no PYTHON*, PIP_*, NETRC or
 KAMP_* variables.
 
-Each pass must show: the marker, no probe connection, exit 0, not stopped
-by a miss or an upstream failure (the first 5xx stops it: beets retries six
-times), at least one request (`beets made no MusicBrainz request`
-otherwise), every request `fmt=json` on a `/ws/2` path, a probe record for
-every album, and byte-identical input copies. The controls' upstream must
-never see beets' identity, and `~/.config/beets`, `~/Library/Application
-Support/beets` and `~/Library/Caches/beets` must be as they were.
+Each pass must show the following:
+- the marker, and no probe connection;
+- exit 0;
+- not stopped by a miss, or by more than `MAX_PASS_FAILURES` (15) upstream failures;
+- at least one request (otherwise it fails with `beets made no MusicBrainz request`);
+- every request `fmt=json` on a `/ws/2` path;
+- a probe record for every album;
+- byte-identical input copies.
+
+The controls' upstream must never see beets' identity, and `~/.config/beets`, `~/Library/Application Support/beets` and `~/Library/Caches/beets` must be as they were.
+
+**An upstream failure excludes one album; it doesn't stop the pass.** Live MusicBrainz lets the odd 503 through every back-off. The cache backs off 2, 4, then 8 s, and then answers that key from memory for the rest of the run, so beets' own six retries cost MusicBrainz nothing more.
+
+Each request in the server's log carries its status and time, and each probe record carries its time. beets runs unthreaded, so a 5xx between the previous album's record and this one belongs to this album. That album's outcome becomes `upstream failed`: beets logged the error and decided it on part of its candidates.
+
+`upstream failed` and `not imported` albums are both listed:
+- in the check line;
+- in run.json's `beets.upstream_failed`;
+- in summary.json's `beets.excluded`;
+- in summary.md.
+
+They are kept out of every beets count, and out of Kamp's side of the beets tables too (`compared` is the n), so both columns cover the same albums.
+
+`--beets-online-only` refills beets' JSON in a cache that already holds Kamp's answers. The reference and Kamp read the cache offline, so a miss aborts the run instead of redoing Kamp's upstream work. Only the beets real pass may go upstream.
 
 Each control must come out with **no** differing field and an `applied`
 outcome (`control_albums.BEETS_FIELDS`, each with its reason): every control

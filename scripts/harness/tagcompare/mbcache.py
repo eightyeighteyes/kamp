@@ -164,6 +164,7 @@ class MusicBrainzCache:
         self._sleep = sleep
         self._last_upstream: float | None = None
         self._lock = threading.Lock()  # one upstream request at a time
+        self._failed: dict[str, tuple[int, str, bytes]] = {}
         self._stats_lock = threading.Lock()
         self._dir_lock = _DirLock(cache_dir)
         # No proxies: a loopback stand-in must not be routed through the
@@ -269,6 +270,11 @@ class MusicBrainzCache:
             cached = self._load(key)  # another thread may have fetched it
             if cached is not None:
                 return cached
+            # A 503 means slow down: a key that already failed this run is
+            # answered from memory, so a client's own retries (beets makes
+            # six) never cost MusicBrainz another round of attempts.
+            if key in self._failed:
+                return self._failed[key]
             for attempt in range(self.max_attempts):
                 if attempt:
                     self._sleep(RETRY_BACKOFF * 2 ** (attempt - 1))
@@ -278,6 +284,7 @@ class MusicBrainzCache:
             if status in _CACHED_STATUSES:
                 self._store(key, status, ctype, body)
             elif status >= 500:
+                self._failed[key] = (status, ctype, body)
                 self._bump("upstream_failures")
                 with self._stats_lock:
                     if len(self.stats.failure_samples) < 20:
@@ -291,6 +298,10 @@ class CacheRequest:
 
     path: str
     user_agent: str
+    #: The status the client got, and when it asked (wall clock, to line up
+    #: with the beets probe's records): which album a failure belongs to.
+    status: int = 0
+    at: float = 0.0
 
     @property
     def fmt(self) -> str:
@@ -329,14 +340,20 @@ class CacheServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - http.server API
-                with outer._log_lock:
-                    outer.requests.append(
-                        CacheRequest(self.path, self.headers.get("User-Agent", ""))
-                    )
+                at = time.time()
                 if not self.path.startswith("/ws/2/"):
                     status, ctype, body = 400, "text/plain", b"not a /ws/2 path"
                 else:
                     status, ctype, body = cache.get(self.path)
+                with outer._log_lock:
+                    outer.requests.append(
+                        CacheRequest(
+                            self.path,
+                            self.headers.get("User-Agent", ""),
+                            status=status,
+                            at=at,
+                        )
+                    )
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))

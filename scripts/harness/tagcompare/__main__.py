@@ -137,12 +137,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=f"accept a beets other than the pinned {BEETS_VERSION}",
     )
+    r.add_argument(
+        "--beets-online-only",
+        action="store_true",
+        help="the reference and Kamp read the cache offline; only beets' real"
+        " pass may go upstream (refill beets' JSON in a filled cache)",
+    )
     args = parser.parse_args(argv)
     beets_flags = (
-        args.beets_config_mutant or args.beets_controls_only or args.beets_any_version
+        args.beets_config_mutant
+        or args.beets_controls_only
+        or args.beets_any_version
+        or args.beets_online_only
     )
     if beets_flags and args.beets_python is None:
         print("usage: the --beets-* options need --beets-python")
+        return 2
+    if args.beets_online_only and (args.offline or args.beets_controls_only):
+        print("usage: --beets-online-only is an online beets real pass")
         return 2
     if args.beets_python is not None and args.recheck:
         print("usage: --beets-python and --recheck are separate runs")
@@ -205,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
             beets_mutant=args.beets_config_mutant,
             beets_controls_only=args.beets_controls_only,
             beets_any_version=args.beets_any_version,
+            beets_online_only=args.beets_online_only,
         )
     )
 

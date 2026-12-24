@@ -261,6 +261,104 @@ def test_probe_records_map_to_album_keys_and_outcomes(tmp_path: Path) -> None:
     assert outcome_of([{"choice": "SKIP", "rec": "low"}]) == "skipped (low)"
 
 
+# ---------------------------------------------------------------- upstream failures
+
+
+def _req(at: float, status: int, path: str = "/ws/2/release?fmt=json") -> Any:
+    from scripts.harness.tagcompare.mbcache import CacheRequest
+
+    return CacheRequest(path, BEETS_UA, status=status, at=at)
+
+
+def test_a_failed_request_marks_the_album_beets_was_on(tmp_path: Path) -> None:
+    # beets is unthreaded: an album's lookups come after the previous
+    # album's choice and before its own, so a 5xx in that window means
+    # beets decided that album without part of its candidates.
+    in_dir = tmp_path / "in"
+    records = [
+        {"event": "choice", "task_paths": [str(in_dir / "001 - A")], "t": 10.0},
+        {"event": "choice", "task_paths": [str(in_dir / "002 - B")], "t": 20.0},
+        {"event": "choice", "task_paths": [str(in_dir / "003 - C")], "t": 30.0},
+    ]
+    requests = [_req(5.0, 200), _req(15.0, 503), _req(16.0, 200), _req(25.0, 200)]
+    failed = beets_side.upstream_failed_keys(records, requests, in_dir)
+    assert failed == ["002 - B"]
+    assert beets_side.upstream_failed_keys(records, requests[:1], in_dir) == []
+
+
+def test_an_upstream_failed_album_is_counted_listed_and_kept_out_of_the_comparison(
+    tmp_path: Path,
+) -> None:
+    from kamp_core.tag_compare import diff_album
+
+    from scripts.harness.tagcompare.report import beets_section, summary_markdown
+
+    originals, id_owner, refs, p = _control_setup(tmp_path)
+    run_control_pass(
+        p,
+        make_fake_beets(control_catalogue()),
+        tmp_path / "no-python",
+        cache_dir=tmp_path / "control-cache",
+    )
+    results = []
+    for k in sorted(originals):
+        states = {
+            "original": originals[k],
+            "kamp_scan": [],
+            "kamp": originals[k],
+            "reference": refs[k].tracks,
+        }
+        r = AlbumResult(k, states, refs[k].info, "tagged")
+        r.rows = diff_album(k, states, refs[k].info)
+        results.append(r)
+    failed_key, missing_key = results[0].key, results[1].key
+    by_key = records_by_key(parse_probe_log(p.probe_log), p.in_dir)
+    del by_key[missing_key]
+    attach_beets(results, read_state(p, id_owner), by_key, failed=[failed_key])
+    assert results[0].beets_outcome == "upstream failed"
+    section = beets_section(results)
+    assert section["compared"] == len(results) - 2
+    assert section["excluded"] == {
+        "not imported": [missing_key],
+        "upstream failed": [failed_key],
+    }
+    # Kept out of every count, Kamp's included, so both columns cover the
+    # same albums.
+    assert sum(v["same"] + v["differ"] for v in section["kamp_vs_beets"].values()) == (
+        sum(len(r.rows) for r in results[2:])
+    )
+    md = summary_markdown({**write_report(tmp_path / "r", results, 8, {}, beets=True)})
+    assert f"upstream failed 1: {failed_key}" in md
+    assert f"not imported 1: {missing_key}" in md
+
+
+def test_a_pass_continues_past_an_upstream_failure_but_not_past_the_cap(
+    tmp_path: Path,
+) -> None:
+    from scripts.harness.tagcompare.mbcache import CacheServer, MusicBrainzCache
+
+    seen: list[bool] = []
+
+    def runner(
+        p: BeetsPass, py: Path, port: int, *, abort: Callable[[], bool], **_: Any
+    ) -> BeetsResult:
+        stats = server.cache.stats
+        stats.upstream_failures += 1
+        seen.append(abort())
+        stats.upstream_failures += beets_side.MAX_PASS_FAILURES
+        seen.append(abort())
+        return BeetsResult(exit_code=0, marker_ok=True)
+
+    with (
+        MusicBrainzCache(tmp_path / "cache", offline=True) as cache,
+        CacheServer(cache) as server,
+    ):
+        beets_side.run_pass(
+            BeetsPass("real", tmp_path / "b"), server, runner, tmp_path / "py"
+        )
+    assert seen == [False, True]
+
+
 # ---------------------------------------------------------------- controls
 
 
@@ -457,29 +555,42 @@ def test_a_full_run_with_beets_reports_both_taggers(tmp_path: Path) -> None:
         )
     prod = ProductionPaths(tmp_path / "ps", tmp_path / "pl", tmp_path / "pw")
     catalogue = Catalogue.load()
-    with StandInMusicBrainz(catalogue) as up:
-        code = run(
+
+    def full_run(up: StandInMusicBrainz, scratch: str, **kw: Any) -> int:
+        return run(
             RunOptions(
                 source=tmp_path / "source",
-                scratch=tmp_path / "scratch",
-                cache=tmp_path / "cache",
+                scratch=tmp_path / scratch,
+                cache=tmp_path / kw.pop("cache", "cache"),
                 min_interval=0.0,
                 production=prod,
                 upstream=up.url,
                 user_agent="kamp-tagcompare-test/0 ( harness-test )",
                 beets_python=tmp_path / "venv" / "bin" / "python",
                 beets_runner=make_fake_beets(catalogue.merged(control_catalogue())),
+                **kw,
             )
         )
+
+    with StandInMusicBrainz(catalogue) as up:
+        code = full_run(up, "scratch")
         uas = set(up.user_agents)
+        # --beets-online-only: on an empty cache, the reference's first
+        # miss aborts the run offline, before Kamp or beets.
+        mark = len(up.requests)
+        empty = full_run(up, "scratch3", beets_online_only=True, cache="cache3")
+        empty_paths = up.requests[mark:]
     info = json.loads((tmp_path / "scratch" / "report" / "run.json").read_text())
     assert code == 0, info["checks_failed"]
     assert not any("beets" in u for u in uas)  # beets' UA stayed on loopback
     assert set(info["beets"]["passes"]) == {"controls", "real"}
+    assert info["beets"]["upstream_failed"] == []
     summary = json.loads((tmp_path / "scratch" / "report" / "summary.json").read_text())
     assert summary["beets"]["outcomes"] == {"applied (strong)": 1}
+    assert summary["beets"]["compared"] == 1 and summary["beets"]["excluded"] == {}
     assert summary["beets"]["files_lost_after_beets"] == []
     assert len(summary["beets"]["controls"]) == len(CONTROLS)
+    assert empty == 1 and empty_paths == []
 
 
 # ------------------------------------------- the real child, minus beets

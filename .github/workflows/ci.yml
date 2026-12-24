@@ -40,6 +40,9 @@ jobs:
       - name: Type-check harness
         run: poetry run mypy scripts/harness/
 
+      - name: Type-check CI scripts
+        run: poetry run mypy scripts/ci/
+
       - name: Run tests
         run: poetry run pytest
 
@@ -68,7 +71,41 @@ jobs:
       - name: Run tests (no-cov)
         run: poetry run pytest --no-cov
 
+  # Decides whether sandbox-macos has anything to test (KAMP-855). macOS
+  # runners are scarce, so a docs-only PR should not queue for one. Not itself
+  # a required check: if it fails, sandbox-macos still runs (see its `if:`).
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.gate.outputs.macos }}
+
+    steps:
+      # Depth 2 keeps both parents of the pull_request merge commit, which is
+      # all the gate diffs (HEAD^1 = base, HEAD^2 = PR head).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether the macOS job is needed
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python3 scripts/ci/macos_gate.py --event "$EVENT" >> "$GITHUB_OUTPUT"
+
+  # `sandbox-macos` is a REQUIRED check (a ruleset, not branch protection:
+  # `gh api repos/eightyeighteyes/kamp/rulesets`), matched by this job id, so
+  # do not rename it or add `name:`.
+  #
+  # Skip it with a job-level `if:`, never a workflow `paths:` filter: a job
+  # skipped by `if:` reports "skipped", which satisfies a required check,
+  # whereas a filtered-out workflow reports nothing and the PR waits forever.
+  # `!cancelled()` rather than a bare status check is what lets the job run
+  # when `changes` failed: a job skipped because a needed job failed also
+  # reports green, so the gate must fail open (run) in that case.
   sandbox-macos:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos == 'true') }}
     runs-on: macos-latest
 
     steps:

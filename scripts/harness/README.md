@@ -91,7 +91,9 @@ rows deleted (copy only; the source is copied as bytes and never opened).
   output.
 - **macOS CI runs the guard tests, not the e2e ones.** The `sandbox-macos` job
   runs `tests/test_harness_*.py`; the `harness`-marked tests need mpv and run
-  locally only (`pytest -m harness --no-cov`).
+  locally only (`pytest -m harness --no-cov`). The job is skipped on PRs that
+  change only docs or prose (`scripts/ci/macos_gate.py`); a new file these
+  tests read must not be skippable there (a test checks this).
 - **Copying a live database is not atomic.** Quit Kamp before seeding from
   production when the copy must be exact.
 

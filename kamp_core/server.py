@@ -2566,8 +2566,11 @@ def create_app(
     # ------------------------------------------------------------ Re-check
     # KAMP-838. Sync handlers, so FastAPI runs them on its thread pool and the
     # event loop never waits on the directory listing or the spawn child.
-    # One Re-check at a time: two applies over one unit would each pass the
-    # token check and race on the same files.
+    # Applies are exclusive: two over one unit would each pass the token check
+    # and race on the same files. Previews take no lock because they write
+    # nothing, and the UI can legitimately send two at once (React StrictMode
+    # in dev, a double click); refusing the second showed the user a 409 in
+    # place of the result.
     _recheck_lock = _threading.Lock()
 
     def _recheck_run(op: str, unit: Any, **kwargs: Any) -> dict[str, Any]:
@@ -2616,12 +2619,7 @@ def create_app(
     @app.post("/api/v1/albums/recheck/preview")
     def recheck_preview(album_artist: str, album: str) -> dict[str, Any]:
         """What Re-check would change on this album's files. Writes nothing."""
-        if not _recheck_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="Re-check is already running")
-        try:
-            return _recheck_run("plan", _recheck_unit(album_artist, album))
-        finally:
-            _recheck_lock.release()
+        return _recheck_run("plan", _recheck_unit(album_artist, album))
 
     @app.post("/api/v1/albums/recheck/apply")
     def recheck_apply(req: RecheckApplyRequest) -> dict[str, Any]:

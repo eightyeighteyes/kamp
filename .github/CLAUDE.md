@@ -12,6 +12,16 @@ After 2026-08-10, squash merges were titled `KAMP-NNN: …` instead of `feat(KAM
 - **This file is tracked as `claude.md`.** On the case-insensitive macOS filesystem, `git add CLAUDE.md` matches nothing and says nothing, so the commit silently leaves the lessons out. Stage it as `claude.md` and check `git show --stat` after committing.
 - A one-off `Something went wrong while executing your query` failure in a release-please run is a transient GitHub GraphQL error. The next push retries it, so don't investigate it.
 
+## Skipping a required check for PRs that cannot affect it — KAMP-855
+`sandbox-macos` queued for a scarce macOS runner on docs-only PRs. A `changes` job runs `scripts/ci/macos_gate.py` and `sandbox-macos` has `needs: changes` plus an `if:`.
+- **Use a job-level `if:`, never `on.paths`.** A job skipped by `if:` reports `skipped`, which satisfies a required check by name. A workflow filtered out by `paths:` creates no check run at all, so the PR waits forever.
+- **Required checks live in a ruleset, not branch protection** (branch protection is a 404 here): `gh api repos/eightyeighteyes/kamp/rulesets`. The context is the job id, so never rename `sandbox-macos` or add `name:`.
+- **A job skipped because a `needs` job failed is also green.** Hence `!cancelled()` (not a bare `needs`), `needs.changes.result != 'success'` in the `if:`, and a script that fails open: every error, any non-`pull_request` event (so every push to main), an empty diff, or a HEAD that is not a merge commit answers "run it".
+- **The skip list is the risk, not the mechanism.** It is an inverse list (only `docs/**`, `project/**`, and `*.md` outside `scripts/` and `tests/` skip; everything unknown runs). `kamp_ui/**` is deliberately not skippable: the macOS tests read `kamp_ui/package.json`, `kamp_ui/src/renderer/src/App.tsx` and `kamp_ui/src/shared/panelPlacement.ts` (a mutant target), and probe `kamp_ui/resources`. `tests/test_ci_macos_gate.py` computes the files the tests read and fails if any is skippable, so when a macOS-job test reads a new file, that test tells you.
+- **Diff with `--no-renames`.** Plain `git diff --name-only` lists only the new path of a rename, so moving `kamp_core/x.py` into `docs/` looked docs-only.
+- **Rollback.** The throwaway-PR proof (base is not main) shows the skip, not that the ruleset accepts a skipped required check; only the first docs-only PR to main shows that. If its merge stays blocked on `sandbox-macos`, revert the `if:` (one commit), or keep the job always starting and make its steps conditional.
+- Still open on KAMP-855: a fail-fast timeout/retry for an unacquired runner, the `test_harness_process` PermissionError flake (`scripts/harness/process.py:159`), and choosing another runner label.
+
 ## Bundling binaries in the .app
 **Never copy the Homebrew node binary into the app bundle.** Homebrew node links against Homebrew-specific dylibs (`libnode.dylib`, `llhttp`, `libuv`, `ada-url`, `simdjson`, `brotli`, `c-ares`) that are absent on clean machines. Always download from nodejs.org — the official tarball's `bin/node` only links against macOS system libraries (`CoreFoundation`, `libSystem`, `libc++`). Same caution applies to any Homebrew binary: run `otool -L <binary>` and verify all deps are under `/usr/lib/` or `/System/`.
 

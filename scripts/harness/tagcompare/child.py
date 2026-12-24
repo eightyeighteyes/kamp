@@ -37,15 +37,19 @@ the harness).
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import logging
 import os
 import re
 import sys
+import time
 import traceback
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlsplit
 
 #: Same status the harness guard uses for "refused to start" (sitecustomize).
 FATAL_EXIT = 70
@@ -251,8 +255,16 @@ def build_config(watch: Path, library: Path) -> Any:
     )
 
 
-def run_item(name: str, watch: Path, config: Any) -> dict[str, Any]:
-    """Run the real pipeline on one watch item; its record (never raises)."""
+def run_item(
+    name: str,
+    watch: Path,
+    config: Any,
+    stage_callback: Callable[..., None] | None = None,
+) -> dict[str, Any]:
+    """Run the real pipeline on one watch item; its record (never raises).
+
+    *stage_callback* reaches ``pipeline_impl.run`` only on a tree whose
+    ``run`` takes one, so an older tree still runs."""
     from kamp_daemon import pipeline_impl
 
     root = logging.getLogger()
@@ -261,8 +273,13 @@ def run_item(name: str, watch: Path, config: Any) -> dict[str, Any]:
     error = ""
     repair = ""
     score: dict[str, Any] | None = None
+    kwargs: dict[str, Any] = {}
+    if stage_callback is not None and (
+        "stage_callback" in inspect.signature(pipeline_impl.run).parameters
+    ):
+        kwargs["stage_callback"] = stage_callback
     try:
-        pipeline_impl.run(watch / name, config, index_path=None)
+        pipeline_impl.run(watch / name, config, index_path=None, **kwargs)
         outcome = _outcome(capture.messages)
     except Exception as exc:  # noqa: BLE001 - a crash is a result
         outcome = f"crashed: {type(exc).__name__}"
@@ -284,10 +301,54 @@ def run_item(name: str, watch: Path, config: Any) -> dict[str, Any]:
     return record
 
 
+#: KAMP-856: each item's MusicBrainz requests carry ``<ITEM_APP>/<NNN>``
+#: (NNN its index in ``cfg["items"]``), so the parent can put every request
+#: the cache server logged on its album. Loopback only: the cache sends its
+#: own identity upstream. Mirrored by ``requests_report.ITEM_APP``.
+ITEM_APP = "kamp-tagcompare-item"
+
+
+def item_user_agent(index: int) -> tuple[str, str, str]:
+    """``musicbrainzngs.set_useragent`` arguments for item *index*."""
+    return ITEM_APP, f"{index:03d}", "loopback-only"
+
+
+def count_refused_requests() -> Counter[str]:
+    """Count, per host, the ``requests`` calls the harness guard refuses.
+
+    Installed after the self-test, so only the pipeline's own requests
+    count: the Cover Art Archive, which the guard refuses in this child.
+    """
+    import requests
+
+    counts: Counter[str] = Counter()
+    guarded = requests.Session.request
+
+    def request(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return guarded(self, method, url, *args, **kwargs)
+        except requests.ConnectionError as exc:
+            if "harness blocked" in str(exc):
+                counts[urlsplit(str(url)).hostname or ""] += 1
+            raise
+
+    setattr(requests.Session, "request", request)
+    return counts
+
+
 def main(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     start_guarded(cfg)
     point_musicbrainz(cfg)
+    import musicbrainzngs
+
+    refused = count_refused_requests() if cfg.get("port_guard", True) else Counter()
+    backoff: list[float] = []
+    if cfg.get("requests_mode"):
+        # --requests runs on past offline misses, and _mb_call backs off
+        # 1 + 2 + 4 s on each: count the back-off instead of sleeping it
+        # (this process only, like the evidence child).
+        time.sleep = lambda seconds: backoff.append(float(seconds))
 
     watch, library, out = Path(cfg["watch"]), Path(cfg["library"]), Path(cfg["out"])
     out.mkdir(parents=True, exist_ok=True)
@@ -296,10 +357,36 @@ def main(config_path: str) -> int:
     _dump_index(Path(cfg["db_watch"]), watch, out / "index_watch.json")
 
     logging.getLogger().setLevel(logging.INFO)
-    with open(out / "outcomes.jsonl", "w", encoding="utf-8") as fh:
-        for name in cfg["items"]:
-            fh.write(json.dumps(run_item(name, watch, config)) + "\n")
+    with (
+        open(out / "outcomes.jsonl", "w", encoding="utf-8") as fh,
+        open(out / "requests_items.jsonl", "w", encoding="utf-8") as items_fh,
+    ):
+        for index, name in enumerate(cfg["items"]):
+            musicbrainzngs.set_useragent(*item_user_agent(index))
+            refused.clear()
+            del backoff[:]
+            stages: list[list[Any]] = []
+            started = time.monotonic()
+
+            def on_stage(stage: str, *_args: Any) -> None:
+                stages.append([stage, round(time.monotonic() - started, 4)])
+
+            fh.write(json.dumps(run_item(name, watch, config, on_stage)) + "\n")
             fh.flush()
+            items_fh.write(
+                json.dumps(
+                    {
+                        "item": name,
+                        "index": index,
+                        "seconds": round(time.monotonic() - started, 4),
+                        "stages": stages,
+                        "refused": dict(refused),
+                        "backoff_seconds": sum(backoff),
+                    }
+                )
+                + "\n"
+            )
+            items_fh.flush()
 
     _dump_index(Path(cfg["db_library"]), library, out / "index_library.json")
     return 0

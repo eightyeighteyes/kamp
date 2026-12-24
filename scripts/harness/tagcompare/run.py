@@ -32,7 +32,7 @@ from ..isolation import (
     ScratchLayout,
     port_in_use,
 )
-from . import beets_side, control_albums, recheck_stage
+from . import beets_side, control_albums, recheck_stage, requests_report
 from .fixture import (
     DEFAULT_SOURCE,
     FIXTURE_IDENTITY,
@@ -45,7 +45,7 @@ from .fixture import (
     manifest_changes,
 )
 from .guard import EXIT_REFUSED, ProductionPaths, check_run_paths, read_production_paths
-from .kamp_side import run_child
+from .kamp_side import ChildResult, run_child
 from .mbcache import MIN_INTERVAL, MUSICBRAINZ_URL, CacheServer, MusicBrainzCache
 from .reader import audio_files, read_tags
 from .reference import (
@@ -116,6 +116,13 @@ class RunOptions:
     control_cache: Path | None = None
     controls_offline: bool = False
     control_upstream: str = ""
+    #: KAMP-856 ``--requests``: an offline miss no longer stops the run;
+    #: it truncates that album, which report/requests/ says. The child
+    #: counts _mb_call's back-off instead of sleeping it.
+    requests: bool = False
+    #: ``--requests-baseline <scratch>``: an earlier run whose per-album
+    #: requests this one must not exceed (requests_report's tier rule).
+    requests_baseline: Path | None = None
 
 
 @dataclass
@@ -399,6 +406,53 @@ def _beets_checks(
     }
 
 
+def _requests_report(
+    opts: RunOptions,
+    out: Path,
+    child: ChildResult,
+    album_requests: dict[str, requests_report.AlbumRequests],
+    profiles: dict[str, requests_report.VoteProfile],
+    control_by_key: dict[str, control_albums.ControlSpec],
+    checks: _Checks,
+) -> None:
+    """KAMP-856: ``report/requests/``, and the baseline rule if asked.
+
+    Kept out of ``summary.*``: request counts differ between trees by
+    design, and the summary must stay byte-identical across them.
+    """
+    records: dict[str, dict[str, Any]] = {}
+    items_path = Path(child.out_dir) / "requests_items.jsonl" if child.out_dir else None
+    if items_path is not None and items_path.exists():
+        for line in items_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                records[rec["item"]] = rec
+    problems: list[str] | None = None
+    if opts.requests_baseline is not None:
+        base = requests_report.load(opts.requests_baseline / "report")
+        problems = requests_report.compare_with_baseline(base, album_requests)
+    summary = requests_report.write(
+        out / requests_report.OUT_DIR,
+        album_requests,
+        profiles,
+        records,
+        controls=control_by_key,
+        problems=problems,
+    )
+    print(
+        f"  requests: {summary['calls']} calls over {summary['albums']} albums"
+        f" ({summary['truncated_by_miss']} truncated by a miss,"
+        f" {summary['miss_attempts']} miss attempts)",
+        flush=True,
+    )
+    if problems is not None:
+        checks.check(
+            not problems,
+            f"requests within the baseline {opts.requests_baseline}"
+            f" ({len(problems)} problem(s)) {problems[:10]}",
+        )
+
+
 def run(opts: RunOptions) -> int:
     started = time.monotonic()
     # Named, not created: the guard runs before anything exists.
@@ -559,18 +613,20 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             for key in keys:
                 source = control_source if key in control_by_key else mb_source
                 references[key] = reference_for(originals[key], source)
-                if cache.aborted.is_set():
+                if cache.aborted.is_set() and not opts.requests:
                     break
         ref_done = time.monotonic()
         child = None
-        if not cache.aborted.is_set():
+        child_items = sorted(keys)
+        if opts.requests or not cache.aborted.is_set():
             child = run_child(
                 layout,
                 opts.import_code_dir or opts.code_dir,
                 cache_port=server.port,
-                items=sorted(keys),
-                abort=cache.aborted,
+                items=child_items,
+                abort=None if opts.requests else cache.aborted,
                 timeout=opts.child_timeout,
+                extra={"requests_mode": True} if opts.requests else None,
             )
         real_beets: beets_side.PassOutcome | None = None
         # beets' failures are its albums' business (excluded, listed); the
@@ -592,6 +648,11 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             )
         stats = cache.stats
         identity = cache.identity()
+        album_requests = requests_report.per_album(server.requests, child_items)
+        profiles = {
+            k: requests_report.vote_profile(a, cache.cached_body)
+            for k, a in album_requests.items()
+        }
 
     # The controls carry fake MBIDs: their own stand-in, never the user's
     # cache or upstream.
@@ -608,7 +669,14 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
             timeout=opts.beets_timeout,
         )
 
-    if stats.offline_misses:
+    if stats.offline_misses and opts.requests:
+        # Not a pass either: report/requests/ marks every album a miss
+        # truncated, and its counts are never presented as complete.
+        print(
+            f"  info  {len(stats.offline_misses)} offline miss(es); albums truncated"
+            f" by a miss: {sum(1 for a in album_requests.values() if a.truncated)}"
+        )
+    elif stats.offline_misses:
         checks.check(
             False,
             f"offline cache complete ({len(stats.offline_misses)} miss(es), first"
@@ -819,6 +887,10 @@ def _run(opts: RunOptions, scratch: Path, started: float) -> int:
     if opts.recheck:
         checks.check(
             stats.upstream_calls == 0, f"no upstream calls ({stats.upstream_calls})"
+        )
+    if child is not None:
+        _requests_report(
+            opts, out, child, album_requests, profiles, control_by_key, checks
         )
     print(
         f"  report: {out} ({summary['albums']} albums,"

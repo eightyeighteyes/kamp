@@ -40,6 +40,8 @@ class ChildResult:
     timed_out: bool = False
     marker_ok: bool = False
     probe_connections: int = 0
+    #: The child's output dir (``requests_items.jsonl`` lives there, KAMP-856).
+    out_dir: str = ""
 
     @property
     def refused(self) -> bool:
@@ -100,7 +102,7 @@ def run_child(
             env=env,
             log_path=log_path,
         )
-        result = ChildResult(exit_code=None)
+        result = ChildResult(exit_code=None, out_dir=str(out))
         with tree:
             deadline = time.monotonic() + timeout
             while tree.poll() is None:

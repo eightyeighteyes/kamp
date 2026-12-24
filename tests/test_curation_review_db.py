@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from kamp_core import album_evidence as ae
 from kamp_core import curation_review as cr
 from kamp_core.library import (
     _SCHEMA_VERSION,
     LibraryIndex,
+    LibraryScanner,
     ReviewConflict,
     ReviewStoreUnavailable,
     Track,
+    write_album_tags_to_file,
+    write_meta_tags_to_file,
+    write_title_to_file,
 )
+from kamp_core.tag_writer import write_track_fields
+
+MakeAudio = Callable[[Path], Path]
 
 CURATION_TABLES = {
     "curation_reviews",
@@ -109,6 +119,52 @@ def roll_back_to(db: Path, target: int) -> None:
     conn.execute("UPDATE schema_version SET version = ?", (target,))
     conn.commit()
     conn.close()
+
+
+def tagged_album(
+    root: Path,
+    make_audio: MakeAudio,
+    *,
+    n: int = 3,
+    ext: str = "mp3",
+    album: str = "Album",
+    album_artist: str = "Artist",
+) -> list[Path]:
+    """*n* real, tagged files of one album under *root*."""
+    paths = []
+    for i in range(1, n + 1):
+        p = make_audio(root / album_artist / album / f"{i:02d}.{ext}")
+        write_album_tags_to_file(p, album, album_artist, artist="Artist")
+        write_title_to_file(p, f"Song {i}")
+        write_track_fields(p, {"track_number": i, "date": "2001"})
+        write_meta_tags_to_file(p, label="Label")
+        paths.append(p)
+    return paths
+
+
+def scan(index: LibraryIndex, root: Path) -> None:
+    LibraryScanner(index).scan(root)
+
+
+def bump(path: Path) -> None:
+    """Move *path*'s mtime, so the next scan re-reads it (KAMP-759)."""
+    st = path.stat()
+    os.utime(path, (st.st_atime, st.st_mtime + 5))
+
+
+def ids_by_path(index: LibraryIndex, paths: list[Path]) -> list[int]:
+    out = []
+    for p in paths:
+        t = index.get_track_by_path(p)
+        assert t is not None and t.id is not None
+        out.append(t.id)
+    return out
+
+
+def status_of(index: LibraryIndex, rid: int) -> str:
+    review = index.get_review(rid)
+    assert review is not None
+    return review.status
 
 
 def make_old(db: Path, tracks: list[Track], target: int) -> list[int]:
@@ -347,5 +403,277 @@ class TestV68Migration:
             assert version(index) == 67
             assert index.list_reviews() == []
             assert version(index) == 68
+        finally:
+            index.close()
+
+
+# ---------------------------------------------------------------- CRUD
+
+
+@pytest.fixture
+def index(tmp_path: Path) -> Any:
+    idx = LibraryIndex(tmp_path / "library.db")
+    idx.upsert_many(album_tracks(tmp_path))
+    yield idx
+    idx.close()
+
+
+class TestStore:
+    def test_a_review_round_trips(self, index: LibraryIndex) -> None:
+        ids = track_ids(index)
+        change = cr.ReviewChange(ids[0], "release_date", "2001-01-01", "2002", "user")
+        rid = save(
+            index,
+            ids,
+            evidence={"note": ("a", "b"), "fields": frozenset({"y", "x"})},
+            candidate_mbid="mbid-1",
+            changes=[change],
+        )
+        review = index.get_review(rid)
+        assert review is not None
+        assert review.status == cr.OPEN
+        assert review.outcome == "fix_and_flag"
+        assert review.reasons == ("year_conflict",)
+        assert review.candidate_mbid == "mbid-1"
+        assert review.track_ids == tuple(ids)
+        assert review.track_count == 3
+        assert review.evidence_version == cr.EVIDENCE_VERSION
+        assert review.evidence["evidence"] == {"note": ["a", "b"], "fields": ["x", "y"]}
+        assert review.changes == (change,)
+        assert (review.album_artist_label, review.album_label) == ("Artist", "Album")
+        assert review.resolution is None
+        assert [r.id for r in index.list_reviews()] == [rid]
+        assert index.list_reviews(cr.DISMISSED) == []
+
+    def test_the_whole_839_decision_is_kept_and_reads_back(
+        self, index: LibraryIndex
+    ) -> None:
+        # Review F19 / amendment 19: every field 839 produces, not only the
+        # outcome. A real decide() result, including an internal code.
+        from tests.test_album_evidence import _album
+
+        decision = ae.decide(ae.build_album_evidence(_album(), None, unranked=True))
+        assert decision.outcome == "hold"
+        rid = index.save_review(track_ids(index), decision=decision)
+        review = index.get_review(rid)
+        assert review is not None
+        assert review.outcome == "hold"
+        assert review.reasons == tuple(r.value for r in decision.reasons)
+        assert set(review.decision) == {
+            "outcome",
+            "reasons",
+            "mb_values",
+            "local_patches",
+            "kept_user_fields",
+            "exempt",
+        }
+        assert ae.AlbumDecision.from_json(review.decision) == decision
+
+    def test_a_decision_with_musicbrainz_values_and_kept_fields_reads_back(
+        self, index: LibraryIndex
+    ) -> None:
+        decision = ae.AlbumDecision(
+            outcome="fix_and_flag",
+            reasons=(ae.Reason.USER_EDIT_KEPT, ae.Reason.UNREADABLE_TRACKS),
+            mb_values={("01.mp3", "title"): "Real", ("01.mp3", "track_number"): 1},
+            kept_user_fields=frozenset({("02.mp3", "album")}),
+        )
+        rid = index.save_review(track_ids(index), decision=decision)
+        review = index.get_review(rid)
+        assert review is not None
+        assert review.reasons == ("user_edit_kept", "unknown_tracks_present")
+        assert ae.AlbumDecision.from_json(review.decision) == decision
+
+    def test_a_decision_that_is_not_a_mapping_is_refused(
+        self, index: LibraryIndex
+    ) -> None:
+        with pytest.raises(TypeError):
+            index.save_review(track_ids(index), decision=["hold"])
+
+    @pytest.mark.parametrize("field", ["genre", "track_total", "compilation"])
+    def test_a_change_undo_cannot_restore_is_refused(
+        self, index: LibraryIndex, field: str
+    ) -> None:
+        ids = track_ids(index)
+        with pytest.raises(ValueError):
+            save(index, ids, changes=[cr.ReviewChange(ids[0], field, "a", "b")])
+        assert index.list_reviews() == []
+
+    def test_an_unknown_track_or_a_change_outside_the_review_is_refused(
+        self, index: LibraryIndex
+    ) -> None:
+        ids = track_ids(index)
+        with pytest.raises(ValueError):
+            save(index, ids + [9999])
+        with pytest.raises(ValueError):
+            save(index, ids[:1], changes=[cr.ReviewChange(ids[1], "album", "a", "b")])
+        with pytest.raises(ValueError):
+            save(index, [])
+        assert index.list_reviews() == []
+
+    def test_a_change_given_as_a_mapping_is_read(self, index: LibraryIndex) -> None:
+        ids = track_ids(index)
+        rid = save(
+            index,
+            ids,
+            changes=[
+                {"track_id": ids[0], "field": "album", "previous": "A", "new": "B"}
+            ],
+        )
+        review = index.get_review(rid)
+        assert review is not None
+        assert review.changes == (cr.ReviewChange(ids[0], "album", "A", "B"),)
+
+    def test_a_track_in_another_active_review_is_a_conflict(
+        self, index: LibraryIndex
+    ) -> None:
+        ids = track_ids(index)
+        first = save(index, ids[:2])
+        with pytest.raises(ReviewConflict):
+            save(index, ids[1:])
+        assert [r.id for r in index.list_reviews()] == [first]
+        # A dismissed or stale review still holds its tracks.
+        index.dismiss_review(first)
+        with pytest.raises(ReviewConflict):
+            save(index, ids[1:])
+
+    def test_a_replaced_review_is_superseded_and_keeps_its_changes(
+        self, index: LibraryIndex
+    ) -> None:
+        ids = track_ids(index)
+        old = cr.ReviewChange(ids[0], "album", "Orig", "Album", "user")
+        other = cr.ReviewChange(ids[1], "title", "Old Title", "Song 2", "mb")
+        first = save(index, ids, changes=[old, other])
+        again = cr.ReviewChange(ids[0], "album", "Album", "Album II", "heuristic")
+        second = save(index, ids, changes=[again], replaces=first)
+        replaced = index.get_review(first)
+        assert replaced is not None
+        assert (replaced.status, replaced.resolution) == (cr.RESOLVED, cr.SUPERSEDED)
+        assert replaced.changes == (old, other)  # history kept (review F11)
+        current = index.get_review(second)
+        assert current is not None and current.status == cr.OPEN
+        # Carried forward: undoing the new review restores the pre-fix value.
+        assert set(current.changes) == {
+            cr.ReviewChange(ids[0], "album", "Orig", "Album II", "user"),
+            other,
+        }
+        # A resolved row no longer holds the tracks.
+        assert index.active_review_for_tracks(ids) == current
+
+    def test_dismiss_then_restore(self, index: LibraryIndex) -> None:
+        rid = save(index, track_ids(index))
+        assert index.dismiss_review(rid)
+        assert not index.dismiss_review(rid)  # no-op
+        assert [r.id for r in index.list_reviews(cr.DISMISSED)] == [rid]
+        assert index.restore_review(rid) == cr.OPEN
+        assert status_of(index, rid) == cr.OPEN
+        assert index.restore_review(rid) == cr.OPEN  # not dismissed: unchanged
+
+    def test_restore_after_the_tags_moved_is_stale(self, index: LibraryIndex) -> None:
+        rid = save(index, track_ids(index))
+        index.dismiss_review(rid)
+        # A writer with no hook (an older build, a raw tool): only restore's
+        # own comparison can see it.
+        index._conn.execute("UPDATE tracks SET album = 'Elsewhere'")
+        index._conn.commit()
+        assert index.restore_review(rid) == cr.STALE
+        assert status_of(index, rid) == cr.STALE
+
+    def test_an_unknown_status_reads_stale_and_still_holds_its_tracks(
+        self, index: LibraryIndex
+    ) -> None:
+        ids = track_ids(index)
+        rid = save(index, ids)
+        index._conn.execute("UPDATE curation_reviews SET status = 'archived'")
+        index._conn.commit()
+        assert status_of(index, rid) == cr.STALE
+        with pytest.raises(ReviewConflict):
+            save(index, ids)
+
+    def test_a_missing_review_raises(self, index: LibraryIndex) -> None:
+        assert index.get_review(42) is None
+        with pytest.raises(KeyError):
+            index.dismiss_review(42)
+        with pytest.raises(KeyError):
+            index.restore_review(42)
+
+    def test_another_thread_reads_what_this_one_saved(
+        self, index: LibraryIndex
+    ) -> None:
+        rid = save(index, track_ids(index))
+        seen: list[Any] = []
+        t = threading.Thread(target=lambda: seen.append(index.get_review(rid)))
+        t.start()
+        t.join()
+        assert seen and seen[0] is not None and seen[0].id == rid
+
+
+class TestNotification:
+    def test_each_change_notifies_once_after_its_commit(
+        self, index: LibraryIndex, tmp_path: Path
+    ) -> None:
+        seen: list[str] = []
+
+        def on_change() -> None:
+            # Read through another connection: the change must be committed.
+            conn = sqlite3.connect(str(tmp_path / "library.db"))
+            row = conn.execute(
+                "SELECT status FROM curation_reviews ORDER BY id DESC"
+            ).fetchone()
+            conn.close()
+            seen.append(row[0] if row else "")
+
+        index.on_review_changed = on_change
+        rid = save(index, track_ids(index))
+        assert seen == [cr.OPEN]
+        index.dismiss_review(rid)
+        assert seen == [cr.OPEN, cr.DISMISSED]
+        index.dismiss_review(rid)  # no change, no notice
+        index.restore_review(rid)
+        assert seen == [cr.OPEN, cr.DISMISSED, cr.OPEN]
+        index.check_proposal(rid)  # still ok: nothing changed
+        assert len(seen) == 3
+
+    def test_a_refused_save_does_not_notify(self, index: LibraryIndex) -> None:
+        calls: list[int] = []
+        index.on_review_changed = lambda: calls.append(1)
+        ids = track_ids(index)
+        save(index, ids)
+        with pytest.raises(ReviewConflict):
+            save(index, ids)
+        assert calls == [1]
+
+
+class TestIdentity:
+    def test_a_renamed_album_keeps_its_review_by_track_ids(
+        self, tmp_path: Path, make_audio: MakeAudio
+    ) -> None:
+        root = tmp_path / "music"
+        paths = tagged_album(root, make_audio)
+        index = LibraryIndex(tmp_path / "library.db")
+        try:
+            scan(index, root)
+            ids = ids_by_path(index, paths)
+            old_album = index._album_ids_of(ids)[ids[0]]
+            rid = save(index, ids)
+            for p in paths:
+                write_album_tags_to_file(p, "Album (Fixed)", "Artist")
+                bump(p)
+            scan(index, root)
+            scan(index, root)
+            review = index.get_review(rid)
+            assert review is not None
+            assert review.track_ids == tuple(sorted(ids))
+            assert index.active_review_for_tracks(ids) == review
+            new_albums = set(index._album_ids_of(ids).values())
+            assert old_album not in new_albums and len(new_albums) == 1
+            # The positive control for keying by tracks: a review keyed by
+            # albums.id would point at a row that no longer exists.
+            assert (
+                index._conn.execute(
+                    "SELECT 1 FROM albums WHERE id = ?", (old_album,)
+                ).fetchone()
+                is None
+            )
         finally:
             index.close()

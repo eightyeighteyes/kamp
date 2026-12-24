@@ -120,6 +120,9 @@ class CandidateScore:
     physical: bool | None
     country: str
     date: str
+    #: Tracks on every medium of the release (KAMP-839 compares the files
+    #: with it; a medium without a track count counts its track list).
+    release_track_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -300,6 +303,7 @@ def rank_releases(
                 physical=physical,
                 country=str(raw.get("country", "") or ""),
                 date=str(raw.get("date", "") or ""),
+                release_track_count=sum(_media_counts(raw).values()),
             )
         )
     countries = list(preferred_countries)

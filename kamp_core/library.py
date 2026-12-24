@@ -3975,18 +3975,21 @@ class LibraryIndex:
         self,
         new_ids: dict[str, int],
         before: dict[int, tuple[Any, ...]],
-        uri_of: dict[int, str],
+        uris_of: dict[int, list[str]],
     ) -> None:
         """The scanner's provenance step, inside ``_upsert_many``'s transaction.
 
         *new_ids* maps each new track's uri to its id; *before* holds the
         existing tracks' TAG_FIELDS values from before this upsert wrote
-        them, and *uri_of* their uris. The comparison is DB to DB (before
-        and after this upsert), so reader differences between formats can't
-        show up as changes. A field that did not change writes nothing, so
-        a rescan that only bumped an mtime executes no statement here.
+        them, and *uris_of* the uris this upsert re-read for each. The
+        comparison is DB to DB (before and after this upsert), so reader
+        differences between formats can't show up as changes. A field that
+        did not change writes nothing, so a rescan that only bumped an mtime
+        executes no statement against track_tag_sources.
         """
-        pending = self._take_pending_tag_sources(list(new_ids) + list(uri_of.values()))
+        pending = self._take_pending_tag_sources(
+            list(new_ids) + [u for uris in uris_of.values() for u in uris]
+        )
         changes: dict[int, dict[str, TagSource]] = {}
         for uri, tid in new_ids.items():
             mine = pending.get(_pending_uri_key(uri), {})
@@ -4008,9 +4011,11 @@ class LibraryIndex:
         current = self.tag_sources_for(changed)
         updates: dict[int, dict[str, TagSource]] = {}
         for tid, names in changed.items():
-            mine = pending.get(_pending_uri_key(uri_of[tid]), {})
+            written: dict[str, TagSource] = {}
+            for uri in uris_of.get(tid, []):
+                written.update(pending.get(_pending_uri_key(uri), {}))
             for name in names:
-                source = scanned_source(current[tid][name], mine.get(name))
+                source = scanned_source(current[tid][name], written.get(name))
                 if source is not None and source != current[tid][name]:
                     updates.setdefault(tid, {})[name] = source
         self._record_tag_sources(updates)
@@ -8471,6 +8476,13 @@ class LibraryIndex:
         # tracks to another row; the album they left needs its aggregates
         # recomputed, or, once empty, removing (it would list as a 0-track card).
         prior_album_of = self._album_ids_of([tid for tid, _t in existing_local])
+        # KAMP-840: the tag values of the tracks this upsert re-reads, before it
+        # writes them, so the provenance step can tell which fields changed.
+        uris_of: dict[int, list[str]] = {}
+        for uri, tid in id_map.items():
+            if uri not in new_ids:
+                uris_of.setdefault(tid, []).append(uri)
+        tags_before = self._tag_values(list(uris_of))
         # Identity/catalog fields, positional for both UPDATE batches (id last).
         _upd = lambda tid, t: (
             t.title,
@@ -8607,7 +8619,7 @@ class LibraryIndex:
         # KAMP-840: record where the values came from. After every write to
         # the tag columns above (Step 2, the genre rewrite, the single attach)
         # and before Step 6, whose merges carry the new rows' sources.
-        self._record_scanned_tag_sources(new_ids, {}, {})
+        self._record_scanned_tag_sources(new_ids, tags_before, uris_of)
 
         # Step 4: collect the touched album ids (refresh is deferred to after Step 5,
         # below). Include albums reached only through provenance linking

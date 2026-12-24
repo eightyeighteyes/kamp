@@ -127,15 +127,19 @@ class Catalogue:
         body = ""
         for rec_id in sorted(recordings):
             track, rels = recordings[rec_id]
+            # MusicBrainz lists each release's date and country in a
+            # recording hit; KAMP-76's candidate ranking reads the date.
             release_list = "".join(
                 f"<release id={quoteattr(m)}><title>"
-                f"{escape(self.releases[m]['title'])}</title></release>"
+                f"{escape(self.releases[m]['title'])}</title>"
+                f"{_opt('date', self.releases[m].get('date'))}"
+                f"{_opt('country', self.releases[m].get('country'))}</release>"
                 for m in rels
             )
             body += (
                 f'<recording id={quoteattr(rec_id)} ns2:score="100">'
                 f"<title>{escape(track['title'])}</title>"
-                f"<length>{int(track['length'])}</length>"
+                f"{_length(track)}"
                 f'<release-list count="{len(rels)}">{release_list}</release-list>'
                 "</recording>"
             )
@@ -267,7 +271,8 @@ def _track_obj(
     credit = (
         _credit_obj(t["artist_credit"]) if t.get("artist_credit") else release_credit
     )
-    length = int(t["length"])
+    # MusicBrainz's JSON has null for an unknown length (KAMP-76 fixtures).
+    length = int(t["length"]) if t.get("length") is not None else None
     return {
         "id": t["recording_id"] + "-t",
         "number": str(t["number"]),
@@ -287,6 +292,21 @@ def _track_obj(
             "relations": [],
         },
     }
+
+
+def _opt(tag: str, value: object) -> str:
+    """``<tag>value</tag>``, or nothing when the catalogue has no value.
+
+    MusicBrainz omits an unknown medium format or track length rather than
+    sending it empty (KAMP-76: missing is "unknown" to the scorer, which
+    an empty element would also be, but only by accident of parsing).
+    """
+    return f"<{tag}>{escape(str(value))}</{tag}>" if value not in (None, "") else ""
+
+
+def _length(track: Mapping[str, Any]) -> str:
+    length = track.get("length")
+    return _opt("length", int(length) if length is not None else None)
 
 
 def _doc(inner: str) -> bytes:
@@ -325,10 +345,10 @@ def _release(rel: Mapping[str, Any], *, full: bool, score: int | None) -> str:
             track_xml = "".join(
                 f"<track id={quoteattr(t['recording_id'] + '-t')}>"
                 f"<position>{i}</position><number>{escape(t['number'])}</number>"
-                f"<title>{escape(t['title'])}</title><length>{int(t['length'])}</length>"
+                f"<title>{escape(t['title'])}</title>{_length(t)}"
                 f"{_artist_credit(t['artist_credit']) if t.get('artist_credit') else ''}"
                 f"<recording id={quoteattr(t['recording_id'])}>"
-                f"<title>{escape(t['title'])}</title><length>{int(t['length'])}</length>"
+                f"<title>{escape(t['title'])}</title>{_length(t)}"
                 "</recording></track>"
                 for i, t in enumerate(tracks, start=1)
             )
@@ -339,7 +359,7 @@ def _release(rel: Mapping[str, Any], *, full: bool, score: int | None) -> str:
             tl = f'<track-list count="{len(tracks)}"/>'
         medium_xml += (
             f"<medium><position>{int(m['position'])}</position>"
-            f"<format>{escape(m.get('format', ''))}</format>{tl}</medium>"
+            f"{_opt('format', m.get('format'))}{tl}</medium>"
         )
     count_xml = "" if full else f"<track-count>{total}</track-count>"
     return (

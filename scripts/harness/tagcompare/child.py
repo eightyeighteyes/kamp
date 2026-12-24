@@ -169,6 +169,35 @@ def _local_repair(messages: list[str]) -> str:
     return ""
 
 
+#: KAMP-76's per-album choice ("Release scoring: chose <mbid> score=0.990
+#: margin=0.010 candidates=3[ close-runner-up]"), logged by
+#: ``tagger.choose_release``. Coupled to log text, like ``_OUTCOMES``.
+_RELEASE_SCORE = re.compile(
+    r"^Release scoring: chose (\S+) score=([\d.]+) margin=([\d.]+|none)"
+    r" candidates=(\d+)( close-runner-up)?"
+)
+
+
+def _release_score(messages: list[str]) -> dict[str, Any] | None:
+    """The first scored choice in *messages*, or None.
+
+    None is what a Kamp tree from before KAMP-76 gives, and what tier 2 or
+    an already-tagged skip gives on any tree: nothing was scored.
+    """
+    for m in messages:
+        match = _RELEASE_SCORE.match(m)
+        if match:
+            margin = match.group(3)
+            return {
+                "mbid": match.group(1),
+                "score": float(match.group(2)),
+                "margin": None if margin == "none" else float(margin),
+                "candidates": int(match.group(4)),
+                "close_runner_up": bool(match.group(5)),
+            }
+    return None
+
+
 def main(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     if os.environ.get("KAMP_HARNESS") != "1" or not _marker_present():
@@ -224,6 +253,7 @@ def main(config_path: str) -> int:
             root.addHandler(capture)
             error = ""
             repair = ""
+            score: dict[str, Any] | None = None
             try:
                 pipeline_impl.run(watch / name, config, index_path=None)
                 outcome = _outcome(capture.messages)
@@ -233,14 +263,17 @@ def main(config_path: str) -> int:
             finally:
                 root.removeHandler(capture)
                 repair = _local_repair(capture.messages)
+                score = _release_score(capture.messages)
             if outcome == "unknown" and (watch / "errors" / name).exists():
                 outcome = "quarantined: unknown"
-            record = {
+            record: dict[str, Any] = {
                 "item": name,
                 "outcome": outcome,
                 "error": error,
                 "local_repair": repair,
             }
+            if score is not None:
+                record["release_score"] = score
             fh.write(json.dumps(record) + "\n")
             fh.flush()
 

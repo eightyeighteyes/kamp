@@ -61,6 +61,55 @@ class AlbumResult:
     beets_lost: list[str] = field(default_factory=list)
     beets_outcome: str = ""
     beets_detail: dict[str, Any] = field(default_factory=dict)
+    #: KAMP-76: Kamp's scored choice (child.``_release_score``), or None
+    #: when nothing was scored (tier 2, a skip, or an older Kamp tree).
+    release_score: dict[str, Any] | None = None
+
+
+#: Lower bounds of the margin histogram's buckets (KAMP-76). The first
+#: holds exact ties broken by format, country or date alone.
+_MARGIN_BUCKETS = (0.0, 0.02, 0.05, 0.1, 0.2)
+
+
+def _score_bucket(score: float) -> str:
+    low = min(int(score * 10), 9) / 10
+    return f"{low:.1f}-{low + 0.1:.1f}"
+
+
+def _margin_bucket(margin: float) -> str:
+    lows = [b for b in _MARGIN_BUCKETS if margin >= b] or [0.0]
+    low = lows[-1]
+    i = _MARGIN_BUCKETS.index(low)
+    high = _MARGIN_BUCKETS[i + 1] if i + 1 < len(_MARGIN_BUCKETS) else 1.0
+    return f"{low:.2f}-{high:.2f}"
+
+
+def release_score_section(albums: Sequence[AlbumResult]) -> dict[str, Any] | None:
+    """KAMP-76's score distribution over the real albums Kamp scored.
+
+    None when no album has a score, so the summary of a run on a tree from
+    before KAMP-76 stays byte-identical to what it was.
+    """
+    scored = [a for a in albums if not a.control and a.release_score is not None]
+    if not scored:
+        return None
+    scores = [a.release_score for a in scored if a.release_score is not None]
+    margins = [s["margin"] for s in scores if s["margin"] is not None]
+    return {
+        "albums_scored": len(scores),
+        "close_runner_up": sum(1 for s in scores if s["close_runner_up"]),
+        "single_candidate": sum(1 for s in scores if s["margin"] is None),
+        "score_histogram": dict(
+            sorted(Counter(_score_bucket(s["score"]) for s in scores).items())
+        ),
+        "margin_histogram": dict(
+            sorted(Counter(_margin_bucket(m) for m in margins).items())
+        ),
+        "albums": [
+            {"album": a.key, **(a.release_score or {})}
+            for a in sorted(scored, key=lambda a: a.key)
+        ],
+    }
 
 
 #: Columns of the beets CSVs: the Kamp columns plus beets.
@@ -109,7 +158,9 @@ def build_summary(
     unmatched = sorted(
         (a.key, a.reference.reason) for a in real if not a.reference.matched
     )
+    scores = release_score_section(albums)
     return {
+        **({"release_scores": scores} if scores is not None else {}),
         "schema_version": SCHEMA_VERSION,
         "albums": len(real),
         "states": {
@@ -321,9 +372,27 @@ def summary_markdown(summary: Mapping[str, Any]) -> str:
         lines.append(
             f"| {name} | " + " | ".join(str(counts[c]) for c in CLASSES) + " |"
         )
+    if "release_scores" in summary:
+        lines += _release_scores_markdown(summary["release_scores"])
     if "beets" in summary:
         lines += _beets_markdown(summary["beets"])
     return "\n".join(lines) + "\n"
+
+
+def _release_scores_markdown(section: Mapping[str, Any]) -> list[str]:
+    lines = [
+        "",
+        f"Release scores (KAMP-76): {section['albums_scored']} albums scored,"
+        f" {section['close_runner_up']} with a close runner-up,"
+        f" {section['single_candidate']} with a single candidate.",
+        "",
+        "| score | albums |",
+        "|---|---|",
+    ]
+    lines += [f"| {k} | {v} |" for k, v in section["score_histogram"].items()]
+    lines += ["", "| margin to runner-up | albums |", "|---|---|"]
+    lines += [f"| {k} | {v} |" for k, v in section["margin_histogram"].items()]
+    return lines
 
 
 def write_report(

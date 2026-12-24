@@ -373,7 +373,9 @@ def files_read_by_the_macos_job(sources: Optional[list[Path]] = None) -> set[str
         except SyntaxError:
             candidates = _text_candidates(text)
         for candidate in candidates:
-            if "\n" in candidate or len(candidate) > 200:
+            # A trailing dot is prose, not a file name: Windows ignores it in
+            # `is_file()`, so "docs/x.md." in a message would count as a read.
+            if "\n" in candidate or len(candidate) > 200 or candidate.endswith("."):
                 continue
             path = REPO_ROOT / candidate
             try:
@@ -432,6 +434,28 @@ def test_positive_control_treating_unparseable_as_empty_is_caught(
     monkeypatch.setattr(sys.modules[__name__], "_text_candidates", lambda _t: [])
     with pytest.raises(AssertionError):
         _assert_sentinels(files_read_by_the_macos_job([src]), ("kamp_core/server.py",))
+
+
+def test_a_trailing_dot_is_not_a_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A message ending "docs/x.md." is prose, not a read.
+
+    Windows ignores a trailing dot in a file name, so `is_file()` finds the real
+    file there (and not on Linux): CI's python-windows job reported
+    `docs/discovery-recon.md.` as read, from a message string in a script.
+    """
+    src = tmp_path / "reader.py"
+    src.write_text('MSG = "README.md."\nOK = "README.md"\n', encoding="utf-8")
+    real_is_file = Path.is_file
+
+    def windows_is_file(self: Path) -> bool:
+        return real_is_file(Path(str(self).rstrip(".")))
+
+    monkeypatch.setattr(Path, "is_file", windows_is_file)
+    read = files_read_by_the_macos_job([src])
+    assert "README.md" in read
+    assert not [p for p in read if p.endswith(".")]
 
 
 def test_the_read_set_scan_is_not_vacuous() -> None:

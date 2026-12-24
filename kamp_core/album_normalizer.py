@@ -289,6 +289,15 @@ def _filename_number(stem: str, disc: int | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def name_has_number(stem: str) -> bool:
+    """Whether a file name starts with a track number ("01 Title", "1-03 X").
+
+    Public for KAMP-839: a title equal to such a name was copied from it,
+    by the rule this module derives numbers with.
+    """
+    return _filename_number(stem, None) is not None
+
+
 def _folder(rel_path: str) -> str:
     path = rel_path.replace("\\", "/")
     return path.rsplit("/", 1)[0] if "/" in path else ""

@@ -110,6 +110,12 @@ class RunOptions:
     beets_online_only: bool = False
     beets_any_version: bool = False
     beets_timeout: float = 2 * 3600
+    #: KAMP-839 ``--states original,evidence``: the controls' own cache
+    #: (None: ``<scratch>/control-cache``), whether it is read offline, and
+    #: its upstream ("" starts the loopback stand-in; a test passes its own).
+    control_cache: Path | None = None
+    controls_offline: bool = False
+    control_upstream: str = ""
 
 
 @dataclass

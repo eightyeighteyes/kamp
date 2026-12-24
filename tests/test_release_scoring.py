@@ -362,6 +362,23 @@ def test_one_candidate_has_no_runner_up() -> None:
     assert not ranking.close_runner_up
 
 
+def test_each_candidate_records_its_release_track_count() -> None:
+    # KAMP-839: the evidence model compares the files with the release's
+    # track count, so the ranking carries it for every candidate.
+    six = [(t, 100000) for t in ["A", "B", "C", "D", "E", "F"]]
+    two_discs = _raw(1, media=[("CD", six[:4]), ("CD", six[4:])])
+    ranking = rank_releases(_observed(), [two_discs, _raw(2)])
+    counts = {c.mbid: c.release_track_count for c in ranking.ranked}
+    assert counts == {_mbid(1): 6, _mbid(2): 5}
+
+
+def test_a_medium_without_a_track_count_counts_its_track_list() -> None:
+    raw = _raw(1)
+    for medium in raw["medium-list"]:
+        medium.pop("track-count", None)
+    assert rank_releases(_observed(), [raw]).best.release_track_count == 5
+
+
 def test_no_candidates_is_an_error() -> None:
     with pytest.raises(ValueError):
         rank_releases(_observed(), [])

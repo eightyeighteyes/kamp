@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..controls import assert_imported_from
 from ..isolation import ScratchLayout, harness_env
@@ -63,12 +63,16 @@ def run_child(
     abort: threading.Event | None = None,
     timeout: float = 4 * 3600,
     port_guard: bool = True,
+    script: Path = CHILD,
+    extra: Mapping[str, Any] | None = None,
 ) -> ChildResult:
     """Run the pipeline over *items* in ``layout.watch``; never raises on
     the child's failures, which are data in the result.
 
     *port_guard* False is the negative control only: the child must then
     refuse itself (exit 70) because its self-test reaches the probe.
+    *script* is another child beside ``child.py`` that reuses its steps
+    (the evidence child, KAMP-839); *extra* adds keys to its config.
     """
     env = harness_env(layout, code_dir)
     assert_imported_from(code_dir, env)
@@ -85,12 +89,13 @@ def run_child(
             "out": str(out),
             "items": list(items),
             "port_guard": port_guard,
+            **(extra or {}),
         }
         config_path = layout.root / "child-config.json"
         config_path.write_text(json.dumps(config, indent=1), encoding="utf-8")
         log_path = layout.logs / "kamp-child.log"
         tree = ProcessTree(
-            [sys.executable, str(CHILD), str(config_path)],
+            [sys.executable, str(script), str(config_path)],
             cwd=code_dir,
             env=env,
             log_path=log_path,

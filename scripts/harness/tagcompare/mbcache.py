@@ -142,7 +142,11 @@ class MusicBrainzCache:
         min_interval: float = MIN_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        withhold: Callable[[str], bool] | None = None,
     ) -> None:
+        """*withhold* answers matching keys as an offline miss, cached or
+        not: the evidence harness's positive control for a cache miss
+        (KAMP-839)."""
         if not offline and not user_agent.strip():
             raise ValueError(
                 "online mode needs an explicit user-agent (--user-agent); there"
@@ -159,6 +163,7 @@ class MusicBrainzCache:
         self.user_agent = user_agent
         self.min_interval = min_interval
         self.stats = CacheStats()
+        self.withhold = withhold
         self.aborted = threading.Event()
         self._clock = clock
         self._sleep = sleep
@@ -256,12 +261,13 @@ class MusicBrainzCache:
     def get(self, path: str) -> tuple[int, str, bytes]:
         """``(status, content_type, body)`` for a ``/ws/2`` path + query."""
         key = cache_key(path)
-        cached = self._load(key)
+        withheld = self.withhold is not None and self.withhold(key)
+        cached = None if withheld else self._load(key)
         if cached is not None:
             self._bump("hits")
             return cached
         self._bump("misses")
-        if self.offline:
+        if self.offline or withheld:
             with self._stats_lock:
                 self.stats.offline_misses.append(key)
             self.aborted.set()

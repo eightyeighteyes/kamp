@@ -1220,6 +1220,14 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
     return _parse_release(detail["release"])
 
 
+#: HTTP statuses _mb_call does not retry besides 404: a bad request and an
+#: authentication failure answer the same every time. Not 429 (a rate
+#: limit) and not 5xx, which are transient. musicbrainzngs already retries a
+#: 5xx up to 8 times itself, so a key that keeps failing costs up to 32 HTTP
+#: requests through the 4 attempts here; left as is (KAMP-856 follow-up).
+_NOT_RETRIED = frozenset({400, 401})
+
+
 def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Call a musicbrainzngs function, retrying on transient errors with exponential backoff."""
     delay = 1.0
@@ -1230,9 +1238,18 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
             # A 404 is deterministic — retrying only burns the backoff delay.
             cause = getattr(exc, "cause", None)
-            if getattr(cause, "code", None) == 404:
+            code = getattr(cause, "code", None)
+            if code == 404:
                 raise ReleaseNotFoundError(
                     f"MusicBrainz entity not found: {exc}"
+                ) from exc
+            if code in _NOT_RETRIED:
+                # So is a 400/401 (KAMP-856): the same request gets the same
+                # answer, so three retries were three wasted requests and 7 s
+                # of back-off. A TaggingError, not ReleaseNotFoundError, which
+                # _hydrate would swallow and so change the chosen release.
+                raise TaggingError(
+                    f"MusicBrainz refused the request (HTTP {code}): {exc}"
                 ) from exc
             if attempt == max_retries:
                 raise TaggingError(
@@ -1250,10 +1267,10 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 
 def _search_release(artist: str, album: str) -> ReleaseInfo:
-    """Return the single best-matching release. Delegates to _search_releases."""
-    results = _search_releases(artist, album)
-    if results:
-        return results[0]
+    """Return the single best-matching release (see _first_usable_release)."""
+    release = _first_usable_release(artist, album)
+    if release is not None:
+        return release
     raise TaggingError(
         f"No parseable MusicBrainz release for artist={artist!r} album={album!r}"
     )
@@ -1267,8 +1284,9 @@ def _search_release_candidates_raw(
     Retries once with any iTunes edition suffix stripped from the album name
     (e.g. "Abbey Road (Super Deluxe Edition)" → "Abbey Road") when the first
     attempt returns nothing.  Shared by the pipeline hydrate path
-    (_search_releases) and the manual shallow path (search_release_candidates)
-    so the retry and ordering logic never diverge.
+    (_first_usable_release) and the manual shallow path
+    (search_release_candidates) so the retry and ordering logic never
+    diverge.
     """
     logger.debug("MusicBrainz search: artist=%r release=%r", artist, album)
     result = _mb_call(
@@ -1305,20 +1323,23 @@ def _search_release_candidates_raw(
     return sorted(raw_releases, key=_sort_key)
 
 
-def _search_releases(artist: str, album: str) -> list[ReleaseInfo]:
-    """Return up to _MAX_MB_CANDIDATES parseable, fully-hydrated releases.
+def _first_usable_release(artist: str, album: str) -> ReleaseInfo | None:
+    """The first search result, best first, that hydrates and parses; None
+    if none does.
 
     Composes the shared raw search with per-candidate get_release_by_id
-    hydration (search_releases returns minimal data).  Returns an empty list
-    rather than raising so callers can decide how to handle zero results.
+    hydration (search_releases returns minimal data). It used to hydrate
+    up to _MAX_MB_CANDIDATES and its one caller took the first, so up to
+    four lookups per album went unused (KAMP-856). It now stops at the
+    first usable one, which is the same release by construction. The
+    search keeps its limit, so its request (and cache key) is unchanged.
+    A failure on a later candidate it no longer fetches (a 404, a missing
+    id, a request that fails after retries) used to escape and quarantine
+    the album; now the album is tagged with the earlier release. A failure
+    on a candidate it does fetch still raises, as before.
     """
     sorted_raw = _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES)
-
-    # Skip releases whose metadata cannot be parsed (e.g. vinyl "A1" track nums).
-    releases: list[ReleaseInfo] = []
     for candidate in sorted_raw:
-        if len(releases) >= _MAX_MB_CANDIDATES:
-            break
         candidate_mbid: str = candidate["id"]
         logger.debug("Fetching full release details for %s", candidate_mbid)
         detail = _mb_call(
@@ -1327,12 +1348,11 @@ def _search_releases(artist: str, album: str) -> list[ReleaseInfo]:
             includes=_BASE_INCLUDES,
         )
         try:
-            releases.append(_parse_release(detail["release"]))
+            return _parse_release(detail["release"])
         except (ValueError, KeyError) as exc:
+            # Skip a release whose metadata cannot be parsed.
             logger.debug("Skipping release %s: %s", candidate_mbid, exc)
-            continue
-
-    return releases
+    return None
 
 
 def _flatten_artist_credit(artist_credit: list[Any]) -> str:

@@ -221,6 +221,14 @@ class MusicBrainzCache:
         )
         os.replace(tmp, path)
 
+    def cached_body(self, key: str) -> bytes | None:
+        """The cached 200 body for *key*, or None; never asks upstream
+        (KAMP-856's vote replay reads search bodies with it)."""
+        entry = self._load(key)
+        if entry is None or entry[0] != 200:
+            return None
+        return entry[2]
+
     def identity(self) -> dict[str, Any]:
         """Entry count and a hash over every key and body, for run.json."""
         digest = hashlib.sha256()

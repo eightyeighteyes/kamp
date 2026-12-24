@@ -151,7 +151,22 @@ def main(argv: list[str] | None = None) -> int:
         help="the reference and Kamp read the cache offline; only beets' real"
         " pass may go upstream (refill beets' JSON in a filled cache)",
     )
+    r.add_argument(
+        "--requests",
+        action="store_true",
+        help="KAMP-856: count MusicBrainz requests per album; an offline miss"
+        " truncates that album instead of stopping the run",
+    )
+    r.add_argument(
+        "--requests-baseline",
+        type=Path,
+        default=None,
+        help="an earlier --requests run's scratch dir; no album may exceed it",
+    )
     args = parser.parse_args(argv)
+    if args.requests_baseline is not None and not args.requests:
+        print("usage: --requests-baseline needs --requests")
+        return 2
     beets_flags = (
         args.beets_config_mutant
         or args.beets_controls_only
@@ -176,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     states = tuple(s.strip() for s in args.states.split(","))
+    if args.requests and (states != FULL_STATES or args.recheck):
+        print("usage: --requests is for the full run (no --states, no --recheck)")
+        return 2
     if states == EVIDENCE_STATES:
         if args.transform or args.recheck or args.beets_python is not None:
             print("usage: --states original,evidence is a run of its own")
@@ -246,6 +264,12 @@ def main(argv: list[str] | None = None) -> int:
             beets_controls_only=args.beets_controls_only,
             beets_any_version=args.beets_any_version,
             beets_online_only=args.beets_online_only,
+            requests=args.requests,
+            requests_baseline=(
+                args.requests_baseline.expanduser().resolve()
+                if args.requests_baseline
+                else None
+            ),
         )
     )
 

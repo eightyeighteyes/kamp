@@ -1,5 +1,9 @@
 """Tests for kamp_daemon.tagger."""
 
+import copy
+import random
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -9,6 +13,7 @@ import mutagen.id3 as id3
 import mutagen.mp4
 import pytest
 
+from kamp_daemon import tagger
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.tagger import (
     ReleaseInfo,
@@ -249,8 +254,8 @@ class TestTagDirectory:
                 tag_directory(tmp_path, [mp3])
 
         # The highest-scoring MBID ("high") must be fetched first.
-        # _search_releases fetches all candidates in score order, so check
-        # the first call rather than the last.
+        # Candidates are fetched in score order until one parses (KAMP-856),
+        # so the first call is the highest-scoring one.
         assert mock_get.call_args_list[0][0][0] == "high"
 
     def test_tie_breaks_by_earliest_date(self, tmp_path: Path) -> None:
@@ -834,6 +839,231 @@ class TestRetry:
             with patch("kamp_daemon.tagger.time.sleep"):
                 with pytest.raises(TaggingError, match="after 3 retries"):
                     _search_release("Cool Artist", "Great Album")
+
+
+def _http_error(code: int) -> Exception:
+    return urllib.error.HTTPError(
+        "http://mb.test/ws/2/x", code, "status", Message(), None
+    )
+
+
+def _detail(mbid: str) -> dict[str, Any]:
+    """A parseable get_release_by_id answer for *mbid*."""
+    detail = copy.deepcopy(SAMPLE_RELEASE_DETAIL)
+    detail["release"]["id"] = mbid
+    return detail
+
+
+def _search_rows(*mbids: str) -> dict[str, Any]:
+    return {
+        "release-list": [
+            {"id": m, "ext:score": str(100 - i), "date": "2020"}
+            for i, m in enumerate(mbids)
+        ]
+    }
+
+
+#: Real unparseable answers (KAMP-856 review F2: vinyl "A1" numbers parse).
+_UNPARSEABLE: dict[str, Any] = {}  # no "release" key: KeyError in _parse
+
+
+def _old_search_releases(artist: str, album: str) -> list[ReleaseInfo]:
+    """Frozen copy of tagger._search_releases before KAMP-856 (the oracle)."""
+    sorted_raw = tagger._search_release_candidates_raw(
+        artist, album, tagger._MAX_MB_CANDIDATES
+    )
+    releases: list[ReleaseInfo] = []
+    for candidate in sorted_raw:
+        if len(releases) >= tagger._MAX_MB_CANDIDATES:
+            break
+        candidate_mbid: str = candidate["id"]
+        detail = tagger._mb_call(
+            musicbrainzngs.get_release_by_id,
+            candidate_mbid,
+            includes=tagger._BASE_INCLUDES,
+        )
+        try:
+            releases.append(tagger._parse_release(detail["release"]))
+        except (ValueError, KeyError):
+            continue
+    return releases
+
+
+class TestAlbumSearchStopsAtFirstUsableRelease:
+    """KAMP-856 cut A: tier 2 used only the first parseable release, but
+    hydrated up to five. It now stops at the first one it can use."""
+
+    def _run(
+        self, rows: dict[str, Any], answers: dict[str, Any]
+    ) -> tuple[ReleaseInfo, list[str], MagicMock]:
+        def get(mbid: str, includes: list[str]) -> Any:
+            answer = answers[mbid]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with (
+            patch("musicbrainzngs.search_releases", return_value=rows) as search,
+            patch("musicbrainzngs.get_release_by_id", side_effect=get) as mock_get,
+            patch("kamp_daemon.tagger.time.sleep"),
+        ):
+            release = _search_release("Cool Artist", "Great Album")
+        return release, [c.args[0] for c in mock_get.call_args_list], search
+
+    def test_an_unparseable_first_release_is_skipped_and_the_second_used(
+        self,
+    ) -> None:
+        rows = _search_rows("r1", "r2", "r3", "r4", "r5")
+        answers = {"r1": _UNPARSEABLE, **{m: _detail(m) for m in rows_ids(rows)[1:]}}
+        release, gets, search = self._run(rows, answers)
+        assert release.mbid == "r2"
+        assert gets == ["r1", "r2"]  # main hydrated all five
+        # The search keeps its limit, so its cache key is unchanged.
+        assert search.call_args.kwargs["limit"] == tagger._MAX_MB_CANDIDATES
+
+    def test_a_failure_on_an_unused_later_candidate_no_longer_quarantines(
+        self,
+    ) -> None:
+        # The one intended behaviour change: on main each of these escaped
+        # from candidate 3 and the album was quarantined.
+        failures: list[Exception] = [
+            musicbrainzngs.ResponseError(cause=_http_error(404)),
+            musicbrainzngs.ResponseError(cause=_http_error(400)),  # offline miss
+            musicbrainzngs.NetworkError(cause=_http_error(503)),
+        ]
+        for failure in failures:
+            rows = _search_rows("r1", "r2", "r3")
+            answers = {"r1": _detail("r1"), "r2": _detail("r2"), "r3": failure}
+            release, gets, _ = self._run(rows, answers)
+            assert release.mbid == "r1" and gets == ["r1"], failure
+
+    def test_a_later_search_row_without_an_id_no_longer_raises(self) -> None:
+        rows = _search_rows("r1")
+        rows["release-list"].append({"ext:score": "50"})  # no "id"
+        release, gets, _ = self._run(rows, {"r1": _detail("r1")})
+        assert release.mbid == "r1" and gets == ["r1"]
+
+    def test_a_404_on_the_first_candidate_still_raises(self) -> None:
+        rows = _search_rows("r1", "r2")
+        answers: dict[str, Any] = {
+            "r1": musicbrainzngs.ResponseError(cause=_http_error(404)),
+            "r2": _detail("r2"),
+        }
+        with pytest.raises(ReleaseNotFoundError):
+            self._run(rows, answers)
+
+    def test_no_parseable_release_still_raises_tagging_error(self) -> None:
+        rows = _search_rows("r1", "r2")
+        with pytest.raises(TaggingError, match="No parseable"):
+            self._run(rows, {"r1": _UNPARSEABLE, "r2": _UNPARSEABLE})
+
+    def test_it_chooses_what_the_old_hydrate_all_chose(self) -> None:
+        # Seeded random catalogues of good and unparseable candidates (no
+        # failures, so the old code never raised): the same release, and
+        # lookups are the old ones up to the first good candidate.
+        rng = random.Random(856)
+        for _ in range(300):
+            n = rng.randint(1, 5)
+            mbids = [f"r{i}" for i in range(n)]
+            good = {m for m in mbids if rng.random() < 0.5}
+            answers = {m: _detail(m) if m in good else _UNPARSEABLE for m in mbids}
+            rows = _search_rows(*mbids)
+
+            def get(mbid: str, includes: list[str]) -> Any:
+                return answers[mbid]
+
+            with (
+                patch("musicbrainzngs.search_releases", return_value=rows),
+                patch("musicbrainzngs.get_release_by_id", side_effect=get) as old,
+            ):
+                expected = _old_search_releases("A", "B")
+            old_gets = [c.args[0] for c in old.call_args_list]
+            if not expected:
+                with pytest.raises(TaggingError):
+                    self._run(rows, answers)
+                continue
+            release, gets, _ = self._run(rows, answers)
+            assert release == expected[0]
+            assert gets == old_gets[: old_gets.index(release.mbid) + 1]
+
+
+def rows_ids(rows: dict[str, Any]) -> list[str]:
+    return [r["id"] for r in rows["release-list"]]
+
+
+class TestNoRetryOnDeterministicRefusal:
+    """KAMP-856 cut B: a 400 (or 401) answers the same every time, so
+    _mb_call no longer retries it; a 404 already wasn't, a 5xx still is."""
+
+    def _call(self, exc: Exception) -> tuple[int, list[float], BaseException]:
+        calls = 0
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            nonlocal calls
+            calls += 1
+            raise exc
+
+        with patch("kamp_daemon.tagger.time.sleep") as sleep:
+            with pytest.raises(Exception) as raised:
+                tagger._mb_call(fail)
+        return calls, [c.args[0] for c in sleep.call_args_list], raised.value
+
+    def test_a_400_is_one_request_and_a_tagging_error(self) -> None:
+        calls, sleeps, raised = self._call(
+            musicbrainzngs.ResponseError(cause=_http_error(400))
+        )
+        assert calls == 1 and sleeps == []  # main made 4 calls, 7 s of back-off
+        # Not ReleaseNotFoundError: _hydrate would swallow that and change
+        # which release is chosen.
+        assert type(raised) is TaggingError
+        assert "after 3 retries" not in str(raised) and "400" in str(raised)
+
+    def test_a_401_is_not_retried(self) -> None:
+        calls, _, raised = self._call(
+            musicbrainzngs.AuthenticationError(cause=_http_error(401))
+        )
+        assert calls == 1 and type(raised) is TaggingError
+
+    def test_a_503_is_still_retried_with_backoff(self) -> None:
+        calls, sleeps, raised = self._call(
+            musicbrainzngs.NetworkError(cause=_http_error(503))
+        )
+        assert calls == 4 and sleeps == [1.0, 2.0, 4.0]
+        assert "after 3 retries" in str(raised)
+
+    def test_a_429_rate_limit_is_still_retried(self) -> None:
+        calls, _, _ = self._call(musicbrainzngs.NetworkError(cause=_http_error(429)))
+        assert calls == 4
+
+    def test_an_error_without_a_cause_is_still_retried(self) -> None:
+        calls, _, _ = self._call(musicbrainzngs.WebServiceError("503"))
+        assert calls == 4
+
+    def test_a_persistent_503_costs_32_http_requests(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Amendment 6: musicbrainzngs retries a 5xx itself (8 tries), and
+        # _mb_call wraps that 4 times. Pinned, not changed, by KAMP-856.
+        import musicbrainzngs.musicbrainz as mbz
+
+        opens: list[str] = []
+
+        class Opener:
+            def open(self, req: Any, body: Any = None) -> Any:
+                opens.append(req.get_full_url())
+                raise mbz.compat.HTTPError(
+                    req.get_full_url(), 503, "busy", Message(), None
+                )
+
+        monkeypatch.setattr(mbz, "_useragent", "kamp-test/0 ( unit test )")
+        monkeypatch.setattr(mbz, "hostname", "127.0.0.1:9")
+        monkeypatch.setattr(mbz, "https", False)
+        monkeypatch.setattr(mbz, "do_rate_limit", False)
+        monkeypatch.setattr(mbz.compat, "build_opener", lambda *h: Opener())
+        with patch("time.sleep"):
+            with pytest.raises(TaggingError, match="after 3 retries"):
+                tagger._mb_call(musicbrainzngs.get_release_by_id, "r1")
+        assert len(opens) == 32
 
 
 class TestConfigureMusicbrainz:

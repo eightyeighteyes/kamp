@@ -128,6 +128,14 @@ A two-disc rip used to lose half its files: the matcher looked tracks up by numb
 - **More lookups per album is a cache change.** The offline tag-compare cache filled before KAMP-76 misses. Say so in the PR. An agent can't refill it; the user's online fill can.
 - **A harness positive control must hit a case where the old rule is wrong.** In `missing-facts` the right edition has the lowest MBID, so `main` gets it right by luck. Pick the MBIDs so the old order picks the wrong edition, and list each lucky pass among the expected passes.
 
+## Where MusicBrainz time goes — KAMP-856
+Measured with the tag-compare harness's `--requests` mode (scripts/harness/README.md): about 17 requests per looked-up album on the 132-album fixture, 74% of them the per-track recording searches, and 0 albums reached tier 2. At 1 request/s that is about 17 s per album against about 0.4 s of Kamp's own work.
+- **Count requests before cutting them.** KAMP-854's "46 per album" included the reference stage and 503 retry amplification. The product's own figure was under half of that, and the cheap cuts (tier 2's unused lookups, retrying a 400) save nothing on this fixture. The real levers are the per-track searches (accuracy, KAMP-842) and retries on a 503.
+- **A failing key costs up to 32 HTTP requests.** musicbrainzngs retries a 5xx 8 times itself, and `_mb_call` wraps that 4 times. `TestNoRetryOnDeterministicRefusal` pins the 32. Change either layer only together with a cross-process limiter decision.
+- **`_mb_call` does not retry 400/401 (`_NOT_RETRIED`), and raises `TaggingError`, never `ReleaseNotFoundError`.** `_hydrate` swallows the latter, which would change the chosen release. Keep 429 and cause-less errors retried.
+- **Tier 2 stops at the first usable release (`_first_usable_release`).** A failure on a later candidate it no longer fetches used to quarantine the album; now the album is tagged. A failure on a fetched candidate, including a 404 on the first, still raises.
+- **An early stop for tier 1's searches is safe only with strict margins** (5th place's votes > 6th's + tracks left, and > tracks left), and it would have saved 2.2% here, so it was not built.
+
 ## Re-check writes tags in the library itself — KAMP-838
 - **An in-place tag save fires no event the library watcher acts on.** The watcher ignores file-modified, so after Re-check writes, the DB would keep the old tags. The daemon's `on_tags_rewritten` calls `scan_now()` itself.
 - **Suppress before the write, not after.** An MP3 whose ID3 tag grows past its padding is rewritten, so FSEvents delivers file-created and dir-modified events during the save. Suppressing in `on_tags_rewritten` was too late, and the harness counted two scans per apply. The server calls `before_tags_rewrite` (suppress only) before it hands the unit to the worker. Unit tests could not see this. Only the scratch daemon showed it, by counting "Library change detected" lines in daemon.log after the apply.

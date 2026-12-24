@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import mutagen.flac
@@ -32,11 +33,16 @@ def move_to_library(
     watch_dir: Path,
     library_root: Path,
     path_template: str,
+    on_planned: Callable[[list[tuple[Path, Path]]], None] | None = None,
 ) -> list[Path]:
     """Move all *audio_files* into *library_root* using *path_template*.
 
     Returns a list of destination paths.  Raises MoveError if any individual
     move fails after the others have already completed.
+
+    *on_planned* gets the final (source, destination) pairs before the
+    first move. KAMP-840 uses it to leave each file's tag sources for the
+    scan that the move triggers, keyed by where the file will be.
     """
     destinations: list[Path] = []
     errors: list[str] = []
@@ -48,7 +54,10 @@ def move_to_library(
         except Exception as exc:
             errors.append(f"{src}: {exc}")
 
-    for src, dest in _unique_within_batch(planned):
+    final = _unique_within_batch(planned)
+    if on_planned is not None:
+        on_planned(final)
+    for src, dest in final:
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), dest)

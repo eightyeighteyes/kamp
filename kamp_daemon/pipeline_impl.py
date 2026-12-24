@@ -25,6 +25,7 @@ from kamp_core.album_normalizer import (
     effective_release_date,
     patches_for_import,
 )
+from kamp_core.tag_provenance import TagSource, from_patch_field
 from kamp_core.tag_reader import read_album_tags
 from kamp_core.tag_writer import apply_patches_to_files
 
@@ -62,6 +63,68 @@ _TEST_INJECT = {
 # dependency; duplicated as a string literal here so pipeline_impl stays usable
 # standalone (e.g. in tests that call run() directly).
 _NOTIFY_SENTINEL = "__notify__:"
+
+
+#: KAMP-840: what wrote each field of each watch-folder file, by source path.
+#: The move hands it to the library scan as pending rows at the destination.
+TagSources = dict[Path, dict[str, TagSource]]
+
+
+def _note(sources: TagSources | None, path: Path, fields: dict[str, TagSource]) -> None:
+    """Record *fields* for *path*; a later step (MusicBrainz after repair) wins."""
+    if sources is not None and fields:
+        sources.setdefault(path, {}).update(fields)
+
+
+def _mb_asserted(track: TrackMetadata) -> dict[str, TagSource]:
+    """The fields an approved MusicBrainz overwrite writes into a file.
+
+    Mirrors ``write_tags_from_track_metadata``: the four names always, a
+    date, number or id only when MusicBrainz knows it (a 0 or "" leaves
+    the file's own value, which is then not MusicBrainz's).
+    """
+    out: dict[str, TagSource] = {
+        "title": "mb",
+        "artist": "mb",
+        "album": "mb",
+        "album_artist": "mb",
+    }
+    if track.release_date:
+        out["release_date"] = "mb"
+    if track.track_number:
+        out["track_number"] = "mb"
+    if track.disc_number:
+        out["disc_number"] = "mb"
+    if track.release_mbid:
+        out["mb_release_id"] = "mb"
+    if track.mbid:
+        out["mb_recording_id"] = "mb"
+    return out
+
+
+def _leave_tag_sources(
+    index: "LibraryIndex | None",
+    sources: TagSources,
+    pairs: list[tuple[Path, Path]],
+) -> list[tuple[Path, str]]:
+    """Write pending rows at each destination; the (dest, field) pairs written.
+
+    Never raises: provenance is bookkeeping, and an import must not fail
+    over it. A row that never lands means the scan records import.
+    """
+    if index is None:
+        return []
+    entries = [
+        (dest, name, source)
+        for src, dest in pairs
+        for name, source in sources.get(src, {}).items()
+    ]
+    try:
+        index.add_pending_tag_sources(entries)
+    except Exception:
+        logger.warning("Recording tag sources failed (non-fatal)", exc_info=True)
+        return []
+    return [(dest, name) for dest, name, _ in entries]
 
 
 def _notify(
@@ -199,6 +262,8 @@ def run(
         # library_tracks is empty because the pipeline acts on watch folder files
         # (not yet in the library); playback snapshot is a default.
         ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+        # KAMP-840: filled by the tag steps, handed to the scan by the move.
+        sources: TagSources = {}
 
         # --- 2. Tag -----------------------------------------------------------
         # Skip the MusicBrainz lookup (and its tag writes) when every file already
@@ -215,7 +280,7 @@ def run(
             # This branch wins over the is_tagged skip below by design, and the
             # local repair never runs on it.
             mbid, rg_mbid, title = _tag_known_bandcamp(
-                audio_files, provenance, overrides, ctx
+                audio_files, provenance, overrides, ctx, sources=sources
             )
         else:
             try:
@@ -233,7 +298,7 @@ def run(
                     if all_tagged
                     else [read_track_metadata_from_file(f) for f in audio_files]
                 )
-                _repair_locally(directory, audio_files)
+                _repair_locally(directory, audio_files, sources=sources)
                 if not all_tagged:
                     # KAMP-837: place each file on the release by the disc
                     # and track numbers the repair just wrote (a disc from
@@ -249,7 +314,7 @@ def run(
                     title = "(already tagged)"
                 else:
                     mbid, rg_mbid, title = _tag_with_musicbrainz(
-                        ctx, audio_files, tracks, directory
+                        ctx, audio_files, tracks, directory, sources=sources
                     )
             except TaggingError as exc:
                 # Local repairs already written stay on the quarantined files
@@ -293,6 +358,15 @@ def run(
 
         # --- 4. Move ----------------------------------------------------------
         emit("Moving")
+        # KAMP-840: rows are left before the first move (the scan the move
+        # triggers must find them), and dropped again for files that stayed.
+        planned: list[tuple[Path, Path]] = []
+        left: list[tuple[Path, str]] = []
+
+        def _on_planned(pairs: list[tuple[Path, Path]]) -> None:
+            planned.extend(pairs)
+            left.extend(_leave_tag_sources(index, sources, pairs))
+
         try:
             if _TEST_INJECT["move"] in directory.name:
                 raise MoveError("Injected by test-notify --type move")
@@ -301,12 +375,21 @@ def run(
                 watch_dir=directory,
                 library_root=library,
                 path_template=config.library.path_template,
+                on_planned=_on_planned,
             )
             # KAMP-562: the item is now in the library. A rescan will flip its
             # card to local; the terminal reset emits committed=True so the UI
             # holds the badge until then instead of clearing (and flickering).
             committed = True
         except MoveError as exc:
+            stayed = {dest for src, dest in planned if src.exists()}
+            if index is not None and stayed:
+                try:
+                    index.discard_pending_tag_sources(
+                        [(d, n) for d, n in left if d in stayed]
+                    )
+                except Exception:
+                    logger.warning("Dropping tag sources failed", exc_info=True)
             logger.error("Move failed: %s", exc)
             _notify(notify_callback, "Move failed", path.name)
             _quarantine(directory, watch_folder)
@@ -344,7 +427,9 @@ def run(
                 index.close()
 
 
-def _repair_locally(directory: Path, audio_files: list[Path]) -> None:
+def _repair_locally(
+    directory: Path, audio_files: list[Path], *, sources: TagSources | None = None
+) -> None:
     """Make one watch item's album-level tags agree, in the files (KAMP-836).
 
     Runs KAMP-835's normaliser over the item and writes its patches field by
@@ -355,6 +440,10 @@ def _repair_locally(directory: Path, audio_files: list[Path]) -> None:
 
     Loop guard: the normaliser is a fixed point and the writer never rewrites
     a satisfied field, so a second pass over the output writes nothing.
+
+    KAMP-840: each field a file actually got is noted in *sources* as
+    ``heuristic``, from the writer's report (not the plan), so a refused or
+    satisfied field is not claimed.
     """
     try:
         result = assess_album(read_album_tags(directory, audio_files))
@@ -366,6 +455,9 @@ def _repair_locally(directory: Path, audio_files: list[Path]) -> None:
     except Exception:
         logger.warning("Local repair failed (non-fatal)", exc_info=True)
         return
+    for rel, written in report.results.items():
+        names = (from_patch_field(n) for n in written.written)
+        _note(sources, directory / rel, {n: "heuristic" for n in names if n})
     codes = sorted(
         {f"{u.code}:{u.field}" if u.field else u.code for u in result.undecidable}
     )
@@ -401,8 +493,13 @@ def _tag_with_musicbrainz(
     audio_files: list[Path],
     tracks: list[TrackMetadata],
     directory: Path,
+    *,
+    sources: TagSources | None = None,
 ) -> tuple[str, str, str]:
     """Look the release up and write it unless it conflicts.
+
+    KAMP-840: an approved overwrite notes its fields as ``mb`` in
+    *sources*; a conflict writes nothing, so it notes nothing.
 
     The conflict gate and "no conflict -> overwrite" are unchanged
     (KAMP-836; MusicBrainz precedence is the user's policy). KAMP-837
@@ -443,6 +540,7 @@ def _tag_with_musicbrainz(
         write_tags_from_track_metadata(
             audio_file, track, fallback_total_tracks=fallback
         )
+        _note(sources, audio_file, _mb_asserted(track))
     # Use the first enriched track to carry release-level IDs forward.
     mbid = enriched[0].release_mbid if enriched else ""
     rg_mbid = enriched[0].release_group_mbid if enriched else ""
@@ -476,6 +574,8 @@ def _tag_known_bandcamp(
     provenance: "PendingIngest",
     overrides: "DownloadOverrides | None",
     ctx: KampGround,
+    *,
+    sources: TagSources | None = None,
 ) -> tuple[str, str, str]:
     """Tag a Bandcamp download from metadata we already own (KAMP-523).
 
@@ -484,6 +584,12 @@ def _tag_known_bandcamp(
     and records a release MBID best-effort. The MusicBrainz name output is never
     applied — that divergence is exactly what forks a downloaded album from its
     streaming origin. Returns (release_mbid, release_group_mbid, title).
+
+    KAMP-840 notes in *sources*: ``mb`` for a found release MBID, and
+    ``user`` for a title or artist taken from the stream's display edit.
+    The album names and date are not noted: ``overrides`` holds the
+    effective value, which is the user's or Bandcamp's, and can't say which
+    (import is the safe reading; see the build report's follow-ups).
     """
     tracks = [read_track_metadata_from_file(f) for f in audio_files]
 
@@ -515,11 +621,13 @@ def _tag_known_bandcamp(
             edited_title = overrides.titles.get(track.track_number)
             if edited_title:
                 track.title = edited_title
+                _note(sources, audio_file, {"title": "user"})
             # KAMP-582: user display_artist edits on the streaming version
             # carry into the downloaded files, like title edits.
             edited_artist = overrides.artists.get(track.track_number)
             if edited_artist:
                 track.artist = edited_artist
+                _note(sources, audio_file, {"artist": "user"})
             # KAMP-759: keep the album's known (full) date instead of the
             # file's year-only one, or a later rescan downgrades the album.
             track.release_date = _effective_release_date(
@@ -532,6 +640,8 @@ def _tag_known_bandcamp(
         write_tags_from_track_metadata(
             audio_file, track, total_tracks=total, disc_number=1, total_discs=1
         )
+        if mbid:
+            _note(sources, audio_file, {"mb_release_id": "mb"})
         write_sale_item_id(audio_file, provenance.sale_item_id)
         # KAMP-588: stamp the album's cached Bandcamp tags as native multi-value
         # genres so the downloaded files carry them; the watch-folder scan then

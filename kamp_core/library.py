@@ -3991,9 +3991,18 @@ class LibraryIndex:
             list(new_ids) + [u for uris in uris_of.values() for u in uris]
         )
         changes: dict[int, dict[str, TagSource]] = {}
+        # A new track's field takes the writer's source only if it holds a
+        # value: a blank one is not anything the writer put there. (The MP3
+        # writer stores the recording id in a frame the scanner doesn't read,
+        # so "mb" would otherwise sit on an empty mb_recording_id.)
+        new_values = self._tag_values(list(new_ids.values()))
         for uri, tid in new_ids.items():
             mine = pending.get(_pending_uri_key(uri), {})
-            changes[tid] = {f: mine.get(f, "import") for f in TAG_FIELDS}
+            values = dict(zip(TAG_FIELDS, new_values.get(tid, ())))
+            changes[tid] = {
+                f: (mine.get(f, "import") if values.get(f) else "import")
+                for f in TAG_FIELDS
+            }
         if changes:
             # A new track has no row yet, so there is nothing to protect.
             self._record_tag_sources(changes)

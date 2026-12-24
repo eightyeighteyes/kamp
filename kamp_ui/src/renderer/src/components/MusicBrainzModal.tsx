@@ -459,8 +459,8 @@ export function MusicBrainzModal({
             </button>
             {diffsOnly && tracksShown.hiddenTracks > 0 && (
               <span className="mb-filter__hidden">
-                {tracksShown.hiddenTracks} {tracksShown.hiddenTracks === 1 ? 'track' : 'tracks'}{' '}
-                match, hidden
+                {tracksShown.hiddenTracks}{' '}
+                {tracksShown.hiddenTracks === 1 ? 'track matches' : 'tracks match'}, hidden
               </span>
             )}
           </div>

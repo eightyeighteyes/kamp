@@ -486,6 +486,96 @@ the digital/CD/vinyl album wrong, and a reversed-date mutant must get that
 album and the no-format/no-lengths one wrong. `tests/test_harness_example_76.py`
 pins the mutants and expectations.
 
+### Evidence (KAMP-839): `--states original,evidence`
+
+```bash
+.venv/bin/python -m scripts.harness.tagcompare run --offline \
+    --states original,evidence \
+    --production-library ~/Music/Kamp --production-watch ~/Music/Incoming
+```
+
+This mode runs Kamp's real import pipeline on working copies of the fixture,
+in a guarded child (`evidence_child.py`). It records what
+`kamp_core/album_evidence.py` would decide for every album: auto-fix,
+fix-and-flag or hold, with the reasons. The pipeline itself still writes
+what it always did, because nothing is wired in yet (KAMP-842). The child
+spies on the product's own seams (`read_album_tags`, `assess_album`,
+`choose_release`, `rank_releases`, `_mb_call`, `match_release_tracks`). The
+queries, the ranking and the file-to-track pairing are therefore the
+pipeline's own. It reuses `child.py`'s guard, MusicBrainz setup and per-item
+run.
+
+Two passes, each behind its own cache:
+
+1. **Controls.** Fifteen synthetic albums go against the loopback stand-in
+   and a scratch control cache, never the user's cache. Each must come out
+   exactly as listed below, or the run fails (exit 1).
+2. **The fixture** goes against `--cache`. A KAMP-834 reference release is
+   looked up through the same cache, so the report can show agreement per
+   outcome. Albums with no reference are counted as `no_reference`.
+
+**Not measured is not hold.** An offline miss answers 400, and the product
+turns it into the same `TaggingError` as "no match found". The child records
+every HTTP status a MusicBrainz call failed with, and the parent reports:
+
+| status | when |
+|---|---|
+| `not measured: cache miss` | any call answered 400 |
+| `not measured: upstream failure` | any call answered 5xx |
+| `not measured: no candidate path` | never looked up: every file carries a release MBID (`is_tagged`) |
+| `not measured: no local assessment` | the item never reached the local repair (no audio, extraction failed) |
+| `exempt` | Bandcamp provenance |
+| `error: evidence` | building the evidence or the decision raised |
+
+Misses never fail the run. They are counted, and `evidence.md` states n
+measured and n not measured, with the cause. A tree without
+`kamp_core/album_evidence.py` (before KAMP-839) is refused with exit 2,
+"module missing".
+
+| control | damage | must give |
+|---|---|---|
+| E1 clean | none | auto_fix |
+| E2 twin editions | two identical releases sharing recordings | fix_and_flag: several_close_matches |
+| E3 numbers from names | TRCK stripped, names numbered | fix_and_flag: no_track_numbers |
+| E4 one year off | one track dated 1987 | fix_and_flag: year_conflict |
+| E5 six of eight | two files missing | hold: incomplete_tracklist |
+| E6 lengths off | every file 40 s longer | hold: low_confidence_match |
+| E7 not in catalogue | nothing to find | hold: no_match_found |
+| E8 album blank | no album tag anywhere | fix_and_flag: missing_artist_or_album |
+| E9 three tracks | a 3-track release (durations unknown) | fix_and_flag: low_confidence_match |
+| E10 unreadable file | one 0-byte file of five | hold: unknown_tracks_present, completeness unchanged |
+| E11 bandcamp | one `KAMP_SALE_ITEM_ID` | exempt |
+| E12 user title | track 1 retitled, provenance `user` | fix_and_flag: user_edit_kept, the title kept out |
+| E13 album search only | titles not in the catalogue | hold: unranked_match (tier 2 ranks nothing) |
+| E14 withheld | every lookup answered 400 | not measured: cache miss |
+| E15 already tagged | every file carries the release MBID | not measured: no candidate path |
+
+Every hold is also checked to carry no MusicBrainz value. The suite checks
+that records from an always-auto-fix or an always-hold decision fail the
+controls.
+
+`python -m scripts.harness.examples.kamp839_evidence --controls` runs the
+controls on the branch, then an offline rerun on the same control cache,
+which must give a byte-identical report and make no stand-in request. Then
+it runs ten product mutants, each in a worktree of HEAD, and one parent-side
+mutant (a classifier blind to the 400). Each mutant must fail only its own
+control(s), and `main` must be refused. `tests/test_harness_example_839.py`
+pins the mutant edits and expectations.
+
+Output in `<scratch>/report/`: `evidence.json`/`evidence.md` give counts
+per outcome and per reason, the unranked count, best-score and margin
+histograms per outcome, the old pipeline outcome against the new status,
+reference agreement per outcome, the control results and the provisional
+thresholds. `evidence_albums.csv` has one row per album. `run.json` has the
+cache counters, the tree SHA and the failed checks.
+
+**Limits.** A cache filled before KAMP-76 misses on most albums, because
+the five-candidate hydration is new. Offline, that measures almost nothing,
+and the thresholds (`HOLD_BELOW`, `CONFIDENT_AT`, `DURATION_AGREE_MIN`) stay
+provisional until an online fill (a user step: stop the real daemon first).
+The file-to-track pairing is the product matcher's. The fingerprint input
+is carried, not used (KAMP-340).
+
 ### Measuring a tag transform: `--states original,transform` (KAMP-835)
 
 ```bash

@@ -11,6 +11,18 @@ export type Choice = 'local' | 'mb'
 /** Per-field or per-track choice, keyed by field id or `trackKey`. */
 export type Selection = Record<string, Choice>
 
+/**
+ * The Local / MB pair for SegmentedChoice. Each accessible name contains the
+ * visible text (WCAG 2.5.3 label-in-name).
+ */
+export const CHOICE_OPTIONS: readonly [
+  { value: 'local'; label: string; ariaLabel: string },
+  { value: 'mb'; label: string; ariaLabel: string }
+] = [
+  { value: 'local', label: 'Local', ariaLabel: 'Local: use local value' },
+  { value: 'mb', label: 'MB', ariaLabel: 'MB: use MusicBrainz value' }
+]
+
 export type AlbumFieldId = 'title' | 'album_artist' | 'release_date' | 'label'
 
 type LocalTrackLike = {

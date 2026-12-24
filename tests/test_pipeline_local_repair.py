@@ -602,7 +602,8 @@ def test_a_second_pass_over_the_output_writes_nothing(
 def test_the_extension_api_is_unchanged() -> None:
     # Guard: KAMP-836 must not change what third-party taggers see. KAMP-837
     # appends four defaulted fields (disc, totals, original date) at the end,
-    # so positional construction of the first eleven is unchanged.
+    # and KAMP-76 one more (duration), so positional construction of the
+    # first eleven is unchanged.
     assert [f.name for f in dataclasses.fields(TrackMetadata)] == [
         "title",
         "artist",
@@ -619,6 +620,7 @@ def test_the_extension_api_is_unchanged() -> None:
         "total_discs",
         "total_tracks",
         "original_date",
+        "duration",
     ]
     assert BaseTagger.__abstractmethods__ == frozenset({"tag"})
     assert list(inspect.signature(BaseTagger.tag_release).parameters) == [

@@ -330,26 +330,34 @@ await withKamp(async (app) => {
   }
   // A real click: an el.click() from Runtime.evaluate never moves focus.
   const realClick = async (sel) => {
-    const at = await app.call((s) => {
-      const el = document.querySelector(s)
-      const r = el?.getBoundingClientRect()
-      if (!r) return null
-      const x = r.x + r.width / 2
-      const y = r.y + r.height / 2
-      const hit = document.elementFromPoint(x, y)
-      return {
-        x,
-        y,
-        w: r.width,
-        h: r.height,
-        onTarget: !!hit && el.contains(hit),
-        hit: hit ? `${hit.tagName}.${hit.className}` : null
-      }
-    }, sel)
-    lastClick = { sel, ...at }
-    if (!at) await giveUp(`nothing to click at ${sel}`)
+    const measure = () =>
+      app.call((s) => {
+        const el = document.querySelector(s)
+        const r = el?.getBoundingClientRect()
+        if (!r) return null
+        const x = r.x + r.width / 2
+        const y = r.y + r.height / 2
+        const hit = document.elementFromPoint(x, y)
+        return {
+          x,
+          y,
+          w: r.width,
+          h: r.height,
+          onTarget: !!hit && el.contains(hit),
+          hit: hit ? `${hit.tagName}.${hit.className}` : null
+        }
+      }, sel)
     // The mouse lands on whatever is on top: a covered or zero-size target
-    // would swallow the click and surface later as a vague timeout.
+    // would swallow the click and surface later as a vague timeout. CI run
+    // 51630748009 hit the splash screen, which fades on a timer after the
+    // reload; wait (bounded) for the target to be on top before clicking.
+    let at = null
+    await until(async () => {
+      at = await measure()
+      lastClick = { sel, ...at }
+      return !!at?.onTarget
+    }, 10000)
+    if (!at) await giveUp(`nothing to click at ${sel}`)
     if (!at.onTarget) await giveUp(`a click at ${sel} would hit ${at.hit}, not the target`)
     await app.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
@@ -453,6 +461,12 @@ await withKamp(async (app) => {
 
   // The library changed behind the renderer's back: reload to list it.
   await app.reload({ afterLoad: () => app.waitFor(`${TABS}.length >= 3`, 'the view tabs', 60000) })
+  // The splash covers the app until ~1.5 s after the daemon connects (App.tsx,
+  // a timer: nothing offline holds it). el.click() reaches through it, real
+  // mouse input does not, so let it go before the first interaction.
+  if (!(await until(async () => !(await exists('.splash-screen')), 15000))) {
+    await giveUp('the splash screen never cleared after the reload')
+  }
   await app.evaluate(`(() => {
     globalThis.__kampWinKeys = []
     globalThis.__kampDocKeys = []

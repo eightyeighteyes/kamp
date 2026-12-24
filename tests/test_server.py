@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -5023,6 +5023,7 @@ class TestPatchAlbumMetaEndpoint:
             label="ECM",
             release_date="1975",
             mb_release_id=None,
+            tag_sources=ANY,  # KAMP-840; tests/test_tag_provenance_edits.py
         )
         mock_index.apply_genres.assert_not_called()
 
@@ -8014,7 +8015,9 @@ class TestPatchTrackDisplayEndpoint:
 
         assert resp.status_code == 200
         assert resp.json()["title"] == "Short Name"
-        mock_index.update_track_display_title.assert_called_once_with(7, "Short Name")
+        mock_index.update_track_display_title.assert_called_once_with(
+            7, "Short Name", tag_sources=ANY
+        )
 
     def test_returns_404_for_missing_track(
         self,
@@ -8055,7 +8058,7 @@ class TestPatchTrackDisplayEndpoint:
         assert resp.status_code == 200
         assert resp.json()["artist"] == "Edited Artist"
         mock_index.update_track_display_artist.assert_called_once_with(
-            7, "Edited Artist"
+            7, "Edited Artist", tag_sources=ANY
         )
         mock_index.update_track_display_title.assert_not_called()
 
@@ -8095,7 +8098,9 @@ class TestPatchTrackDisplayEndpoint:
         )
 
         assert resp.status_code == 200
-        mock_index.update_track_display_artist.assert_called_once_with(7, None)
+        mock_index.update_track_display_artist.assert_called_once_with(
+            7, None, tag_sources=ANY
+        )
 
     def test_empty_body_returns_400(
         self,
@@ -8194,7 +8199,7 @@ class TestPatchAlbumDisplayEndpoint:
         assert data["display_album"] == "Short"
         assert data["display_album_artist"] == "B"
         mock_index.update_album_display.assert_called_once_with(
-            "Band", "Long Name", "Short", "B"
+            "Band", "Long Name", "Short", "B", tag_sources=ANY
         )
 
     def test_returns_404_for_missing_album(

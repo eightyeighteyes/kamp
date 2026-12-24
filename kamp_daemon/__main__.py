@@ -921,6 +921,11 @@ def _cmd_daemon(
     _swept = index.sweep_orphan_pending_ingest()
     if _swept:
         _logger.info("Cleared %d orphaned pending-ingest row(s) at startup", _swept)
+    # KAMP-840: the same for tag-source handoffs whose write never reached a
+    # scan. Reads already ignore them past the TTL; this keeps the table small.
+    _swept = index.sweep_stale_pending_tag_sources()
+    if _swept:
+        _logger.info("Cleared %d stale pending tag-source row(s) at startup", _swept)
 
     _credential_startup(index)
 

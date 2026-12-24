@@ -468,6 +468,8 @@ class TestPatchAlbumMetaMbReleaseId:
             label=None,
             release_date=None,
             mb_release_id="new-mbid",
+            # KAMP-840: the changed release id is the user's.
+            tag_sources={track.id: {"mb_release_id": "user"}},
         )
         mock_index.apply_genres.assert_not_called()
 
@@ -531,7 +533,9 @@ class TestPatchTrackMeta:
 
         assert resp.status_code == 200
         mock_write.assert_called_once_with(track.file_path, mb_recording_id="rec-new")
-        mock_index.update_track_mb_recording_id.assert_called_once_with(42, "rec-new")
+        mock_index.update_track_mb_recording_id.assert_called_once_with(
+            42, "rec-new", tag_sources={42: {"mb_recording_id": "user"}}
+        )
         assert resp.json()["mb_recording_id"] == "rec-new"
 
     def test_returns_404_for_unknown_track(

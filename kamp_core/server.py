@@ -68,6 +68,14 @@ from kamp_core.proxy_hosts import (
     proxy_host_allowed,
     strict_https_host,
 )
+from kamp_core.tag_provenance import (
+    RECHECK_FIELDS,
+    TagSource,
+    display_edits,
+    genre_key,
+    recheck_written,
+    user_edits,
+)
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
 from kamp_core.ui_views import ACTIVE_VIEWS
 
@@ -2365,10 +2373,16 @@ def create_app(
                 status_code=202, content={"deferred": True, "op_id": op_id}
             )
 
+        # KAMP-840: decided from the track read above, before any write, so a
+        # scan that lands between the file write and the DB update can't hide it.
+        title_edit = user_edits(track.id, {"title": track.title}, {"title": req.title})
+
         if str(old_path) == str(new_path):
             # Path unchanged — just update the title tag and DB.
             _write_title_or_skip(track, req.title)
-            index.move_track(old_path, old_path, req.title, _t.time())
+            index.move_track(
+                old_path, old_path, req.title, _t.time(), tag_sources=title_edit
+            )
             queue.update_track_path(old_path, old_path, req.title)
             _notify_library_changed()
             updated = index.get_track_by_id(track_id)
@@ -2398,7 +2412,9 @@ def create_app(
             # The file is gone from disk (moved or deleted outside Kamp), so there
             # is nothing to retag or move: record the new title against the
             # existing path and leave the path for the next scan to reconcile.
-            index.move_track(old_path, old_path, req.title, _t.time())
+            index.move_track(
+                old_path, old_path, req.title, _t.time(), tag_sources=title_edit
+            )
             queue.update_track_path(old_path, old_path, req.title)
             _notify_library_changed()
             updated = index.get_track_by_id(track_id)
@@ -2413,7 +2429,9 @@ def create_app(
             shutil.move(str(old_path), new_path)
 
         new_mtime = _t.time()
-        index.move_track(old_path, new_path, req.title, new_mtime)
+        index.move_track(
+            old_path, new_path, req.title, new_mtime, tag_sources=title_edit
+        )
 
         # Patch the in-memory queue so mpv's next file reference and the
         # player-state snapshot both use the new path immediately.
@@ -2459,7 +2477,15 @@ def create_app(
                 detail=f"Failed to write MBID to {track.file_path}: {exc}",
             ) from exc
 
-        updated = index.update_track_mb_recording_id(track_id, req.mb_recording_id)
+        updated = index.update_track_mb_recording_id(
+            track_id,
+            req.mb_recording_id,
+            tag_sources=user_edits(
+                track.id,
+                {"mb_recording_id": track.mb_recording_id},
+                {"mb_recording_id": req.mb_recording_id},
+            ),
+        )
         _notify_library_changed()
         return _track_out(index, updated)  # type: ignore[arg-type]
 
@@ -2491,6 +2517,10 @@ def create_app(
                 detail="Streaming tracks use the display override endpoint",
             )
 
+        # KAMP-840: from the pre-read track; both branches update the DB now.
+        artist_edit = user_edits(
+            track.id, {"artist": track.artist}, {"artist": req.artist}
+        )
         current = queue.current()
         lookahead = queue.peek_next()
         if (current and current.id == track_id) or (
@@ -2509,7 +2539,9 @@ def create_app(
                 op_id = index.queue_deferred_op(
                     "track_artist_retag", track_id, _json.dumps({"artist": req.artist})
                 )
-            updated = index.update_track_artist(track_id, req.artist)
+            updated = index.update_track_artist(
+                track_id, req.artist, tag_sources=artist_edit
+            )
             if updated is not None:
                 queue.update_track_by_id(track_id, updated)
             _notify_library_changed()
@@ -2530,7 +2562,9 @@ def create_app(
                 detail=f"Failed to write artist to {track.file_path}: {exc}",
             ) from exc
 
-        updated = index.update_track_artist(track_id, req.artist)
+        updated = index.update_track_artist(
+            track_id, req.artist, tag_sources=artist_edit
+        )
         if updated is not None:
             queue.update_track_by_id(track_id, updated)
         _notify_library_changed()
@@ -2616,6 +2650,21 @@ def create_app(
             LibraryScanner(index).scan(lib_path)
         _notify_library_changed()
 
+    def _leave_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
+        # Bookkeeping must never stop a repair: a lost row reads as import.
+        try:
+            index.add_pending_tag_sources(
+                (root / rel, name, "heuristic") for rel, name in pairs
+            )
+        except Exception:
+            logger.warning("Recording Re-check tag sources failed", exc_info=True)
+
+    def _drop_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
+        try:
+            index.discard_pending_tag_sources((root / rel, name) for rel, name in pairs)
+        except Exception:
+            logger.warning("Dropping Re-check tag sources failed", exc_info=True)
+
     @app.post("/api/v1/albums/recheck/preview")
     def recheck_preview(album_artist: str, album: str) -> dict[str, Any]:
         """What Re-check would change on this album's files. Writes nothing."""
@@ -2631,8 +2680,15 @@ def create_app(
         """
         if not _recheck_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Re-check is already running")
+        left: list[tuple[str, str]] = []
         try:
             unit = _recheck_unit(req.album_artist, req.album)
+            # KAMP-840: the apply re-plans in a child process, so which fields
+            # it will write is only known after. Leave heuristic for every
+            # field Re-check can write, before the write (a scan may land
+            # mid-apply), then drop what it did not write.
+            left = [(rel, name) for rel in unit.files for name in RECHECK_FIELDS]
+            _leave_recheck_sources(Path(unit.root), left)
             before = getattr(app.state, "before_tags_rewrite", None)
             if before is not None:
                 try:
@@ -2642,8 +2698,16 @@ def create_app(
             result = _recheck_run(
                 "apply", unit, token=req.token, locked=_recheck_locked_paths()
             )
+        except BaseException:
+            if left:
+                _drop_recheck_sources(Path(unit.root), left)
+            raise
         finally:
             _recheck_lock.release()
+        written = recheck_written(result)
+        _drop_recheck_sources(
+            Path(unit.root), [pair for pair in left if pair not in written]
+        )
         if result.get("status") == "stale":
             raise HTTPException(
                 status_code=409, detail="Files changed since the preview"
@@ -2687,6 +2751,27 @@ def create_app(
 
         if new_album == album and new_album_artist == album_artist:
             raise HTTPException(status_code=400, detail="No changes requested")
+
+        # KAMP-840: what each pair's track changes, from the tracks read above.
+        # Keyed on the pairs the DB update is given (failed and skipped tracks
+        # are not in them), and artist only where the update rewrites it.
+        by_path = {str(t.file_path): t for t in tracks}
+
+        def _album_edits(
+            pairs: list[tuple[Path, Path]],
+        ) -> dict[int, dict[str, TagSource]]:
+            out: dict[int, dict[str, TagSource]] = {}
+            for old_p, _new_p in pairs:
+                t = by_path.get(str(old_p))
+                if t is None:
+                    continue
+                before = {"album": t.album, "album_artist": t.album_artist}
+                after = {"album": new_album, "album_artist": new_album_artist}
+                if t.artist == album_artist:
+                    before["artist"] = t.artist
+                    after["artist"] = new_album_artist
+                out.update(user_edits(t.id, before, after))
+            return out
 
         # Pre-flight: reject before any file or DB mutation if the target name
         # already exists as a different album (e.g. a streaming-only entry).
@@ -2834,6 +2919,7 @@ def create_app(
                         new_album_artist,
                         new_mtime,
                         old_album_artist=album_artist,
+                        tag_sources=_album_edits(db_pairs),
                     )
                 except sqlite3.IntegrityError:
                     raise HTTPException(
@@ -2935,6 +3021,7 @@ def create_app(
                             new_album_artist,
                             new_mtime,
                             old_album_artist=album_artist,
+                            tag_sources=_album_edits(db_pairs),
                         )
                     except sqlite3.IntegrityError:
                         raise HTTPException(
@@ -3037,6 +3124,7 @@ def create_app(
                         new_album_artist,
                         new_mtime,
                         old_album_artist=album_artist,
+                        tag_sources=_album_edits(db_pairs),
                     )
                 except sqlite3.IntegrityError:
                     raise HTTPException(
@@ -3149,6 +3237,7 @@ def create_app(
                         new_album_artist,
                         new_mtime,
                         old_album_artist=album_artist,
+                        tag_sources=_album_edits(db_pairs),
                     )
                 except sqlite3.IntegrityError:
                     raise HTTPException(
@@ -3196,10 +3285,25 @@ def create_app(
         if not fields:
             raise HTTPException(status_code=400, detail="No changes requested")
         updated: Track | None = track
+        # KAMP-840: a Track holds the effective value, so compare the raw
+        # override columns to tell a real change (and a clear) from a no-op.
+        overrides = index.display_overrides([track_id]).get(track_id, {})
         if "display_title" in fields:
-            updated = index.update_track_display_title(track_id, req.display_title)
+            updated = index.update_track_display_title(
+                track_id,
+                req.display_title,
+                tag_sources=display_edits(
+                    track_id, overrides, {"display_title": req.display_title}
+                ),
+            )
         if "display_artist" in fields:
-            updated = index.update_track_display_artist(track_id, req.display_artist)
+            updated = index.update_track_display_artist(
+                track_id,
+                req.display_artist,
+                tag_sources=display_edits(
+                    track_id, overrides, {"display_artist": req.display_artist}
+                ),
+            )
         # Patch the in-memory queue so Now Playing / SMTC / the scrobbler see
         # the override without a restart.
         if updated is not None:
@@ -3215,11 +3319,21 @@ def create_app(
         Passing null or empty string for a field clears that override.
         Returns 404 if the album is not found.
         """
+        # KAMP-840: per track and per field; the request always carries both.
+        album_ids = [t.id for t in index.tracks_for_album(req.album_artist, req.album)]
+        after = {
+            "display_album": req.display_album,
+            "display_album_artist": req.display_album_artist,
+        }
+        edits: dict[int, dict[str, TagSource]] = {}
+        for tid, before in index.display_overrides(album_ids).items():
+            edits.update(display_edits(tid, before, after))
         result = index.update_album_display(
             req.album_artist,
             req.album,
             req.display_album,
             req.display_album_artist,
+            tag_sources=edits,
         )
         if result is None:
             raise HTTPException(status_code=404, detail="Album not found")
@@ -3287,6 +3401,26 @@ def create_app(
         # Genre → normalized tables (all tracks, local + remote); label/date/mbid
         # → the scalar path. update_album_meta must not also write genre or it
         # would clobber the normalized rollup with a flat string.
+        # KAMP-840: user for each field a track's pre-read value differs in, so
+        # the MusicBrainz dialog's always-sent mb_release_id records nothing
+        # when it is unchanged. Genres compare as a set (case and order aside).
+        edits: dict[int, dict[str, TagSource]] = {}
+        for track in tracks:
+            before: dict[str, Any] = {}
+            after: dict[str, Any] = {}
+            for name, value in (
+                ("label", req.label),
+                ("release_date", req.release_date),
+                ("mb_release_id", req.mb_release_id),
+            ):
+                if value is not None:
+                    before[name] = getattr(track, name)
+                    after[name] = value
+            if genre_list is not None:
+                before["genre"] = genre_key(track.genre)
+                after["genre"] = genre_key("; ".join(genre_list))
+            edits.update(user_edits(track.id, before, after))
+
         if genre_list is not None:
             index.apply_genres([t.id for t in tracks], genre_list, mode="replace")
         index.update_album_meta(
@@ -3295,6 +3429,7 @@ def create_app(
             label=req.label,
             release_date=req.release_date,
             mb_release_id=req.mb_release_id,
+            tag_sources=edits,
         )
         _notify_library_changed()
         updated = index.tracks_for_album(album_artist, album)

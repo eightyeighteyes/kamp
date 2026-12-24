@@ -47,7 +47,13 @@ def execute_op(
         write_title_to_file,
     )
 
+    from kamp_core.tag_provenance import user_edits
+
     payload = json.loads(op.payload_json)
+    # KAMP-840: the track as it is before this drain writes anything. The
+    # record is decided from it, and the payload stays as older builds wrote
+    # it (they drain this queue too).
+    before = index.get_track_by_id(op.track_id)
 
     if op.op_type == "track_retag":
         old_path = Path(payload["old_path"])
@@ -72,7 +78,17 @@ def execute_op(
             else:
                 shutil.move(str(old_path), new_path)
 
-        index.move_track(old_path, new_path, title, time.time())
+        index.move_track(
+            old_path,
+            new_path,
+            title,
+            time.time(),
+            tag_sources=(
+                user_edits(before.id, {"title": before.title}, {"title": title})
+                if before is not None
+                else None
+            ),
+        )
 
         if lib_watcher is not None and str(old_path) != str(new_path):
             lib_watcher.scan_now()
@@ -103,8 +119,24 @@ def execute_op(
             else:
                 shutil.move(str(old_path), new_path)
 
+        # The endpoint already updated (and recorded) the DB row when it queued
+        # this op, so this usually finds nothing changed; it records whatever did.
+        edits = None
+        if before is not None:
+            old_vals = {"album": before.album, "album_artist": before.album_artist}
+            new_vals = {"album": new_album, "album_artist": new_album_artist}
+            if new_artist is not None:
+                old_vals["artist"] = before.artist
+                new_vals["artist"] = new_artist
+            edits = user_edits(before.id, old_vals, new_vals)
         index.update_track_after_album_drain(
-            op.track_id, new_path, new_album, new_album_artist, new_artist, time.time()
+            op.track_id,
+            new_path,
+            new_album,
+            new_album_artist,
+            new_artist,
+            time.time(),
+            tag_sources=edits,
         )
 
         if lib_watcher is not None and str(old_path) != str(new_path):

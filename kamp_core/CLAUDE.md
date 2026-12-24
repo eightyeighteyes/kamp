@@ -156,6 +156,17 @@ Retagging one side of a split album (two album-artist spellings) moves its track
 - **The token covers the files and the plan.** It is a sha256 over (rel, size, mtime_ns) plus the patches, and Apply re-plans and compares first. A file that changed between the preview and Apply gives `stale`, never a write from an old plan.
 - **The old mover named numberless files `00 - Title`.** Re-check can't restore those numbers. Only MusicBrainz can (KAMP-842).
 
+## Recording where each tag came from — KAMP-840
+`track_tag_sources` holds one row per (track, field): `import`, `heuristic`, `mb` or `user`. A missing row means `import`, and an unknown string means `user` (protected). Any writer that changes a recorded field must record it, in the same transaction as the change.
+- **"Changed" comes from the endpoint's pre-read track, not from the DB after the write.** A scan can land between the file write and the DB update, copy the new value in, and hide the edit. `user_edits(track_id, before, after)` makes the comparison, and a no-op save records nothing. The MusicBrainz dialog sends `mb_release_id` on every save.
+- **A `Track` holds effective values, so a display edit compares the raw `display_*` columns** (`display_overrides`). Setting an override is `user`, and clearing one is `import`.
+- **A file writer leaves a pending row before it writes or moves**, keyed by the NFC canonical uri of where the file will be. The scan that re-reads the uri consumes all of its rows, but applies them only to fields that changed (DB before vs after `_upsert_many`). A row past the 1-hour TTL is ignored. A pending Kamp write wins even over `user`. An outside change keeps `user`, and anything else becomes `import`.
+- **If a writer can't know its fields until after it writes, record broadly and prune afterwards.** The server's Re-check apply re-plans in a child process. It leaves every file × `RECHECK_FIELDS` and drops what `recheck_written(result)` doesn't list, and drops everything on a stale result or an exception. A drop test needs no scan after it, because the scan consumes the rows anyway, so a test with a scan passes with the drop deleted.
+- **A new track takes a writer's source only for fields that hold a value.** The MP3 writer stores the recording id under `MusicBrainz Recording Id`, but the scanner reads `MusicBrainz Track Id`. Otherwise `mb` sits on an empty column.
+- **`move_track` defaults to recording nothing**, because the scanner calls it too, for a file moved outside Kamp. Each caller passes `tag_sources`.
+- **Mock-index endpoint tests assert exact kwargs**, so a new keyword on a mutator breaks them. Use `tag_sources=ANY` there and test the values against a real index (`tests/test_tag_provenance_edits.py`).
+- **A test helper DB faked at v66 must drop both new tables and the view** (the KAMP-552/root lesson). If the backfill finds missing rows it takes a backup, so a test that counts backups has to seed provenance rows first.
+
 ## Memory optimization
 When the goal is a runtime property (memory released, latency reduced), write a test that measures that property *before* implementing the mechanism. Mechanism tests (e.g. "modules removed from sys.modules") can pass while the property test fails — this is exactly what happened with the `sys.modules` eviction approach, which passed all tests but left pymalloc-held pages resident. A property test (measuring process RSS before and after) would have caught this immediately and driven the correct approach (subprocess isolation) from the start.
 

@@ -104,7 +104,7 @@ rows deleted (copy only; the source is copied as bytes and never opened).
 | `isolation` | `ScratchLayout`, `harness_env`, `assert_isolated`, `check_port`, `free_port`, `seed_from_production`, `PRODUCTION_STATE_DIR` |
 | `daemon` | `IsolatedDaemon(scratch, code_dir=, port=, allow_default_port=, seed=, allow_production_copy=, ao_null=, log_level=)` with `.api`, `.recorder()`, `.log`, `.mpv_ipc()`, `.settle()`, `.restart(hard=True)`, `.stop()` |
 | `api` | `ApiClient` (`get/post/delete`, `state()`, `wait_for(pred, timeout, what)`), `WsRecorder` (`count(kind, since, until)`, `wait_for(kind, timeout, since)`), `LogTail` (`mark()`, `lines_since(mark, contains=)`, `wait_for_line`) |
-| `media` | `build_library(root, albums, artist=, seconds=40, fmt="mp3"\|"flac")`, `encode_audio`, `find_mpv`, `SlowAudioServer(dir, latency_s, ttl_s=)` |
+| `media` | `build_library(root, albums, artist=, seconds=40, fmt="mp3"\|"flac")`, `set_mp3_date(path, date)`, `encode_audio`, `find_mpv`, `SlowAudioServer(dir, latency_s, ttl_s=)` |
 | `mpv` | `MpvIpcClient(server_arg)` (`get`, `command`, `observe`), `headless_engine()` |
 | `controls` | `worktree(ref, scratch)`, `mutant(path, old, new, scratch)`, `Scenario`, `run_scenarios`, `check_controls`, `StateSnapshot` |
 | `process` | `ProcessTree` (POSIX process group / Windows `taskkill /T /F`) |
@@ -270,6 +270,39 @@ it must fail only "legacy saved layout: Playlists sits between Library and
 Now Playing", with Playlists last in the strip. The expectations were written
 from `App.tsx` before the first run, and `tests/test_harness_example_795.py`
 pins them.
+
+### Worked example: KAMP-844 MusicBrainz dialog, with a stubbed service
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp844_mb_dialog --controls
+```
+
+`scripts/drive_mb_dialog.mjs` records 15 checks on the dialog's bulk choice,
+diffs-only filter, More fields, keys and a real Apply. It shows how to stub
+an external service with no network and no product change: the driver
+enables CDP `Fetch` on the renderer's two MusicBrainz endpoints and answers
+each paused request from a fixture with `Fetch.fulfillRequest`. Three things
+it needs, all in the driver:
+
+- **CORS on every stubbed response.** The renderer runs from `file://`
+  (Origin `null`) and sends `X-Kamp-Token`, so a fulfilled response without
+  `Access-Control-Allow-Origin` is rejected by `fetch`. An `OPTIONS`
+  preflight, if Chromium pauses one, is answered 204 with the allow headers.
+- **Its own event listener.** `connectCdp` drops messages without an `id`,
+  so the driver adds `app.ws.addEventListener('message', ...)` for
+  `Fetch.requestPaused`. Every paused request must be answered, or the
+  renderer hangs.
+- **Holding a request is a tool.** The first release request is held until
+  the driver has checked the pre-hydration state, then answered.
+
+Each tree builds its own synthetic library (check 14 writes tags), with
+`media.set_mp3_date` re-dating one track for a split album. The mutants:
+`applyAll` made a no-op must fail only the three checks a bulk choice
+decides; the dialog's `stopPropagation` removed must fail only the window
+key-spy check, which is last because a leaked `?` opens an overlay. Every
+bulk check starts from a state set by per-row clicks, so a failed check
+can't change what the next one sees. `tests/test_harness_example_844.py`
+pins the names, mutants and expectations.
 
 ### What is guaranteed, and how
 

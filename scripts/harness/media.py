@@ -189,6 +189,13 @@ def _tag_mp3(path: Path, artist: str, album: str, number: int, total: int) -> No
     tags.save(str(path))
 
 
+def set_mp3_date(path: Path, date: str) -> None:
+    """Replace one synthetic MP3's date (TDRC), e.g. a split-album case (KAMP-844)."""
+    tags = id3.ID3(str(path))
+    tags.setall("TDRC", [id3.TDRC(encoding=3, text=date)])
+    tags.save(str(path))
+
+
 def _tag_flac(path: Path, artist: str, album: str, number: int, total: int) -> None:
     audio = mutagen.flac.FLAC(str(path))
     if audio.tags is None:

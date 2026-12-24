@@ -7,8 +7,13 @@ name: Harness (Electron)
 # Kamp of its own, so 47483 is free here, which it is not on a dev machine
 # with Kamp running.
 #
-# Not a required check. The paths filter covers the harness and the driver,
-# not kamp_ui/src, so a renderer change that breaks the run is only caught
+# KAMP-844 adds the MusicBrainz dialog driver: MusicBrainz is stubbed with CDP
+# Fetch inside the driver (no network), each tree gets its own library, and
+# two mutants (applyAll a no-op, the key stop removed) must each fail only
+# their own checks.
+#
+# Not a required check. The paths filter covers the harness and the drivers,
+# not kamp_ui/src, so a renderer change that breaks a run is only caught
 # by workflow_dispatch or the next harness change.
 
 on:
@@ -16,6 +21,7 @@ on:
     paths:
       - "scripts/harness/**"
       - "scripts/drive_playlists_view.mjs"
+      - "scripts/drive_mb_dialog.mjs"
       - ".github/workflows/harness-electron.yml"
   workflow_dispatch:
 
@@ -28,7 +34,8 @@ env:
 jobs:
   playlists-control:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Five renderer builds now (KAMP-795: two trees, KAMP-844: three).
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -70,6 +77,13 @@ jobs:
           xvfb-run -a poetry run python -m scripts.harness.examples.kamp795_playlists
           --controls --scratch "$RUNNER_TEMP/kamp-795"
 
+      # Runs even if the step above failed, so one PR run shows both.
+      - name: KAMP-844 driver, branch and two mutants
+        if: success() || failure()
+        run: >
+          xvfb-run -a poetry run python -m scripts.harness.examples.kamp844_mb_dialog
+          --controls --scratch "$RUNNER_TEMP/kamp-844"
+
       - name: Upload harness logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
@@ -83,3 +97,9 @@ jobs:
             ${{ runner.temp }}/kamp-795/**/electron.pid
             ${{ runner.temp }}/kamp-795/**/logs/daemon.log
             ${{ runner.temp }}/kamp-795/results.json
+            ${{ runner.temp }}/kamp-844/**/harness-logs/**
+            ${{ runner.temp }}/kamp-844/**/results.jsonl
+            ${{ runner.temp }}/kamp-844/**/handoff.json
+            ${{ runner.temp }}/kamp-844/**/electron.pid
+            ${{ runner.temp }}/kamp-844/**/logs/daemon.log
+            ${{ runner.temp }}/kamp-844/results.json

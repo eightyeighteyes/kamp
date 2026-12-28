@@ -326,3 +326,6 @@ A smooth fade on pause/stop/resume turned out to depend on a stack of non-obviou
 - **Seek and load RESET `afade` to its command-line definition (unity).** So a seek-while-paused, or the `load_paused` that restores a mid-track position on app start, refills the output buffer at full volume — and the filter (before the buffer) cannot retroactively fade it. Gating the filter "silent" loses the race against the refill. Fix: gate the **output** with the `mute` property (it sits *after* the filter and survives seeks) while the buffer drains on resume, then unmute as the fade-in reaches the speakers. kamp has no mute feature of its own, so the property is free to use.
 - **`afade` rejects a negative `start_time`** (the af-command fails); `audio-pts` reads slightly negative right after a seek-while-paused — clamp to 0.
 - **Test-harness gotcha:** `--ao=null` has no output buffer, so it hides every buffer-timing bug (fades that "work" in the harness are silent on a real device). The user recording output with Audio Hijack is what surfaced the buffer issues. For anything buffer/latency-related, real-device verification is mandatory.
+
+## macOS system integration
+Budget at least a Side for any feature touching osacompile, Spotlight registration, or macOS app bundles. Corporate MDM/EDR (Falcon, Jamf) can silently block registration in ways that are hard to diagnose.

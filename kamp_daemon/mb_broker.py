@@ -781,6 +781,10 @@ class BrokerSupervisor:
         self._drain_stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self.started = threading.Event()  # set once a broker reports ready
+        #: The pid of every broker that reported ready, in order.
+        self.ready_pids: list[int | None] = []
+        #: The log queue of every generation (each restart makes a new one).
+        self.log_queues: list[Any] = []
 
     @property
     def pid(self) -> int | None:
@@ -796,9 +800,11 @@ class BrokerSupervisor:
 
     def stop(self) -> None:
         self._stop.set()
-        self._kill()
+        # Let the supervisor thread leave first, so it cannot spawn a new
+        # broker after the kill.
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+        self._kill()
         if self.endpoint.directory:
             shutil.rmtree(self.endpoint.directory, ignore_errors=True)
 
@@ -808,6 +814,7 @@ class BrokerSupervisor:
         # A fresh log queue and drain thread for every broker: a process
         # killed while holding the old queue's lock could wedge its reader.
         log_q = self._ctx.Queue()
+        self.log_queues.append(log_q)
         ready = self._ctx.Event()
         drain_stop = threading.Event()
         self._drain_stop = drain_stop
@@ -875,6 +882,7 @@ class BrokerSupervisor:
             ready = self._spawn()
             if self._wait_ready(ready):
                 logger.info("MusicBrainz broker started pid=%s", self.pid)
+                self.ready_pids.append(self.pid)
                 self.started.set()
             elif not self._stop.is_set():
                 logger.warning(

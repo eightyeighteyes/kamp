@@ -138,6 +138,10 @@ def _clean_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     mb_broker._health.reset()
     monkeypatch.setattr(mbz, "_useragent", "kamp-test/0 ( broker unit test )")
     monkeypatch.setattr(mbz, "_client", "kamp-test-0")
+    # A safety net: a fallback in a test that forgot apply_config reaches a
+    # dead loopback port, never musicbrainz.org.
+    monkeypatch.setattr(mbz, "hostname", "127.0.0.1:9")
+    monkeypatch.setattr(mbz, "https", False)
     before = tagger.get_mb_transport()
     yield
     tagger.set_mb_transport(before)

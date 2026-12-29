@@ -60,7 +60,7 @@ from typing import Any, Callable, Iterable, Sequence
 from ..controls import Outcome, check_controls, mutant, worktree
 from ..daemon import IsolatedDaemon
 from ..isolation import REPO_ROOT, ScratchLayout
-from ..tagcompare.evidence import EvidenceControl, _release_obj
+from ..tagcompare.evidence import _LENGTHS_MS, EvidenceControl, _release_obj
 from ..tagcompare.mbcache import CacheRequest, CacheServer, MusicBrainzCache
 from ..tagcompare.reader import audio_files, read_tags, write_mp3_tags, write_silent_mp3
 from ..tagcompare.standin import Catalogue, StandInMusicBrainz
@@ -102,10 +102,10 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
 
 _BAND = "Broker Check Band"
 _ALBUMS = ("Zero", "One", "Two", "Three", "Four", "Five", "Six")
-_LENGTHS_MS = tuple(180000 + 7000 * i for i in range(12))
 #: Phase 2's albums are long, so their imports outlast a broker restart
-#: (the first run's 4-track albums finished in fallback before it).
-_RESTART_TRACKS = 12
+#: (the first run's 4-track albums finished in fallback before it). The
+#: release lengths come from the evidence module, which has eight.
+_RESTART_TRACKS = len(_LENGTHS_MS)
 STANDIN_UA = "kamp-harness-broker/0 ( loopback stand-in only )"
 
 #: The picker's patience behind one in-flight import request (rate limit

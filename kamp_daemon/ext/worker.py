@@ -53,15 +53,9 @@ def _extension_worker(
         initializer()
     # Spawn-mode subprocesses start with a clean interpreter — re-apply global
     # state that was set in the parent.  See CLAUDE.md "Subprocess isolation".
-    import importlib.metadata
+    from kamp_daemon.mb_identity import apply_user_agent
 
-    import musicbrainzngs
-
-    musicbrainzngs.set_useragent(
-        "kamp",
-        importlib.metadata.version("kamp"),
-        "tedd.e.terry+kamp@gmail.com",
-    )
+    apply_user_agent()
     root = logging.getLogger()
     root.setLevel(logging.DEBUG)
     queue_handler = logging.handlers.QueueHandler(log_q)

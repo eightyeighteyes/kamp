@@ -62,21 +62,13 @@ def _pipeline_worker(
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
     try:
-        import importlib.metadata
-
-        import musicbrainzngs
-
         from .config import _state_dir
+        from .mb_identity import apply_user_agent
         from .pipeline_impl import run
 
-        # The subprocess starts with a clean interpreter — set_useragent must be
-        # called here because the parent's call does not carry over across the
-        # process boundary.
-        musicbrainzngs.set_useragent(
-            "kamp",
-            importlib.metadata.version("kamp"),
-            "tedd.e.terry+kamp@gmail.com",
-        )
+        # The subprocess starts with a clean interpreter, so the parent's
+        # user agent does not carry over (KAMP-861: one identity source).
+        apply_user_agent()
 
         run(
             path,

@@ -33,7 +33,6 @@ from kamp_daemon.tagger import (
     _write_m4a_tags,
     _write_ogg_tags,
     _write_tags,
-    configure_musicbrainz,
     is_tagged,
     lookup_release_by_mbid,
     read_release_mbids,
@@ -1072,14 +1071,6 @@ class TestNoRetryOnDeterministicRefusal:
             with pytest.raises(TaggingError, match="after 3 retries"):
                 tagger._mb_call(musicbrainzngs.get_release_by_id, "r1")
         assert len(opens) == 32
-
-
-class TestConfigureMusicbrainz:
-    def test_sets_useragent(self) -> None:
-        """configure_musicbrainz delegates to musicbrainzngs.set_useragent."""
-        with patch("kamp_daemon.tagger.musicbrainzngs.set_useragent") as mock_ua:
-            configure_musicbrainz("my-app", "1.0", "test@example.com")
-        mock_ua.assert_called_once_with("my-app", "1.0", "test@example.com")
 
 
 class TestReadExistingMetadataEdgeCases:

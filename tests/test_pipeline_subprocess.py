@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kamp_daemon import mb_identity
 from kamp_daemon.config import (
     ArtworkConfig,
     Config,
@@ -155,7 +156,7 @@ class TestRunInSubprocess:
 
         mock_ua.assert_called_once()
         _, _, contact = mock_ua.call_args.args
-        assert contact == "tedd.e.terry+kamp@gmail.com"
+        assert contact == mb_identity.CONTACT
 
     def test_worker_exception_propagates(self, tmp_path: Path) -> None:
         """Exceptions raised in the worker are re-raised by run_in_subprocess()."""

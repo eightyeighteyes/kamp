@@ -194,10 +194,6 @@ def read_release_mbids(path: Path) -> tuple[str, str]:
     return "", ""
 
 
-def configure_musicbrainz(app_name: str, app_version: str, contact: str) -> None:
-    musicbrainzngs.set_useragent(app_name, app_version, contact)
-
-
 def read_track_metadata_from_file(path: Path) -> TrackMetadata:
     """Read basic track metadata from an audio file into a TrackMetadata object.
 

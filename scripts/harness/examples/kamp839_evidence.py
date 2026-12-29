@@ -1,9 +1,10 @@
 """KAMP-839 harness: the evidence model's controls, and mutants that fail them.
 
 Runs the tag-compare evidence mode (``scripts.harness.tagcompare.evidence``)
-with no fixture, so only its fifteen control albums run, against the
-loopback stand-in and a scratch control cache. Nothing reaches the
-network, the user's cache, the production state dir or port 47483.
+with no fixture, so only its sixteen control albums and two direct
+``rank_by_mbid`` calls run, against the loopback stand-in and a scratch
+control cache. Nothing reaches the network, the user's cache, the
+production state dir or port 47483.
 
     python -m scripts.harness.examples.kamp839_evidence --controls
 
@@ -15,8 +16,9 @@ network, the user's cache, the production state dir or port 47483.
 - one mutant per rule (:data:`MUTANTS`), each in a worktree of HEAD, run
   offline on the branch's control cache: only its own control fails;
 - the parent's cache-miss classifier mutated in this process: only E14;
-- ``main`` (before KAMP-839) is refused with exit 2, "module missing",
-  which is reported apart: it is neither a pass nor a failure.
+- ``origin/main`` (before KAMP-861; KAMP-839 has merged, so it is no longer
+  refused): exactly E13 and E16 (held, not auto-fixed) and the two direct
+  calls (``rank_by_mbid`` missing).
 """
 
 from __future__ import annotations
@@ -89,12 +91,45 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "    if evidence.exempt:\n",
         "    if False:\n",
     ),
+    # KAMP-861. The plan's "hydrates the next tier-2 candidate" mutant can
+    # fail nothing here: E13's search lists one release, and E16's real
+    # release is the last. Looking the chosen release up a second time is
+    # the same cost mistake, and E13 and E16 both see it.
+    "mutant-tier-two-extra-lookup": (
+        "kamp_daemon/tagger.py",
+        '            raw: dict[str, Any] = detail["release"]\n'
+        "            return _parse_release(raw), raw\n",
+        '            raw: dict[str, Any] = detail["release"]\n'
+        "            _mb_call(\n"
+        "                musicbrainzngs.get_release_by_id,\n"
+        "                candidate_mbid,\n"
+        "                includes=_BASE_INCLUDES,\n"
+        "            )\n"
+        "            return _parse_release(raw), raw\n",
+    ),
+    "mutant-no-tier-two-404-skip": (
+        "kamp_daemon/tagger.py",
+        "        except ReleaseNotFoundError:\n"
+        '            logger.debug("Search result %s not found; skipped", candidate_mbid)\n'
+        "            continue\n",
+        "        except ZeroDivisionError:\n            continue\n",
+    ),
+    "mutant-hydrate-keeps-404": (
+        "kamp_daemon/tagger.py",
+        "        except ReleaseNotFoundError:\n"
+        '            logger.debug("Candidate release %s not found; skipped", mbid)\n'
+        "            continue\n",
+        "        except ZeroDivisionError:\n            continue\n",
+    ),
 }
+
+#: The tree before KAMP-861.
+MAIN_TREE = "origin/main"
 
 #: The parent-side mutant: a classifier that no longer sees the 400.
 CLASSIFIER_MUTANT = "mutant-miss-as-hold"
 
-SCENARIOS = [*ev.CONTROL_NAMES, "run-checks"]
+SCENARIOS = [*ev.CONTROL_NAMES, *(c.name for c in ev.DIRECT_CALLS), "run-checks"]
 
 #: Written down before the first run (see the KAMP-839 build report). A
 #: failing control also fails the run itself ("run-checks", exit 1).
@@ -118,6 +153,22 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     "mutant-unknown-durations-confident": {"E9-three-tracks", "run-checks"},
     "mutant-exemption-ignored": {"E11-bandcamp", "run-checks"},
     CLASSIFIER_MUTANT: {"E14-withheld", "run-checks"},
+    # KAMP-861 (written before the first run).
+    "mutant-tier-two-extra-lookup": {
+        "E13-album-search-only",
+        "E16-first-lookup-gone",
+        "run-checks",
+    },
+    "mutant-no-tier-two-404-skip": {"E16-first-lookup-gone", "run-checks"},
+    # M2 raises ReleaseNotFoundError, which only the exact type check sees.
+    "mutant-hydrate-keeps-404": {"M2-rank-by-mbid-gone", "run-checks"},
+    MAIN_TREE: {
+        "E13-album-search-only",
+        "E16-first-lookup-gone",
+        "M1-rank-by-mbid",
+        "M2-rank-by-mbid-gone",
+        "run-checks",
+    },
 }
 
 
@@ -216,7 +267,6 @@ def main(argv: list[str] | None = None) -> int:
             _identical(scratch / "branch", scratch / "branch-rerun"),
             Outcome("rerun-run-checks", rerun[-1].result, rerun[-1].detail),
         ]
-        refused = None
         if args.controls:
             for label, (path, old, new) in MUTANTS.items():
                 with mutant(path, old, new, scratch / "trees") as tree:
@@ -243,8 +293,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             finally:
                 ev.CACHE_MISS_STATUS = saved
-            with worktree("main", scratch / "trees") as main_tree:
-                refused, _ = run_tree(
+            with worktree(MAIN_TREE, scratch / "trees") as main_tree:
+                _, results[MAIN_TREE] = run_tree(
                     "main",
                     main_tree,
                     scratch / "main",
@@ -266,10 +316,6 @@ def main(argv: list[str] | None = None) -> int:
         failed = [o.name for o in results["branch"] if not o.passed]
         print("branch:", "ok" if not failed else f"FAILED {failed}")
         return 1 if failed else 0
-    print(f"main (before KAMP-839): exit {refused} (2 = refused, module missing)")
-    if refused != 2:
-        print("FAILED: main was not refused", flush=True)
-        return 1
     check_controls(results, EXPECTED_FAILURES, expected_names=SCENARIOS)
     print("KAMP-839 harness: every tree failed exactly what it must", flush=True)
     return 0

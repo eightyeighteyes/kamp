@@ -175,6 +175,19 @@ def test_tier_two_may_stop_after_its_first_lookup() -> None:
     assert _compare(TIER2, TIER2[:3]) == []
 
 
+def test_tier_two_may_add_one_lookup_per_404_it_skips() -> None:
+    # KAMP-861: main stopped (and quarantined) at the first 404; the branch
+    # skips it and looks up the next result.
+    stopped = [(SEARCH, 200), (RELEASE_SEARCH, 200), (_lookup(4), 404)]
+    skipped = [*stopped, (_lookup(5), 200)]
+    assert _compare(stopped, skipped) == []
+    assert _album(*skipped).tier_two_404s == 1
+    # Without a 404 to justify it, the same extra lookup still fails.
+    answered = [(SEARCH, 200), (RELEASE_SEARCH, 200), (_lookup(4), 200)]
+    problems = _compare(answered, [*answered, (_lookup(5), 200)])
+    assert any("tier-2 lookups" in p for p in problems)
+
+
 def test_tier_two_must_keep_its_first_lookup() -> None:
     problems = _compare(TIER2, [*TIER2[:2], (_lookup(5), 200)])
     assert any("tier-2 lookups" in p for p in problems)

@@ -111,8 +111,15 @@ class Spies:
 
         mb_call = tagger._mb_call
 
+        # This spy wraps *fn* in a closure, which works only because harness
+        # children keep the in-process transport: the broker client sends only
+        # real musicbrainzngs functions (KAMP-861). A spy on the broker path
+        # must wrap tagger.get_mb_transport() instead.
         def mb_call_spy(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
             def attempt(*a: Any, **k: Any) -> Any:
+                # KAMP-861: every attempt, by function, so a control can pin
+                # its exact lookup count.
+                spy.mb_calls.append(getattr(fn, "__name__", "?"))
                 try:
                     return fn(*a, **k)
                 except Exception as exc:
@@ -144,6 +151,7 @@ class Spies:
         self.lookup_error = ""
         self.candidates: list[dict[str, Any]] = []
         self.codes: list[int] = []
+        self.mb_calls: list[str] = []
         self.matches: Any = None
 
     def _pairing(self) -> dict[str, tuple[int, int]] | None:
@@ -161,6 +169,7 @@ class Spies:
             "lookup_called": self.lookup_called,
             "lookup_error": self.lookup_error,
             "http_codes": sorted(set(self.codes)),
+            "mb_calls": list(self.mb_calls),
             "assessed": self.tracks is not None and self.normalization is not None,
         }
         if not record["assessed"]:
@@ -218,6 +227,56 @@ class Spies:
         }
 
 
+class _Lines(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.lines: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(record.getMessage())
+
+
+def run_direct(calls: list[dict[str, Any]], spies: Spies) -> dict[str, Any]:
+    """KAMP-861's ``tagger.rank_by_mbid``, called directly on a control's
+    files (no pipeline path calls it yet). A tree without it says so."""
+    tagger: Any = importlib.import_module("kamp_daemon.tagger")
+    rank = getattr(tagger, "rank_by_mbid", None)
+    results: dict[str, Any] = {}
+    for call in calls:
+        if rank is None:
+            results[call["name"]] = {"missing": True}
+            continue
+        mb_ext: Any = importlib.import_module("kamp_daemon.ext.builtin.musicbrainz")
+        files = sorted(Path(call["files"]).glob("*.mp3"))
+        tracks = [tagger.read_track_metadata_from_file(p) for p in files]
+        spies.reset()
+        lines = _Lines()
+        log = logging.getLogger("kamp_daemon.tagger")
+        log.addHandler(lines)
+        record: dict[str, Any] = {}
+        try:
+            choice = rank(mb_ext.observed_tracks(tracks), call["mbids"])
+            ranking = choice.ranking
+            record.update(
+                source=choice.source,
+                candidates=len(ranking.ranked),
+                best=ranking.best.mbid,
+                evidence=round(ranking.best.evidence, 6),
+            )
+        except Exception as exc:  # noqa: BLE001 - the result being measured
+            record.update(error_type=type(exc).__name__, error=str(exc)[:500])
+            spies.codes += _codes(exc)
+        finally:
+            log.removeHandler(lines)
+        record.update(
+            mb_calls=list(spies.mb_calls),
+            http_codes=sorted(set(spies.codes)),
+            log=lines.lines,
+        )
+        results[call["name"]] = record
+    return results
+
+
 def main(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     _child.start_guarded(cfg)
@@ -238,6 +297,11 @@ def main(config_path: str) -> int:
             record["evidence"] = spies.evidence(provenance.get(name))
             fh.write(json.dumps(record, sort_keys=True) + "\n")
             fh.flush()
+    if cfg.get("direct"):
+        direct = run_direct(cfg["direct"], spies)
+        (out / "direct.json").write_text(
+            json.dumps(direct, sort_keys=True, indent=1), encoding="utf-8"
+        )
     return 0
 
 

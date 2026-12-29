@@ -25,6 +25,7 @@ def test_every_mutant_fails_a_named_control_and_the_branch_fails_none() -> None:
         "branch",
         *k839.MUTANTS,
         k839.CLASSIFIER_MUTANT,
+        k839.MAIN_TREE,
     }
     for tree, names in k839.EXPECTED_FAILURES.items():
         assert names <= set(k839.SCENARIOS), tree
@@ -36,12 +37,21 @@ def test_every_mutant_fails_a_named_control_and_the_branch_fails_none() -> None:
 def test_every_control_is_some_mutant_s_target_or_a_not_measured_case() -> None:
     targeted = {n for names in k839.EXPECTED_FAILURES.values() for n in names}
     untargeted = set(ev.CONTROL_NAMES) - targeted
-    # E1 (clean), E7 (no match), E13 (unranked) and E15 (no candidate path)
-    # are covered by the always-auto-fix / always-hold checks in
+    # E1 (clean), E7 (no match) and E15 (no candidate path) are covered by
+    # the always-auto-fix / always-hold checks in
     # test_harness_tagcompare_evidence.py instead.
     assert untargeted == {
         "E1-clean",
         "E7-not-in-catalogue",
-        "E13-album-search-only",
         "E15-already-tagged",
+    }
+
+
+def test_main_fails_exactly_what_kamp_861_changed() -> None:
+    # Positive control (a): the branch's table against the old code.
+    assert k839.EXPECTED_FAILURES[k839.MAIN_TREE] == {
+        "E13-album-search-only",
+        "E16-first-lookup-gone",
+        *(c.name for c in ev.DIRECT_CALLS),
+        "run-checks",
     }

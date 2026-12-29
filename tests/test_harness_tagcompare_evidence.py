@@ -50,7 +50,8 @@ def test_control_titles_are_unique_and_never_collide_with_the_fixture() -> None:
     controls = [
         t["title"].casefold()
         for rel in ev.control_catalogue().releases.values()
-        if rel["id"] != ev._mbid(ev.TWIN_RELEASE)
+        # The twin and E16's ghost share their album's titles on purpose.
+        if rel["id"] not in (ev._mbid(ev.TWIN_RELEASE), ev._mbid(ev.GHOST_RELEASE))
         for m in rel["media"]
         for t in m["tracks"]
     ]
@@ -103,12 +104,78 @@ def test_the_control_albums_carry_their_damage(tmp_path: Path) -> None:
     assert not any(
         t.release_mbid for n in by_name if not n.startswith("E15-") for t in tracks(n)
     )
+    for name in ("E13-album-search-only", "E16-first-lookup-gone"):
+        assert all(" Unlisted " in t.title for t in tracks(name))
     clean = audio_files(tmp_path / by_name["E1-clean"].key)[0]
     late = audio_files(tmp_path / by_name["E6-lengths-off"].key)[0]
     gap = (
         mutagen.mp3.MP3(str(late)).info.length - mutagen.mp3.MP3(str(clean)).info.length
     )
     assert gap == pytest.approx(40, abs=0.5)
+
+
+def test_the_tier_two_controls_are_pinned_against_the_served_release(
+    tmp_path: Path,
+) -> None:
+    # KAMP-861, before the first run: E13's and E16's expected outcome,
+    # computed with the product's own scorer, matcher and decision on the
+    # release body the stand-in really serves.
+    import musicbrainzngs.mbxml as mbxml
+
+    from kamp_core.album_normalizer import assess_album
+    from kamp_core.release_scoring import rank_releases
+    from kamp_core.tag_reader import read_album_tags
+    from kamp_daemon import tagger
+    from kamp_daemon.ext.builtin.musicbrainz import (
+        match_release_tracks,
+        observed_tracks,
+    )
+
+    ev.build_evidence_controls(tmp_path)
+    catalogue = ev.stand_in_catalogue()
+    for spec in ev.EVIDENCE_CONTROLS:
+        if not spec.name.startswith(("E13-", "E16-")):
+            continue
+        root = tmp_path / spec.key
+        files = audio_files(root)
+        tags = read_album_tags(root, files)
+        hints = [tagger.read_track_metadata_from_file(p) for p in files]
+        body = catalogue.release_xml(ev._mbid(spec.release))
+        assert body is not None
+        raw = mbxml.parse_message(body)["release"]
+        ranking = rank_releases(observed_tracks(hints), [raw])
+        matches = match_release_tracks(hints, tagger._parse_release(raw))
+        pairing = {
+            p.relative_to(root).as_posix(): (m.disc, m.number)
+            for p, m in zip(files, matches)
+            if m is not None
+        }
+        evidence = ae.build_album_evidence(
+            tags,
+            ranking,
+            release=ae.release_values(raw),
+            normalization=assess_album(tags),
+            pairing=pairing,
+        )
+        decision = ae.decide(evidence).to_json()
+        assert ranking.best.evidence == pytest.approx(
+            ev._per_control(ev.TIER_TWO_EVIDENCE, spec), abs=0.005
+        )
+        assert ae.match_confidence(evidence.match) == "confident", spec.name
+        assert (decision["outcome"], decision["reasons"]) == ("auto_fix", [])
+        assert decision["mb_values"]
+    # E16's ghost is listed first by the album search and 404s on lookup.
+    e16 = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith("E16-"))
+    hits = mbxml.parse_message(
+        catalogue.search_releases_xml(
+            f"release:({e16.album.lower()}) artist:(evidence control band)"
+        )
+    )["release-list"]
+    assert [h["id"] for h in hits] == [
+        ev._mbid(ev.GHOST_RELEASE),
+        ev._mbid(e16.release),
+    ]
+    assert catalogue.release_xml(ev._mbid(ev.GHOST_RELEASE)) is None
 
 
 def test_withheld_keys_answer_as_a_miss_even_when_cached(tmp_path: Path) -> None:
@@ -195,18 +262,33 @@ def _as_expected(
         }
     if spec.name.startswith("E7-"):
         extra["tier"] = "none"
-    if spec.name.startswith("E13-"):
+    tier_two = spec.name.startswith(("E13-", "E16-"))
+    if tier_two:
         extra["tier"] = "ranked"
+        lookups = ev._per_control(ev.TIER_TWO_LOOKUPS, spec)
+        extra["mb_calls"] = ["search_releases"] + ["get_release_by_id"] * lookups
     mb = [["01.mp3", "title", "x"]] if status in ("auto_fix", "fix_and_flag") else []
+    codes: tuple[int, ...] = ()
+    if status == "not measured: cache miss":
+        codes = (400,)
+    elif spec.name.startswith("E16-"):
+        codes = (404,)  # the ghost's lookup: an answer, not a miss
     record = _record(
         status if status in ev.OUTCOMES or status == "exempt" else "hold",
-        codes=(400,) if status == "not measured: cache miss" else (),
+        codes=codes,
         called=status != "not measured: no candidate path",
         reasons=spec.reasons if outcome is None else (),
         mb_values=mb,
         **extra,
     )
     record["evidence"]["match"]["margin"] = 0.0 if spec.name.startswith("E2-") else 0.2
+    if tier_two:
+        record["evidence"]["match"].update(
+            margin=None,
+            candidates=1,
+            confidence="confident",
+            evidence=ev._per_control(ev.TIER_TWO_EVIDENCE, spec),
+        )
     if spec.name.startswith("E12-"):
         record["evidence"]["decision"]["kept_user_fields"] = [
             [ev._file_name(spec, 1), "title"]
@@ -229,6 +311,65 @@ def test_an_always_the_same_decision_cannot_pass(always: str) -> None:
     assert not all(o.passed for o in outcomes)
     with pytest.raises(HarnessCannotFail):
         ev.require_controls(outcomes)
+
+
+@pytest.mark.parametrize(
+    ("name", "change", "problem"),
+    [
+        ("E13-", {"mb_calls": ["get_release_by_id"] * 2}, "2 release lookups"),
+        ("E16-", {"mb_calls": ["get_release_by_id"]}, "1 release lookups"),
+        ("E16-", {"http_codes": []}, "http_codes []"),
+        ("E13-", {"tier": "unranked"}, "tier 'unranked'"),
+    ],
+)
+def test_a_tier_two_control_fails_on_its_cost_or_tier(
+    name: str, change: dict[str, Any], problem: str
+) -> None:
+    spec = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith(name))
+    record = _as_expected(spec)
+    record["evidence"].update(change)
+    (outcome,) = [
+        o for o in ev.check_evidence_controls({spec.key: record}) if o.name == spec.name
+    ]
+    assert not outcome.passed and problem in outcome.detail
+
+
+def _direct(**m2: Any) -> dict[str, Any]:
+    m1 = {
+        "source": "mbid",
+        "candidates": 1,
+        "best": ev._mbid(84051),
+        "evidence": 1.0,
+        "mb_calls": ["get_release_by_id"],
+        "log": [f"Release scoring: chose {ev._mbid(84051)} ... candidates=1 via=mbid"],
+    }
+    gone = {
+        "error_type": "TaggingError",
+        "error": "none of the files' release MBIDs resolved",
+        "mb_calls": ["get_release_by_id"],
+        "http_codes": [404],
+        **m2,
+    }
+    return {"M1-rank-by-mbid": m1, "M2-rank-by-mbid-gone": gone}
+
+
+def test_the_direct_calls_pass_as_specified() -> None:
+    assert all(o.passed for o in ev.check_direct_calls(_direct()))
+
+
+def test_a_404_escaping_as_release_not_found_fails_m2() -> None:
+    # Positive control (d)'s shape: ReleaseNotFoundError is a TaggingError,
+    # so only the exact type name can catch it.
+    outcomes = ev.check_direct_calls(_direct(error_type="ReleaseNotFoundError"))
+    assert [o.passed for o in outcomes] == [True, False]
+
+
+def test_a_tree_without_rank_by_mbid_is_named_and_never_passes() -> None:
+    results = {c.name: {"missing": True} for c in ev.DIRECT_CALLS}
+    outcomes = ev.check_direct_calls(results)
+    assert [o.detail for o in outcomes] == [ev.MISSING_RANK_BY_MBID] * 2
+    assert not any(o.passed for o in outcomes)
+    assert [o.passed for o in ev.check_direct_calls({})] == [False, False]
 
 
 def test_a_hold_with_musicbrainz_values_fails_its_control() -> None:
@@ -337,7 +478,7 @@ def test_every_control_comes_out_as_specified_in_a_guarded_child(
     summary = json.loads(
         (tmp_path / "scratch" / "report" / "evidence.json").read_text(encoding="utf-8")
     )
-    assert [c["result"] for c in summary["controls"]] == ["PASS"] * len(
-        ev.EVIDENCE_CONTROLS
+    assert [c["result"] for c in summary["controls"]] == ["PASS"] * (
+        len(ev.EVIDENCE_CONTROLS) + len(ev.DIRECT_CALLS)
     )
     assert summary["albums"] == 0  # no fixture given: controls only

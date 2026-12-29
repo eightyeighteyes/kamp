@@ -126,6 +126,21 @@ class TestSupervisor:
         _wait(lambda: caplog.text.count("mb-broker: served") == served_before + 1)
         assert _fallback_warnings(caplog) == 0
 
+    def test_a_death_is_noticed_at_once_not_at_the_next_ping(
+        self,
+        standin: StandIn,  # noqa: F811
+        supervised: Any,
+    ) -> None:
+        # The broker harness (B4) found a 5 s ping interval meant up to 5 s
+        # of every worker in fallback after a crash. The supervisor waits on
+        # the process sentinel instead.
+        sup = supervised(ping_interval_s=30.0)
+        assert sup.started.wait(30)
+        sup._proc.kill()
+        killed = time.monotonic()
+        _wait(lambda: len(sup.ready_pids) == 2, timeout=25)
+        assert time.monotonic() - killed < 10
+
     def test_a_broker_that_stops_answering_pings_is_restarted(
         self,
         standin: StandIn,  # noqa: F811

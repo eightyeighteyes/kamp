@@ -800,10 +800,10 @@ class BrokerSupervisor:
 
     def stop(self) -> None:
         self._stop.set()
-        # Let the supervisor thread leave first, so it cannot spawn a new
-        # broker after the kill.
+        self._kill()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+        # Again: a thread that was mid-spawn may have started one more.
         self._kill()
         if self.endpoint.directory:
             shutil.rmtree(self.endpoint.directory, ignore_errors=True)
@@ -853,13 +853,27 @@ class BrokerSupervisor:
         return False
 
     def _watch(self) -> str | None:
-        """Block until the broker needs a restart (the reason) or stop."""
+        """Block until the broker needs a restart (the reason) or stop.
+
+        A death is seen at once through the process sentinel, not at the
+        next ping: every caller is in fallback (its own client, its own
+        limiter) until the broker is back, so that window must be short.
+        Pings, every *ping_interval_s*, catch a broker that is alive but
+        wedged.
+        """
         missed = 0
         wedged_after = self.config.call_budget_s + 30.0
-        while not self._stop.wait(self.ping_interval_s):
+        next_ping = time.monotonic() + self.ping_interval_s
+        while not self._stop.is_set():
             proc = self._proc
-            if proc is None or not proc.is_alive():
-                return f"exited code={None if proc is None else proc.exitcode}"
+            if proc is None:
+                return "exited code=None"
+            slice_s = min(0.25, max(0.0, next_ping - time.monotonic()))
+            if multiprocessing.connection.wait([proc.sentinel], slice_s):
+                return f"exited code={proc.exitcode}"
+            if time.monotonic() < next_ping or self._stop.is_set():
+                continue
+            next_ping = time.monotonic() + self.ping_interval_s
             pong = ping(self.endpoint, self.config.handshake_timeout_s)
             if pong is None or pong[0] != "pong":
                 missed += 1

@@ -182,6 +182,39 @@ exist to prevent. The port would use `IsolatedDaemon(seed="production",
 allow_production_copy=True, allow_default_port=True)` once a tested Bandcamp
 mode exists.
 
+### 4. KAMP-861 one MusicBrainz broker (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp861_mb_broker --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp861_mb_broker --controls
+```
+
+A real daemon imports seven synthetic albums while the album-edit picker
+looks one up. MusicBrainz is the tag-compare stand-in behind a scratch
+`CacheServer`, whose ingress log has each request's time, User-Agent and
+status, hits included. Two guard hooks make that possible without a product
+test hook:
+
+- `KAMP_HARNESS_MB_HOST=127.0.0.1:<port>` makes `sitecustomize` point
+  musicbrainzngs at the cache when it is imported, in the daemon, every
+  pipeline worker and the broker alike (its rate limiter stays on);
+- netguard then records every connect to that port in
+  `markers/mb-connects.<pid>` with the pid and multiprocessing process name
+  (`MainProcess`, `mb-broker`, `SpawnProcess-N`), so a check can say which
+  process reached MusicBrainz.
+
+Phase 1 drops four albums at once and calls the picker three times while
+they import; phase 2 drops two more and SIGKILLs the broker after its first
+served request. Checks B1 (one client pid, enqueued = served = ingress, the
+product User-Agent), B2 (>= 0.9 s between ingress requests, with at least two
+pipelines overlapping), B3 (no queued import overtakes a picker request),
+B4 (restart on the same endpoint, fallback only inside the restart window,
+nothing quarantined), B5 (every process that reached the cache is guarded;
+the stand-in is the only upstream) and B6 (library tags equal origin/main's
+run). origin/main runs first as B6's reference and must fail B1-B4; a FIFO
+priority mutant must fail B3, and a no-restart mutant B4.
+`tests/test_harness_example_861.py` pins the mutants and the pure checks.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control
@@ -571,7 +604,9 @@ tracks left, both strictly).
 changes tier 2's lookups by design. Every album: no more attempts or calls,
 the same recording searches. Tier-1 lookups (before any album search): the
 same sequence, so a "subset" cut such as `ranked[:1]` fails. Tier-2
-lookups: the same first lookup and no more of them.
+lookups: the same first lookup and no more of them, except one more per
+tier-2 lookup answered 404 (KAMP-861 skips that search result instead of
+quarantining the album).
 
 ### Evidence (KAMP-839): `--states original,evidence`
 
@@ -594,9 +629,11 @@ run.
 
 Two passes, each behind its own cache:
 
-1. **Controls.** Fifteen synthetic albums go against the loopback stand-in
+1. **Controls.** Sixteen synthetic albums go against the loopback stand-in
    and a scratch control cache, never the user's cache. Each must come out
-   exactly as listed below, or the run fails (exit 1).
+   exactly as listed below, or the run fails (exit 1). Two direct
+   `tagger.rank_by_mbid` calls (M1, M2) run in the same child, because no
+   pipeline path calls it yet (KAMP-862 will).
 2. **The fixture** goes against `--cache`. A KAMP-834 reference release is
    looked up through the same cache, so the report can show agreement per
    outcome. Albums with no reference are counted as `no_reference`.
@@ -633,21 +670,30 @@ measured and n not measured, with the cause. A tree without
 | E10 unreadable file | one 0-byte file of five | hold: unknown_tracks_present, completeness unchanged |
 | E11 bandcamp | one `KAMP_SALE_ITEM_ID` | exempt |
 | E12 user title | track 1 retitled, provenance `user` | fix_and_flag: user_edit_kept, the title kept out |
-| E13 album search only | titles not in the catalogue | hold: unranked_match (tier 2 ranks nothing) |
+| E13 album search only | titles not in the catalogue | auto_fix (KAMP-861: tier 2 ranked as one candidate, evidence ~0.958, exactly 1 lookup) |
 | E14 withheld | every lookup answered 400 | not measured: cache miss |
 | E15 already tagged | every file carries the release MBID | not measured: no candidate path |
+| E16 first lookup gone | the album search lists a ghost first; its lookup 404s | auto_fix (KAMP-861: the 404 is skipped; exactly 2 lookups, http_codes [404]) |
+| M1 rank_by_mbid | E15's files, their own release | source mbid, 1 candidate, evidence 1.0, 1 lookup, a ` via=mbid` line |
+| M2 rank_by_mbid gone | E15's files, E7's absent release | exactly `TaggingError` ("none ... resolved"), 1 lookup, http_codes [404] |
 
 Every hold is also checked to carry no MusicBrainz value. The suite checks
 that records from an always-auto-fix or an always-hold decision fail the
-controls.
+controls. Each record also lists every MusicBrainz attempt by function
+(`mb_calls`), so a control can pin its exact lookup count. A test pins E13's
+and E16's outcome against the release body the stand-in serves, before any
+run. On a tree without `rank_by_mbid`, M1 and M2 say `not measured:
+rank_by_mbid missing` and still fail (a check that can't run never passes).
 
 `python -m scripts.harness.examples.kamp839_evidence --controls` runs the
 controls on the branch, then an offline rerun on the same control cache,
 which must give a byte-identical report and make no stand-in request. Then
-it runs ten product mutants, each in a worktree of HEAD, and one parent-side
-mutant (a classifier blind to the 400). Each mutant must fail only its own
-control(s), and `main` must be refused. `tests/test_harness_example_839.py`
-pins the mutant edits and expectations.
+it runs thirteen product mutants, each in a worktree of HEAD, and one
+parent-side mutant (a classifier blind to the 400). Each mutant must fail
+only its own control(s). `origin/main` (before KAMP-861) must fail exactly
+E13, E16 (held, not auto-fixed), M1 and M2; since KAMP-839 merged it is no
+longer refused. `tests/test_harness_example_839.py` pins the mutant edits
+and expectations.
 
 Output in `<scratch>/report/`: `evidence.json`/`evidence.md` give counts
 per outcome and per reason, the unranked count, best-score and margin

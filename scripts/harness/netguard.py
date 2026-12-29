@@ -143,6 +143,37 @@ def install_network_guard() -> None:
     setattr(socket, "getaddrinfo", getaddrinfo)
 
 
+def record_connects(port: int, directory: Path) -> None:
+    """Append ``{"pid", "name", "t"}`` to ``<directory>/mb-connects.<pid>``
+    for every connect this process makes to loopback *port* (KAMP-861).
+
+    *name* is the multiprocessing process name (``MainProcess``, the
+    broker's ``mb-broker``, a worker's ``SpawnProcess-N``), so a harness can
+    tell which process reached the MusicBrainz cache. Recording only: the
+    connect itself goes ahead (or is refused by an earlier guard).
+    """
+
+    def check(sock: socket.socket, address: Any) -> None:
+        if sock.family in _INET and isinstance(address, tuple):
+            if int(address[1]) == port and is_loopback_host(address[0]):
+                import json
+                import multiprocessing
+                import os
+                import time
+
+                record = {
+                    "pid": os.getpid(),
+                    "name": multiprocessing.current_process().name,
+                    "t": time.time(),
+                }
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f"mb-connects.{os.getpid()}"
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record) + "\n")
+
+    _wrap_connect(check)
+
+
 def install_port_guard(allowed: set[int]) -> None:
     """Layer 2: allow only loopback connects to *allowed* ports.
 

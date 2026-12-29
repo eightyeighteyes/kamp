@@ -127,7 +127,7 @@ from kamp_daemon.pipeline import _pipeline_worker
 seen = []
 impl.run = lambda *a, **k: seen.append(musicbrainzngs.musicbrainz._useragent)
 q = queue.Queue
-_pipeline_worker(None, Config.__new__(Config), q(), q(), q())
+_pipeline_worker(None, Config.__new__(Config), None, q(), q(), q())
 print(seen[0] if seen else "NOT-RUN")
 """
 

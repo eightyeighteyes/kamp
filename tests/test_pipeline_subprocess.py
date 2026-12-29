@@ -327,7 +327,12 @@ class TestOnDirectorySentinel:
             from kamp_daemon.pipeline import _pipeline_worker
 
             _pipeline_worker(
-                tmp_path / "album.zip", _make_config(tmp_path), stage_q, log_q, result_q
+                tmp_path / "album.zip",
+                _make_config(tmp_path),
+                None,  # no broker endpoint (KAMP-861)
+                stage_q,
+                log_q,
+                result_q,
             )
 
         sentinel_msgs = [m for m in list(stage_q.queue) if m.startswith(_DIR_SENTINEL)]

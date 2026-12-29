@@ -1548,6 +1548,13 @@ def _cmd_daemon(
             index, Config.load(index), album_artist, album
         )
 
+    # KAMP-861: one process sends every MusicBrainz request (the picker here,
+    # the import workers through their endpoint), so the daemon stays at 1
+    # request/s. Never blocks start-up; each call falls back on its own.
+    from . import mb_broker as _mb_broker_mod
+
+    _mb_broker = _mb_broker_mod.start_for_daemon()
+
     app = create_app(
         index=index,
         engine=engine,
@@ -2193,6 +2200,8 @@ def _cmd_daemon(
     finally:
         if _diag_sampler is not None:
             _diag_sampler.stop()
+        if _mb_broker is not None:
+            _mb_broker.stop()
         preview_player.shutdown()
         engine.shutdown()
     # Flush any accumulated artist play time before closing the DB.

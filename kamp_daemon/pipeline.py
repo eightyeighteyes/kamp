@@ -59,6 +59,7 @@ def set_mb_endpoint(endpoint: "BrokerEndpoint | None") -> None:
 def _pipeline_worker(
     path: Path,
     config: Config,
+    mb_endpoint: "BrokerEndpoint | None",
     stage_q: Any,
     log_q: Any,
     result_q: Any,
@@ -67,7 +68,12 @@ def _pipeline_worker(
 
     All heavy imports (mutagen, musicbrainzngs, requests, Pillow) are deferred
     here — they are never loaded into the parent process.
+
+    With *mb_endpoint* (a daemon's import), every MusicBrainz request goes
+    through the broker at ``BATCH`` priority (KAMP-861); without one (a CLI
+    path), the worker's own in-process client is used.
     """
+    restore: Any = None
     _root = logging.getLogger()
     _root.setLevel(logging.DEBUG)
     _queue_handler = logging.handlers.QueueHandler(log_q)
@@ -83,8 +89,16 @@ def _pipeline_worker(
         from .pipeline_impl import run
 
         # The subprocess starts with a clean interpreter, so the parent's
-        # user agent does not carry over (KAMP-861: one identity source).
+        # user agent does not carry over (KAMP-861: one identity source). The
+        # broker sets its own; this one is for the per-call fallback.
         apply_user_agent()
+        if mb_endpoint is not None:
+            from . import tagger
+            from .mb_broker import BrokerTransport, Priority
+
+            restore = tagger.set_mb_transport(
+                BrokerTransport(mb_endpoint, Priority.BATCH)
+            )
 
         run(
             path,
@@ -103,6 +117,11 @@ def _pipeline_worker(
     except Exception as exc:  # noqa: BLE001
         result_q.put(("error", str(exc)))
     finally:
+        if restore is not None:
+            from . import tagger
+
+            # Inline in tests the worker shares the test's process.
+            tagger.set_mb_transport(restore)
         # Remove the handler so that _replay_log_queue re-emission does not
         # loop back through this queue (matters when running inline in tests).
         _root.removeHandler(_queue_handler)
@@ -189,7 +208,7 @@ def run_in_subprocess(
     """
     proc, stage_q, log_q, result_q = _spawn_worker(
         _pipeline_worker,
-        (path, config),
+        (path, config, _mb_endpoint),
     )
 
     # Drain both queues while the subprocess runs.  _DIR_SENTINEL messages in

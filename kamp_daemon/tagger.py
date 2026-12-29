@@ -1198,6 +1198,47 @@ def lookup_release_from_tracks(
     return choose_release(tracks).release
 
 
+def rank_by_mbid(
+    tracks: Sequence[tuple[str, str, str] | ObservedTrack],
+    mbids: Sequence[str],
+) -> ReleaseChoice:
+    """Rank the releases the files claim by MBID (KAMP-861).
+
+    Looks up each distinct MBID in first-seen order, at most
+    _MAX_MB_CANDIDATES (one request each, no searches), and ranks what
+    hydrates against *tracks*. A 404 or an unparseable release is skipped
+    (via :func:`_hydrate`); a 400/401 or a request that fails after retries
+    propagates as TaggingError. A merged MBID comes back as its target, so
+    candidates are de-duplicated by the returned id.
+
+    What it proves: files tagged from the release they claim agree with it
+    on album, artist and titles by construction, so only lengths and
+    per-medium track counts are independent evidence. It catches a claim
+    the files contradict, not a wrong claim the tags were copied from.
+
+    Not called by the pipeline yet. KAMP-862 wires it into the all-tagged
+    branch and must call it as ``tagger.rank_by_mbid`` (so the evidence
+    harness's spy fires), read the observed tracks before the local repair,
+    and bound its latency.
+
+    Raises TaggingError (exactly, never ReleaseNotFoundError) when no MBID
+    resolves.
+    """
+    observed = [_as_observed(t) for t in tracks]
+    distinct = list(dict.fromkeys(m for m in mbids if m))[:_MAX_MB_CANDIDATES]
+    raws: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in _hydrate(distinct):
+        rid = str(raw.get("id", ""))
+        if rid in seen:
+            continue
+        seen.add(rid)
+        raws.append(raw)
+    if not raws:
+        raise TaggingError("none of the files' release MBIDs resolved")
+    return _ranked_choice(observed, raws, "mbid")
+
+
 _MAX_MB_CANDIDATES = 5
 
 

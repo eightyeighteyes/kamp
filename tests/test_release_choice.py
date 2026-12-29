@@ -95,6 +95,10 @@ class FakeMusicBrainz:
         self.catalogue = Catalogue.of(releases, ghosts)
         self.calls: list[tuple[str, str]] = []
         self.search_override: Callable[[str], dict[str, Any]] | None = None
+        #: A merged MBID answers as its target, as MusicBrainz redirects.
+        self.aliases: dict[str, str] = {}
+        #: Ids answered as _mb_call answers a 400 (TaggingError, no retry).
+        self.refused: set[str] = set()
 
     def __call__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         if fn is musicbrainzngs.search_recordings:
@@ -113,7 +117,9 @@ class FakeMusicBrainz:
         if fn is musicbrainzngs.get_release_by_id:
             mbid = str(args[0])
             self.calls.append(("get", mbid))
-            xml = self.catalogue.release_xml(mbid)
+            if mbid in self.refused:
+                raise TaggingError("MusicBrainz refused the request (HTTP 400)")
+            xml = self.catalogue.release_xml(self.aliases.get(mbid, mbid))
             if xml is None:
                 raise tagger.ReleaseNotFoundError(mbid)
             return mbxml.parse_message(xml)
@@ -498,54 +504,153 @@ class TestTierTwoIsRanked:
         assert parsed["candidates"] == 2
 
 
+# ------------------------------------------------------- through the pipeline
+
+
+def _drop_album(item: Path, titles: Sequence[str], *, mbid: str = "") -> None:
+    """Fake MP3s (tests/CLAUDE.md) tagged with *titles*, optionally an MBID."""
+    for i, title in enumerate(titles, start=1):
+        path = item / f"{i:02d} - {title}.mp3"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff\xfb" * 64)
+        tags = id3.ID3()
+        tags.add(id3.TIT2(encoding=3, text=[title]))
+        tags.add(id3.TPE1(encoding=3, text=[ARTIST]))
+        tags.add(id3.TPE2(encoding=3, text=[ARTIST]))
+        tags.add(id3.TALB(encoding=3, text=[ALBUM]))
+        tags.add(id3.TRCK(encoding=3, text=[str(i)]))
+        if mbid:
+            tags.add(id3.TXXX(encoding=3, desc="MusicBrainz Album Id", text=[mbid]))
+        tags.save(str(path))
+
+
+def _import(tmp_path: Path, titles: Sequence[str], *, mbid: str = "") -> Path:
+    """Run the real pipeline on one dropped album; returns the watch folder."""
+    from kamp_daemon import pipeline_impl
+    from kamp_daemon.config import (
+        ArtworkConfig,
+        Config,
+        LibraryConfig,
+        MusicBrainzConfig,
+        PathsConfig,
+    )
+
+    watch, lib = tmp_path / "watch", tmp_path / "lib"
+    _drop_album(watch / ALBUM, titles, mbid=mbid)
+    lib.mkdir()
+    config = Config(
+        paths=PathsConfig(watch_folder=watch, library=lib),
+        musicbrainz=MusicBrainzConfig(),
+        artwork=ArtworkConfig(min_dimension=1000, max_bytes=5_000_000),
+        library=LibraryConfig(
+            path_template="{album_artist}/{album}/{track:02d} - {title}.{ext}"
+        ),
+    )
+    # The Cover Art Archive is a network call, and artwork is not under test.
+    with patch.object(pipeline_impl, "_fetch_and_embed_via_extension"):
+        pipeline_impl.run(watch / ALBUM, config)
+    return watch
+
+
 class TestTierTwoSkipsAMissingSearchResult:
     def test_a_first_result_that_404s_imports_instead_of_quarantining(
-        self,
-        fake_mb: Callable[..., FakeMusicBrainz],
-        tmp_path: Path,
+        self, fake_mb: Callable[..., FakeMusicBrainz], tmp_path: Path
     ) -> None:
         # Red on main: the ghost's 404 escaped _first_usable_release and the
         # album went to errors/. Through the real pipeline, tagger and mover.
-        from kamp_daemon import pipeline_impl
-        from kamp_daemon.config import (
-            ArtworkConfig,
-            Config,
-            LibraryConfig,
-            MusicBrainzConfig,
-            PathsConfig,
-        )
-
         ghost = _release(1, "CD")  # sorts first in the search; lookup 404s
         fake = fake_mb([ghost, _release(2, "CD")], ghosts=[_mbid(1)])
-        watch, lib = tmp_path / "watch", tmp_path / "lib"
-        item = watch / ALBUM
-        for i, title in enumerate(UNLISTED, start=1):
-            path = item / f"{i:02d} - {title}.mp3"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"\xff\xfb" * 64)
-            tags = id3.ID3()
-            tags.add(id3.TIT2(encoding=3, text=[title]))
-            tags.add(id3.TPE1(encoding=3, text=[ARTIST]))
-            tags.add(id3.TPE2(encoding=3, text=[ARTIST]))
-            tags.add(id3.TALB(encoding=3, text=[ALBUM]))
-            tags.add(id3.TRCK(encoding=3, text=[str(i)]))
-            tags.save(str(path))
-        lib.mkdir()
-        config = Config(
-            paths=PathsConfig(watch_folder=watch, library=lib),
-            musicbrainz=MusicBrainzConfig(),
-            artwork=ArtworkConfig(min_dimension=1000, max_bytes=5_000_000),
-            library=LibraryConfig(
-                path_template="{album_artist}/{album}/{track:02d} - {title}.{ext}"
-            ),
-        )
-        with patch.object(pipeline_impl, "_fetch_and_embed_via_extension"):
-            pipeline_impl.run(item, config)
+        watch = _import(tmp_path, UNLISTED)
         assert not (watch / "errors").exists()
-        imported = sorted(lib.rglob("*.mp3"))
+        imported = sorted((tmp_path / "lib").rglob("*.mp3"))
         assert len(imported) == len(TITLES)
         album_ids = {
             str(id3.ID3(str(p)).get("TXXX:MusicBrainz Album Id")) for p in imported
         }
         assert album_ids == {_mbid(2)}
         assert fake.gets == [_mbid(1), _mbid(2)]
+
+
+# ------------------------------------------------------- rank_by_mbid (KAMP-861)
+
+
+class TestRankByMbid:
+    def test_one_lookup_per_distinct_mbid_capped_at_the_candidate_limit(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(n, "CD") for n in range(1, 8)])
+        mbids = [_mbid(n) for n in (3, 3, 1, 2, 1, 4, 5, 6, 7)]
+        choice = tagger.rank_by_mbid(_observed(), mbids)
+        # First-seen order, duplicates dropped, at most _MAX_MB_CANDIDATES.
+        assert fake.gets == [_mbid(n) for n in (3, 1, 2, 4, 5)]
+        assert choice.ranking is not None and len(choice.ranking.ranked) == 5
+        assert fake.calls == [("get", m) for m in fake.gets]  # no searches
+
+    def test_a_single_mbid_is_ranked_as_the_mbid_source(
+        self,
+        fake_mb: Callable[..., FakeMusicBrainz],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        fake_mb([_release(1, "CD")])
+        with caplog.at_level(logging.INFO, logger="kamp_daemon.tagger"):
+            choice = tagger.rank_by_mbid(_observed(), [_mbid(1)] * 5)
+        assert choice.source == "mbid"
+        assert choice.release.mbid == _mbid(1)
+        assert choice.ranking is not None and choice.ranking.margin is None
+        assert choice.best_raw is not None and choice.best_raw["id"] == _mbid(1)
+        assert any(
+            r.getMessage().startswith(f"Release scoring: chose {_mbid(1)} ")
+            and r.getMessage().endswith(" candidates=1 via=mbid")
+            for r in caplog.records
+        )
+
+    def test_a_missing_release_is_skipped(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(2, "CD")])
+        choice = tagger.rank_by_mbid(_observed(), [_mbid(1), _mbid(2)])
+        assert choice.release.mbid == _mbid(2)
+        assert fake.gets == [_mbid(1), _mbid(2)]
+
+    def test_when_nothing_resolves_it_is_a_plain_tagging_error(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake_mb([])
+        with pytest.raises(TaggingError) as raised:
+            tagger.rank_by_mbid(_observed(), [_mbid(1)])
+        # Exactly TaggingError: ReleaseNotFoundError is a subclass.
+        assert type(raised.value) is TaggingError
+        assert "none of the files' release MBIDs resolved" in str(raised.value)
+
+    def test_a_refused_request_propagates(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(1, "CD"), _release(2, "CD")])
+        fake.refused = {_mbid(1)}
+        with pytest.raises(TaggingError, match="HTTP 400"):
+            tagger.rank_by_mbid(_observed(), [_mbid(1), _mbid(2)])
+        assert fake.gets == [_mbid(1)]
+
+    def test_merged_mbids_rank_their_target_once(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(3, "CD")])
+        fake.aliases = {_mbid(1): _mbid(3), _mbid(2): _mbid(3)}
+        choice = tagger.rank_by_mbid(_observed(), [_mbid(1), _mbid(2)])
+        assert choice.ranking is not None
+        assert [c.mbid for c in choice.ranking.ranked] == [_mbid(3)]
+        assert choice.release.mbid == _mbid(3)
+
+    def test_no_mbids_is_an_error(self) -> None:
+        with pytest.raises(TaggingError):
+            tagger.rank_by_mbid(_observed(), ["", ""])
+
+    def test_the_all_tagged_import_still_makes_no_musicbrainz_call(
+        self, fake_mb: Callable[..., FakeMusicBrainz], tmp_path: Path
+    ) -> None:
+        # Decision 2: rank_by_mbid is not wired into the pipeline here
+        # (KAMP-862 does that), so an all-MBID import costs no request.
+        fake = fake_mb([_release(1, "CD")])
+        watch = _import(tmp_path, TITLES, mbid=_mbid(1))
+        assert fake.calls == []
+        assert not (watch / "errors").exists()

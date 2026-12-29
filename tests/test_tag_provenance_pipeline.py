@@ -106,11 +106,13 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
         "release_date",
         "track_number",
         "mb_release_id",
+        # The writer's UFID is a frame the scanner reads (KAMP-860), so the
+        # recording id now holds a value and takes the writer's source.
+        "mb_recording_id",
     }
     for title, sources in first.items():
         # Track 4's album was the repair's, then MusicBrainz's: the later
-        # writer wins. No disc is known, so disc_number stays import, and
-        # the recording id lands in a frame the scanner doesn't read.
+        # writer wins. No disc is known, so disc_number stays import.
         assert set(_not_import(sources)) == mb, title
         assert set(_not_import(sources).values()) == {"mb"}, title
     # A second scan (the files are untouched) changes nothing.

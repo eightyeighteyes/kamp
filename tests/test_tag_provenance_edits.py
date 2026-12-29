@@ -435,7 +435,8 @@ def _add_recording_id(path: Path, mbid: str) -> None:
     import mutagen.id3 as id3
 
     tags = id3.ID3(str(path))
-    # The frame the scanner reads mb_recording_id from.
+    # The legacy frame older Kamp builds wrote; the scanner still reads it
+    # (KAMP-860 made the UFID canonical).
     tags["TXXX:MusicBrainz Track Id"] = id3.TXXX(
         encoding=3, desc="MusicBrainz Track Id", text=mbid
     )

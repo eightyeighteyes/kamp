@@ -36,11 +36,7 @@ def _make_mp3(path: Path, **tags: str) -> None:
     if "artist" in tags:
         t["TPE1"] = id3.TPE1(encoding=3, text=tags["artist"])
     if "recording" in tags:
-        t.add(
-            id3.TXXX(
-                encoding=3, desc="MusicBrainz Recording Id", text=tags["recording"]
-            )
-        )
+        t.add(id3.UFID(owner="http://musicbrainz.org", data=tags["recording"].encode()))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"\xff\xfb" * 64)
     t.save(str(path))

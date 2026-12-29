@@ -64,6 +64,9 @@ class Catalogue:
     """Releases keyed by MBID, in the catalogue.json shape."""
 
     releases: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: KAMP-861: ids a search still lists but whose lookup answers 404, as
+    #: MusicBrainz does for a release deleted or merged since indexing.
+    ghosts: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls, path: Path = FIXTURE_CATALOGUE) -> "Catalogue":
@@ -71,17 +74,21 @@ class Catalogue:
         return cls.of(data["releases"])
 
     @classmethod
-    def of(cls, releases: Iterable[Mapping[str, Any]]) -> "Catalogue":
-        return cls({r["id"]: dict(r) for r in releases})
+    def of(
+        cls, releases: Iterable[Mapping[str, Any]], ghosts: Iterable[str] = ()
+    ) -> "Catalogue":
+        return cls({r["id"]: dict(r) for r in releases}, frozenset(ghosts))
 
     def merged(self, other: "Catalogue") -> "Catalogue":
-        return Catalogue({**self.releases, **other.releases})
+        return Catalogue(
+            {**self.releases, **other.releases}, self.ghosts | other.ghosts
+        )
 
     # ------------------------------------------------------------ rendering
 
     def release_xml(self, mbid: str) -> bytes | None:
         rel = self.releases.get(mbid)
-        if rel is None:
+        if rel is None or mbid in self.ghosts:
             return None
         return _doc(_release(rel, full=True, score=None))
 
@@ -151,7 +158,7 @@ class Catalogue:
 
     def release_json(self, mbid: str) -> bytes | None:
         rel = self.releases.get(mbid)
-        if rel is None:
+        if rel is None or mbid in self.ghosts:
             return None
         return _json(_release_obj(rel, full=True))
 

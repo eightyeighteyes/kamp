@@ -1368,18 +1368,28 @@ def _first_usable_release(
     search keeps its limit, so its request (and cache key) is unchanged.
     A failure on a later candidate it no longer fetches (a 404, a missing
     id, a request that fails after retries) used to escape and quarantine
-    the album; now the album is tagged with the earlier release. A failure
-    on a candidate it does fetch still raises, as before.
+    the album; now the album is tagged with the earlier release.
+
+    KAMP-861: a 404 on a fetched candidate is skipped like an unparseable
+    one. The search index can list a release that has since been deleted
+    or merged, and that used to quarantine the album. Each 404 costs
+    exactly one lookup; every other failure (400, 401, retries exhausted)
+    still raises at once. When every candidate 404s the caller raises a
+    plain TaggingError, never ReleaseNotFoundError.
     """
     sorted_raw = _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES)
     for candidate in sorted_raw:
         candidate_mbid: str = candidate["id"]
         logger.debug("Fetching full release details for %s", candidate_mbid)
-        detail = _mb_call(
-            musicbrainzngs.get_release_by_id,
-            candidate_mbid,
-            includes=_BASE_INCLUDES,
-        )
+        try:
+            detail = _mb_call(
+                musicbrainzngs.get_release_by_id,
+                candidate_mbid,
+                includes=_BASE_INCLUDES,
+            )
+        except ReleaseNotFoundError:
+            logger.debug("Search result %s not found; skipped", candidate_mbid)
+            continue
         try:
             raw: dict[str, Any] = detail["release"]
             return _parse_release(raw), raw

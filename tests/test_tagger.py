@@ -950,14 +950,52 @@ class TestAlbumSearchStopsAtFirstUsableRelease:
         release, gets, _ = self._run(rows, {"r1": _detail("r1")})
         assert release.mbid == "r1" and gets == ["r1"]
 
-    def test_a_404_on_the_first_candidate_still_raises(self) -> None:
-        rows = _search_rows("r1", "r2")
+    # KAMP-861: a search can list a release whose lookup 404s (deleted or
+    # merged since the index was built). Skipping it costs one lookup.
+
+    def test_a_404_on_the_first_candidate_skips_to_the_second(self) -> None:
+        rows = _search_rows("r1", "r2", "r3")
         answers: dict[str, Any] = {
             "r1": musicbrainzngs.ResponseError(cause=_http_error(404)),
             "r2": _detail("r2"),
+            "r3": _detail("r3"),
         }
-        with pytest.raises(ReleaseNotFoundError):
-            self._run(rows, answers)
+        release, gets, _ = self._run(rows, answers)
+        assert release.mbid == "r2"
+        assert gets == ["r1", "r2"]  # exactly one extra lookup per 404
+
+    def test_every_candidate_404ing_is_a_plain_tagging_error(self) -> None:
+        rows = _search_rows("r1", "r2")
+        gone = musicbrainzngs.ResponseError(cause=_http_error(404))
+        with pytest.raises(TaggingError) as raised:
+            self._run(rows, {"r1": gone, "r2": gone})
+        # Exactly TaggingError: before KAMP-861 the first 404 escaped as
+        # ReleaseNotFoundError (a subclass), which isinstance can't tell.
+        assert type(raised.value) is TaggingError
+        assert "No parseable MusicBrainz release" in str(raised.value)
+
+    def test_a_400_on_the_first_candidate_still_raises_at_once(self) -> None:
+        rows = _search_rows("r1", "r2")
+
+        def lookup(mbid: str, includes: list[str]) -> Any:
+            if mbid == "r1":
+                raise musicbrainzngs.ResponseError(cause=_http_error(400))
+            return _detail(mbid)
+
+        with (
+            patch("musicbrainzngs.search_releases", return_value=rows),
+            patch("musicbrainzngs.get_release_by_id", side_effect=lookup) as get,
+            patch("kamp_daemon.tagger.time.sleep"),
+        ):
+            with pytest.raises(TaggingError) as raised:
+                _search_release("Cool Artist", "Great Album")
+        assert "HTTP 400" in str(raised.value)
+        assert [c.args[0] for c in get.call_args_list] == ["r1"]  # 1 attempt
+
+    def test_a_usable_first_candidate_costs_one_lookup(self) -> None:
+        rows = _search_rows("r1", "r2")
+        release, gets, _ = self._run(rows, {"r1": _detail("r1"), "r2": _detail("r2")})
+        assert release.mbid == "r1" and gets == ["r1"]
 
     def test_no_parseable_release_still_raises_tagging_error(self) -> None:
         rows = _search_rows("r1", "r2")

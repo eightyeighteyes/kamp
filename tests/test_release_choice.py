@@ -89,8 +89,10 @@ def _release(
 class FakeMusicBrainz:
     """``_mb_call`` answering from a stand-in catalogue; records each call."""
 
-    def __init__(self, releases: Sequence[dict[str, Any]]) -> None:
-        self.catalogue = Catalogue.of(releases)
+    def __init__(
+        self, releases: Sequence[dict[str, Any]], ghosts: Sequence[str] = ()
+    ) -> None:
+        self.catalogue = Catalogue.of(releases, ghosts)
         self.calls: list[tuple[str, str]] = []
         self.search_override: Callable[[str], dict[str, Any]] | None = None
 
@@ -126,8 +128,10 @@ class FakeMusicBrainz:
 def fake_mb() -> Iterator[Callable[[Sequence[dict[str, Any]]], FakeMusicBrainz]]:
     made: list[FakeMusicBrainz] = []
 
-    def make(releases: Sequence[dict[str, Any]]) -> FakeMusicBrainz:
-        fake = FakeMusicBrainz(releases)
+    def make(
+        releases: Sequence[dict[str, Any]], ghosts: Sequence[str] = ()
+    ) -> FakeMusicBrainz:
+        fake = FakeMusicBrainz(releases, ghosts)
         made.append(fake)
         return fake
 
@@ -492,3 +496,56 @@ class TestTierTwoIsRanked:
         assert parsed is not None
         assert parsed["close_runner_up"] is True
         assert parsed["candidates"] == 2
+
+
+class TestTierTwoSkipsAMissingSearchResult:
+    def test_a_first_result_that_404s_imports_instead_of_quarantining(
+        self,
+        fake_mb: Callable[..., FakeMusicBrainz],
+        tmp_path: Path,
+    ) -> None:
+        # Red on main: the ghost's 404 escaped _first_usable_release and the
+        # album went to errors/. Through the real pipeline, tagger and mover.
+        from kamp_daemon import pipeline_impl
+        from kamp_daemon.config import (
+            ArtworkConfig,
+            Config,
+            LibraryConfig,
+            MusicBrainzConfig,
+            PathsConfig,
+        )
+
+        ghost = _release(1, "CD")  # sorts first in the search; lookup 404s
+        fake = fake_mb([ghost, _release(2, "CD")], ghosts=[_mbid(1)])
+        watch, lib = tmp_path / "watch", tmp_path / "lib"
+        item = watch / ALBUM
+        for i, title in enumerate(UNLISTED, start=1):
+            path = item / f"{i:02d} - {title}.mp3"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"\xff\xfb" * 64)
+            tags = id3.ID3()
+            tags.add(id3.TIT2(encoding=3, text=[title]))
+            tags.add(id3.TPE1(encoding=3, text=[ARTIST]))
+            tags.add(id3.TPE2(encoding=3, text=[ARTIST]))
+            tags.add(id3.TALB(encoding=3, text=[ALBUM]))
+            tags.add(id3.TRCK(encoding=3, text=[str(i)]))
+            tags.save(str(path))
+        lib.mkdir()
+        config = Config(
+            paths=PathsConfig(watch_folder=watch, library=lib),
+            musicbrainz=MusicBrainzConfig(),
+            artwork=ArtworkConfig(min_dimension=1000, max_bytes=5_000_000),
+            library=LibraryConfig(
+                path_template="{album_artist}/{album}/{track:02d} - {title}.{ext}"
+            ),
+        )
+        with patch.object(pipeline_impl, "_fetch_and_embed_via_extension"):
+            pipeline_impl.run(item, config)
+        assert not (watch / "errors").exists()
+        imported = sorted(lib.rglob("*.mp3"))
+        assert len(imported) == len(TITLES)
+        album_ids = {
+            str(id3.ID3(str(p)).get("TXXX:MusicBrainz Album Id")) for p in imported
+        }
+        assert album_ids == {_mbid(2)}
+        assert fake.gets == [_mbid(1), _mbid(2)]

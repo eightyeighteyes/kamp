@@ -75,9 +75,12 @@ def test_every_expected_reason_is_a_real_code_in_order() -> None:
         "not measured: cache miss",
         "not measured: no candidate path",
     }
-    # Every one of the seven, and every internal code, has a control.
+    # Every one of the seven, and every internal code, has a control, except
+    # unranked_match: since KAMP-861 no pipeline path produces an unranked
+    # choice (tier 2 is ranked), so no album can reach it. Its unit tests in
+    # test_album_evidence.py keep it covered until KAMP-862 removes it.
     seen = {r for s in ev.EVIDENCE_CONTROLS for r in s.reasons}
-    assert seen == {r.value for r in ae.Reason}
+    assert seen == {r.value for r in ae.Reason} - {"unranked_match"}
 
 
 def test_the_control_albums_carry_their_damage(tmp_path: Path) -> None:
@@ -193,7 +196,7 @@ def _as_expected(
     if spec.name.startswith("E7-"):
         extra["tier"] = "none"
     if spec.name.startswith("E13-"):
-        extra["tier"] = "unranked"
+        extra["tier"] = "ranked"
     mb = [["01.mp3", "title", "x"]] if status in ("auto_fix", "fix_and_flag") else []
     record = _record(
         status if status in ev.OUTCOMES or status == "exempt" else "hold",

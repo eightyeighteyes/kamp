@@ -102,6 +102,12 @@ class FakeMusicBrainz:
                 return self.search_override(title)
             body = self.catalogue.search_recordings_xml(f"recording:({title.lower()})")
             return mbxml.parse_message(body)
+        if fn is musicbrainzngs.search_releases:
+            # Tier 2 (KAMP-861): the stand-in's exact-title release search.
+            album, artist = str(kwargs["release"]), str(kwargs["artist"])
+            self.calls.append(("search_releases", album))
+            query = f"release:({album.lower()}) artist:({artist.lower()})"
+            return mbxml.parse_message(self.catalogue.search_releases_xml(query))
         if fn is musicbrainzngs.get_release_by_id:
             mbid = str(args[0])
             self.calls.append(("get", mbid))
@@ -356,23 +362,22 @@ class TestTierOneChoosesByEvidence:
     def test_when_no_candidate_hydrates_tier_two_is_used(
         self, fake_mb: Callable[..., FakeMusicBrainz]
     ) -> None:
-        fake = fake_mb([])
+        # The only voted candidate (1) is gone; the album search finds 2.
+        fake = fake_mb([_release(2, "CD")])
         fake.search_override = lambda _t: {
             "recording-list": [{"release-list": [{"id": _mbid(1)}]}]
         }
-        fallback = ReleaseInfo("fb", "", ALBUM, ARTIST, ARTIST, "", {})
-        with patch.object(tagger, "_search_release", return_value=fallback) as tier2:
-            choice = choose_release(_observed())
-        assert choice.release is fallback and choice.ranking is None
-        tier2.assert_called_once_with(ARTIST, ALBUM)
+        choice = choose_release(_observed())
+        assert choice.release.mbid == _mbid(2)
+        assert choice.source == "album_search"
+        assert ("search_releases", ALBUM) in fake.calls
 
     def test_no_votes_falls_back_to_tier_two_as_before(
         self, fake_mb: Callable[..., FakeMusicBrainz]
     ) -> None:
-        fake_mb([])
-        fallback = ReleaseInfo("fb", "", ALBUM, ARTIST, ARTIST, "", {})
-        with patch.object(tagger, "_search_release", return_value=fallback):
-            assert lookup_release_from_tracks(_observed()) is fallback
+        fake = fake_mb([_release(2, "CD")])
+        fake.search_override = lambda _t: {"recording-list": []}
+        assert lookup_release_from_tracks(_observed()).mbid == _mbid(2)
 
     def test_no_tracks_is_an_error(self) -> None:
         with pytest.raises(TaggingError):
@@ -393,3 +398,97 @@ class TestTierOneChoosesByEvidence:
             and "candidates=2" in m
             for m in lines
         ), lines
+
+    def test_a_tier_one_choice_says_it_came_from_the_recordings(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake_mb([_release(1, "Digital Media"), _release(2, "CD")])
+        choice = choose_release(_observed())
+        assert choice.source == "recordings"
+        assert choice.best_raw is not None and choice.best_raw["id"] == _mbid(2)
+
+
+# ------------------------------------------------------------ tier 2 (KAMP-861)
+
+#: Titles no recording search matches, so only the album search can find
+#: the release (the harness's E13 control has the same shape).
+UNLISTED = [f"Unlisted {n}" for n in range(1, len(TITLES) + 1)]
+
+
+def _unlisted() -> list[ObservedTrack]:
+    return [dataclasses.replace(t, title=u) for t, u in zip(_observed(), UNLISTED)]
+
+
+class TestTierTwoIsRanked:
+    def test_the_album_search_match_is_scored_as_one_candidate(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(1, "CD")])
+        choice = choose_release(_unlisted())
+        assert choice.release.mbid == _mbid(1)
+        assert choice.source == "album_search"
+        # Before KAMP-861 tier 2 carried no ranking, which KAMP-839 reads
+        # as "unranked" and always holds.
+        assert choice.ranking is not None
+        assert [c.mbid for c in choice.ranking.ranked] == [_mbid(1)]
+        assert choice.ranking.margin is None
+        assert not choice.ranking.close_runner_up
+        expected_raw = mbxml.parse_message(fake.catalogue.release_xml(_mbid(1)))
+        assert choice.best_raw == expected_raw["release"]
+
+    def test_tier_two_requests_are_unchanged(
+        self, fake_mb: Callable[..., FakeMusicBrainz]
+    ) -> None:
+        fake = fake_mb([_release(1, "CD"), _release(2, "Digital Media")])
+        choose_release(_unlisted())
+        assert [k for k, _ in fake.calls if k == "search_releases"] == [
+            "search_releases"
+        ]
+        # The first usable release only (KAMP-856); ranking adds no lookup.
+        assert fake.gets == [_mbid(1)]
+
+    def test_the_log_line_names_the_path_last(
+        self,
+        fake_mb: Callable[..., FakeMusicBrainz],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        fake_mb([_release(1, "CD")])
+        with caplog.at_level(logging.INFO, logger="kamp_daemon.tagger"):
+            choose_release(_unlisted())
+        scored = [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage().startswith("Release scoring:")
+        ]
+        assert len(scored) == 1
+        assert scored[0].endswith(" candidates=1 via=album_search")
+        assert "margin=none" in scored[0]
+
+    def test_the_tier_one_line_is_unchanged(
+        self,
+        fake_mb: Callable[..., FakeMusicBrainz],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        fake_mb([_release(1, "Digital Media"), _release(2, "CD")])
+        with caplog.at_level(logging.INFO, logger="kamp_daemon.tagger"):
+            choose_release(_observed())
+        scored = [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage().startswith("Release scoring:")
+        ]
+        assert scored and scored[0].endswith(" candidates=2 close-runner-up")
+
+    def test_the_harness_regex_reads_a_suffixed_line(self) -> None:
+        # The tag-compare child's regex is unanchored at the end, so a
+        # ``via=`` suffix after ``close-runner-up`` must not hide the flag.
+        from scripts.harness.tagcompare.child import _release_score
+
+        line = (
+            f"Release scoring: chose {_mbid(1)} score=0.958 margin=0.010"
+            " candidates=2 close-runner-up via=album_search"
+        )
+        parsed = _release_score([line])
+        assert parsed is not None
+        assert parsed["close_runner_up"] is True
+        assert parsed["candidates"] == 2

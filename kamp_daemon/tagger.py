@@ -1019,15 +1019,24 @@ def _lookup_release_by_recordings(audio_files: list[Path]) -> ReleaseInfo:
 
 @dataclass(frozen=True)
 class ReleaseChoice:
-    """The release tier 1 or 2 chose, and tier 1's ranking (KAMP-76).
+    """The release a lookup chose, and its ranking (KAMP-76, KAMP-861).
 
     *ranking* is every hydrated candidate, best first, with its component
-    scores, the margin and the close-runner-up flag; None when tier 2 (the
-    album search) chose, which ranks nothing.
+    scores, the margin and the close-runner-up flag. Since KAMP-861 every
+    lookup path ranks; None remains only for callers that build a choice
+    without one.
+
+    *source* names the path: ``"recordings"`` (tier 1's per-track
+    searches), ``"album_search"`` (tier 2, always one candidate, margin
+    None) or ``"mbid"`` (:func:`rank_by_mbid`). A single-candidate path has
+    no runner-up to compare, so a consumer may want to treat it apart.
+    *best_raw* is the winner's hydrated release dict.
     """
 
     release: ReleaseInfo
     ranking: ReleaseRanking | None = None
+    source: str = ""
+    best_raw: dict[str, Any] | None = None
 
 
 def _as_observed(track: tuple[str, str, str] | ObservedTrack) -> ObservedTrack:
@@ -1124,21 +1133,7 @@ def choose_release(
 
     raws = _hydrate(_tier_one_candidates(observed))
     if raws:
-        ranking = rank_releases(observed, raws)
-        best = ranking.best
-        margin = ranking.margin
-        # Read by the tag-compare harness's child (score histogram); keep
-        # the wording or update scripts/harness/tagcompare/child.py with it.
-        logger.info(
-            "Release scoring: chose %s score=%.3f margin=%s candidates=%d%s",
-            best.mbid,
-            best.score,
-            "none" if margin is None else f"{margin:.3f}",
-            len(ranking.ranked),
-            " close-runner-up" if ranking.close_runner_up else "",
-        )
-        winner = next(r for r in raws if r.get("id") == best.mbid)
-        return ReleaseChoice(_parse_release(winner), ranking)
+        return _ranked_choice(observed, raws, "recordings")
 
     # Tier 2: album-level artist + album search using first track's data
     first = observed[0]
@@ -1148,7 +1143,39 @@ def choose_release(
         first.artist,
         first.album,
     )
-    return ReleaseChoice(_search_release(first.artist, first.album))
+    _release, raw = _search_release_with_raw(first.artist, first.album)
+    # KAMP-861: scored as a single candidate, so the evidence decision sees
+    # a real ranking (margin None) instead of "unranked", which it always
+    # held. The search and its one lookup are unchanged; scoring is local.
+    return _ranked_choice(observed, [raw], "album_search")
+
+
+def _ranked_choice(
+    observed: list[ObservedTrack], raws: list[dict[str, Any]], source: str
+) -> ReleaseChoice:
+    """Rank *raws* against *observed*, log the choice, and return it.
+
+    ``rank_releases`` is read from the module global, so the tag-compare
+    evidence child's spy on it fires on every path.
+    """
+    ranking = rank_releases(observed, raws)
+    best = ranking.best
+    margin = ranking.margin
+    # Read by the tag-compare harness's child (score histogram); keep the
+    # wording or update scripts/harness/tagcompare/child.py with it. The
+    # path suffix goes last, after " close-runner-up", so that regex (which
+    # is unanchored at the end) still reads the flag; tier 1 has none.
+    logger.info(
+        "Release scoring: chose %s score=%.3f margin=%s candidates=%d%s%s",
+        best.mbid,
+        best.score,
+        "none" if margin is None else f"{margin:.3f}",
+        len(ranking.ranked),
+        " close-runner-up" if ranking.close_runner_up else "",
+        "" if source == "recordings" else f" via={source}",
+    )
+    winner = next(r for r in raws if r.get("id") == best.mbid)
+    return ReleaseChoice(_parse_release(winner), ranking, source, winner)
 
 
 def lookup_release_from_tracks(
@@ -1263,9 +1290,18 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 def _search_release(artist: str, album: str) -> ReleaseInfo:
     """Return the single best-matching release (see _first_usable_release)."""
-    release = _first_usable_release(artist, album)
-    if release is not None:
-        return release
+    return _search_release_with_raw(artist, album)[0]
+
+
+def _search_release_with_raw(
+    artist: str, album: str
+) -> tuple[ReleaseInfo, dict[str, Any]]:
+    """The best-matching release and its hydrated dict, which tier 2's
+    ranking scores (KAMP-861). Raises a plain TaggingError when no
+    candidate hydrates and parses."""
+    found = _first_usable_release(artist, album)
+    if found is not None:
+        return found
     raise TaggingError(
         f"No parseable MusicBrainz release for artist={artist!r} album={album!r}"
     )
@@ -1318,7 +1354,9 @@ def _search_release_candidates_raw(
     return sorted(raw_releases, key=_sort_key)
 
 
-def _first_usable_release(artist: str, album: str) -> ReleaseInfo | None:
+def _first_usable_release(
+    artist: str, album: str
+) -> tuple[ReleaseInfo, dict[str, Any]] | None:
     """The first search result, best first, that hydrates and parses; None
     if none does.
 
@@ -1343,7 +1381,8 @@ def _first_usable_release(artist: str, album: str) -> ReleaseInfo | None:
             includes=_BASE_INCLUDES,
         )
         try:
-            return _parse_release(detail["release"])
+            raw: dict[str, Any] = detail["release"]
+            return _parse_release(raw), raw
         except (ValueError, KeyError) as exc:
             # Skip a release whose metadata cannot be parsed.
             logger.debug("Skipping release %s: %s", candidate_mbid, exc)

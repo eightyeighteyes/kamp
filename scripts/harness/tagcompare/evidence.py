@@ -187,13 +187,11 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
     EvidenceControl(
         "E12-user-title", 12, "Evidence User Title", "fix_and_flag", ("user_edit_kept",)
     ),
-    EvidenceControl(
-        "E13-album-search-only",
-        13,
-        "Evidence Album Search",
-        "hold",
-        ("unranked_match",),
-    ),
+    # KAMP-861: tier 2 is ranked as one candidate. Titles differ from the
+    # release's ("Unlisted N" vs "Song N", similarity 0.825) but everything
+    # else agrees, so the evidence is about 0.958, "confident": auto-fix.
+    # Before KAMP-861 this was hold ("unranked_match", tier "unranked").
+    EvidenceControl("E13-album-search-only", 13, "Evidence Album Search", "auto_fix"),
     EvidenceControl(
         "E14-withheld", 14, "Evidence Withheld Lookups", "not measured: cache miss"
     ),
@@ -398,8 +396,8 @@ def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
         problems.append(f"margin {match.get('margin')}, expected 0.0")
     if spec.name.startswith("E7-") and ev.get("tier") != "none":
         problems.append(f"tier {ev.get('tier')!r}, expected 'none'")
-    if spec.name.startswith("E13-") and ev.get("tier") != "unranked":
-        problems.append(f"tier {ev.get('tier')!r}, expected 'unranked'")
+    if spec.name.startswith("E13-") and ev.get("tier") != "ranked":
+        problems.append(f"tier {ev.get('tier')!r}, expected 'ranked'")
     if spec.name.startswith("E10-"):
         c = ev.get("completeness") or {}
         shares = [

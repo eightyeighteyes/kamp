@@ -19,6 +19,7 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from kamp_core.album_normalizer import effective_release_date
+from kamp_core.mp3_recording_mbid import set_recording_mbid
 from kamp_core.release_scoring import (
     ObservedTrack,
     ReleaseRanking,
@@ -522,9 +523,7 @@ def _write_mp3_tags_from_metadata(
             text=track.release_group_mbid,
         )
     if track.mbid:
-        tags["TXXX:MusicBrainz Recording Id"] = id3.TXXX(
-            encoding=3, desc="MusicBrainz Recording Id", text=track.mbid
-        )
+        set_recording_mbid(tags, track.mbid)
 
     tags.save(str(path))
     logger.debug("Wrote metadata tags to MP3 %s", path)
@@ -1632,9 +1631,7 @@ def _write_mp3_tags(path: Path, release: ReleaseInfo, track: TrackInfo | None) -
         tags["TPOS"] = id3.TPOS(encoding=3, text=total_tpos)
         tags["TIT2"] = id3.TIT2(encoding=3, text=track.title)
         if track.recording_mbid:
-            tags["TXXX:MusicBrainz Track Id"] = id3.TXXX(
-                encoding=3, desc="MusicBrainz Track Id", text=track.recording_mbid
-            )
+            set_recording_mbid(tags, track.recording_mbid)
 
     tags.save(str(path))
     logger.debug("Wrote MP3 tags to %s", path)

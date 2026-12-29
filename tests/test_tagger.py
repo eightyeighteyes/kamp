@@ -220,7 +220,8 @@ class TestTagDirectory:
         assert str(tags["TXXX:BARCODE"]) == "123456789"
         assert str(tags["TDOR"]) == "2020-04-01"
         assert str(tags["TRCK"]) == "1/2"
-        assert str(tags["TXXX:MusicBrainz Track Id"]) == "rec-111"
+        # Picard's frame for the recording id (KAMP-860).
+        assert tags["UFID:http://musicbrainz.org"].data == b"rec-111"
 
     def test_selects_highest_score(self, tmp_path: Path) -> None:
         mp3 = tmp_path / "01.mp3"
@@ -2303,7 +2304,7 @@ class TestWriteTagsFromTrackMetadata:
         assert str(tags["TALB"]) == "Album"
         assert str(tags["TRCK"]) == "1/5"
         assert "TXXX:MusicBrainz Album Id" in tags
-        assert "TXXX:MusicBrainz Recording Id" in tags
+        assert tags["UFID:http://musicbrainz.org"].data == b"rec-mbid"
 
     @pytest.mark.parametrize(
         ("name", "patch_target", "key"),
@@ -2446,7 +2447,7 @@ class TestWriteTagsFromTrackMetadata:
 
         tags = id3.ID3(str(mp3))
         assert "TXXX:MusicBrainz Album Id" not in tags
-        assert "TXXX:MusicBrainz Recording Id" not in tags
+        assert "UFID:http://musicbrainz.org" not in tags
 
     def test_writes_mp3_multi_disc(self, tmp_path: Path) -> None:
         """Disc number is included in TPOS when total_discs > 1."""

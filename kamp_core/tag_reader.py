@@ -27,6 +27,7 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from .album_tags import TrackTags
+from .mp3_recording_mbid import read_recording_mbid
 
 #: The suffixes Kamp ingests and this reader understands.
 AUDIO_SUFFIXES = (".mp3", ".flac", ".ogg", ".m4a")
@@ -99,10 +100,7 @@ def _read_mp3(path: Path, id_tag: str) -> dict[str, Any]:
 
     track, track_total = num_pair(text("TRCK"))
     disc, disc_total = num_pair(text("TPOS"))
-    ufid = tags.get("UFID:http://musicbrainz.org")
-    recording = (
-        ufid.data.decode("utf-8", errors="replace") if ufid is not None else ""
-    ) or (text("TXXX:MusicBrainz Recording Id") or text("TXXX:MusicBrainz Track Id"))
+    recording = read_recording_mbid(tags)
     try:
         duration: float | None = float(mutagen.mp3.MP3(str(path)).info.length)
     except Exception:

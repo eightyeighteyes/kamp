@@ -64,6 +64,7 @@ from .recheck import LibraryTrackRow
 # KAMP-836: one copy of the KAMP-789 guards, shared with the import repair's
 # writer. tag_writer imports only album_tags/album_normalizer/tag_reader, so
 # this can't cycle back into library.
+from .mp3_recording_mbid import read_recording_mbid, set_recording_mbid
 from .tag_writer import load_id3_for_write as _load_id3_for_write
 from .tag_writer import require_existing_file as _require_existing_file
 
@@ -14013,7 +14014,7 @@ def _read_mp3_tags(path: Path) -> Track:
         embedded_art=any(k.startswith("APIC") for k in tags),
         mb_release_id=_str("TXXX:MusicBrainz Album Id")
         or _str("TXXX:MusicBrainz Release Id"),
-        mb_recording_id=_str("TXXX:MusicBrainz Track Id"),
+        mb_recording_id=read_recording_mbid(tags),
         genre=_str("TCON"),
         genres=genres,
         label=_str("TPUB"),
@@ -14345,9 +14346,7 @@ def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         tags = _load_id3_for_write(path)
-        tags["TXXX:MusicBrainz Track Id"] = id3.TXXX(
-            encoding=3, desc="MusicBrainz Track Id", text=mb_recording_id
-        )
+        set_recording_mbid(tags, mb_recording_id)
         tags.save(str(path))
     elif suffix == ".m4a":
         audio = mutagen.mp4.MP4(str(path))

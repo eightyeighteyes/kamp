@@ -15,9 +15,12 @@ import multiprocessing
 import queue
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import Config
+
+if TYPE_CHECKING:
+    from .mb_broker import BrokerEndpoint
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +42,24 @@ _NOTIFY_SENTINEL = "__notify__:"
 # string is still accepted by _handle_stage_msg for defensiveness.
 _STAGE_SENTINEL = "__stage__:"
 
+# KAMP-861: the MusicBrainz broker's endpoint, set once by the daemon
+# (mb_broker.start_for_daemon) and passed to every pipeline worker as a
+# spawn argument. A module global rather than a DaemonCore/watcher argument:
+# the watcher calls run_in_subprocess from several places, and this keeps
+# the endpoint (which carries the broker's key) out of the environment.
+# None (CLI paths with no daemon) keeps the workers' in-process client.
+_mb_endpoint: "BrokerEndpoint | None" = None
+
+
+def set_mb_endpoint(endpoint: "BrokerEndpoint | None") -> None:
+    global _mb_endpoint
+    _mb_endpoint = endpoint
+
 
 def _pipeline_worker(
     path: Path,
     config: Config,
+    mb_endpoint: "BrokerEndpoint | None",
     stage_q: Any,
     log_q: Any,
     result_q: Any,
@@ -51,7 +68,12 @@ def _pipeline_worker(
 
     All heavy imports (mutagen, musicbrainzngs, requests, Pillow) are deferred
     here — they are never loaded into the parent process.
+
+    With *mb_endpoint* (a daemon's import), every MusicBrainz request goes
+    through the broker at ``BATCH`` priority (KAMP-861); without one (a CLI
+    path), the worker's own in-process client is used.
     """
+    restore: Any = None
     _root = logging.getLogger()
     _root.setLevel(logging.DEBUG)
     _queue_handler = logging.handlers.QueueHandler(log_q)
@@ -62,21 +84,21 @@ def _pipeline_worker(
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("musicbrainzngs").setLevel(logging.WARNING)
     try:
-        import importlib.metadata
-
-        import musicbrainzngs
-
         from .config import _state_dir
+        from .mb_identity import apply_user_agent
         from .pipeline_impl import run
 
-        # The subprocess starts with a clean interpreter — set_useragent must be
-        # called here because the parent's call does not carry over across the
-        # process boundary.
-        musicbrainzngs.set_useragent(
-            "kamp",
-            importlib.metadata.version("kamp"),
-            "tedd.e.terry+kamp@gmail.com",
-        )
+        # The subprocess starts with a clean interpreter, so the parent's
+        # user agent does not carry over (KAMP-861: one identity source). The
+        # broker sets its own; this one is for the per-call fallback.
+        apply_user_agent()
+        if mb_endpoint is not None:
+            from . import tagger
+            from .mb_broker import BrokerTransport, Priority
+
+            restore = tagger.set_mb_transport(
+                BrokerTransport(mb_endpoint, Priority.BATCH)
+            )
 
         run(
             path,
@@ -95,6 +117,11 @@ def _pipeline_worker(
     except Exception as exc:  # noqa: BLE001
         result_q.put(("error", str(exc)))
     finally:
+        if restore is not None:
+            from . import tagger
+
+            # Inline in tests the worker shares the test's process.
+            tagger.set_mb_transport(restore)
         # Remove the handler so that _replay_log_queue re-emission does not
         # loop back through this queue (matters when running inline in tests).
         _root.removeHandler(_queue_handler)
@@ -181,7 +208,7 @@ def run_in_subprocess(
     """
     proc, stage_q, log_q, result_q = _spawn_worker(
         _pipeline_worker,
-        (path, config),
+        (path, config, _mb_endpoint),
     )
 
     # Drain both queues while the subprocess runs.  _DIR_SENTINEL messages in

@@ -27,6 +27,10 @@ tier, because cut A changes tier 2's lookups by design:
 - tier-1 lookups (before any release search): the same sequence;
 - tier-2 lookups: the same first lookup, and no more of them.
 
+Except (KAMP-861): each tier-2 lookup answered 404 allows one more lookup,
+attempt and call, because tier 2 now skips a search result whose lookup
+404s instead of quarantining the album.
+
 Nothing here is in ``summary.*``: request counts differ between trees by
 design, so they would break the byte-identical report comparison. They go
 to ``report/requests/`` instead, compared by the rule above.
@@ -173,6 +177,20 @@ class AlbumRequests:
     def recording_searches(self) -> list[str]:
         return [r.key for r in self.calls if r.kind == "recording_search"]
 
+    @property
+    def tier_two_404s(self) -> int:
+        """Tier-2 lookups answered 404. Since KAMP-861 tier 2 skips such a
+        search result and looks up the next one, so each costs exactly one
+        extra lookup over a tree that stopped (and quarantined) at it."""
+        searched = False
+        count = 0
+        for r in self.calls:
+            if r.kind == "release_search":
+                searched = True
+            elif searched and r.kind == "release_lookup" and r.status == 404:
+                count += 1
+        return count
+
     def to_json(self) -> dict[str, Any]:
         return {
             "album": self.album,
@@ -299,12 +317,14 @@ def compare_with_baseline(
         b = base.get(album, AlbumRequests(album))
         n = new.get(album, AlbumRequests(album))
         note = " (baseline truncated by a miss)" if b.truncated else ""
-        if n.attempts > b.attempts:
+        # KAMP-861: one more tier-2 lookup per search result that 404s.
+        allowed = n.tier_two_404s
+        if n.attempts > b.attempts + allowed:
             problems.append(
                 f"{album}: +{n.attempts - b.attempts} request(s)"
                 f" ({b.attempts} -> {n.attempts}){note}"
             )
-        if len(n.calls) > len(b.calls):
+        if len(n.calls) > len(b.calls) + allowed:
             problems.append(
                 f"{album}: +{len(n.calls) - len(b.calls)} call(s)"
                 f" ({len(b.calls)} -> {len(n.calls)}){note}"
@@ -317,7 +337,7 @@ def compare_with_baseline(
                 f" ({len(b.lookups(1))} -> {len(n.lookups(1))}){note}"
             )
         b2, n2 = b.lookups(2), n.lookups(2)
-        if n2[:1] != b2[:1] or len(n2) > len(b2):
+        if n2[:1] != b2[:1] or len(n2) > len(b2) + allowed:
             problems.append(
                 f"{album}: tier-2 lookups not a prefix-preserving cut"
                 f" ({len(b2)} -> {len(n2)}){note}"

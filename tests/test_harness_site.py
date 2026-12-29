@@ -331,3 +331,91 @@ def test_playback_hook_reports_unavailable_on_an_older_tree(
     assert result.returncode == 0, result.stderr
     line = json.loads(layout.mpv_ipc_file.read_text().splitlines()[0])
     assert line["server_arg"] == "unavailable"
+
+
+# ------------------------------------------------- MusicBrainz host (KAMP-861)
+
+_MB_PROBE = """
+    import multiprocessing as mp
+    import os
+    import socket
+
+    def connect(port):
+        s = socket.create_connection(("127.0.0.1", port), timeout=2)
+        s.close()
+
+    def probe(q, port):
+        import musicbrainzngs
+        connect(port)
+        q.put((os.getpid(), musicbrainzngs.musicbrainz.hostname,
+               musicbrainzngs.musicbrainz.https))
+
+    if __name__ == "__main__":
+        port = int(os.environ["PROBE_PORT"])  # a listener the test holds
+        import musicbrainzngs
+        connect(port)
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=probe, args=(q, port), name="mb-broker")
+        p.start()
+        pid, host, https = q.get(timeout=60)
+        p.join(60)
+        print(os.getpid(), musicbrainzngs.musicbrainz.hostname, pid, host, https)
+"""
+
+
+def _mb_probe(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path, *, point: bool
+) -> tuple[list[str], dict[int, list[dict[str, object]]]]:
+    """Run the probe with a listener on a free loopback port; *point* sets
+    KAMP_HARNESS_MB_HOST at it (the control leaves it unset)."""
+    import socket
+
+    script = tmp_path / "mb_probe.py"
+    script.write_text(textwrap.dedent(_MB_PROBE))
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        env = dict(env, PROBE_PORT=str(port))
+        if point:
+            env["KAMP_HARNESS_MB_HOST"] = f"127.0.0.1:{port}"
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            env=env,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    assert result.returncode == 0, result.stderr
+    connects = {
+        int(p.name.rsplit(".", 1)[1]): [
+            json.loads(line) for line in p.read_text().splitlines()
+        ]
+        for p in layout.markers.glob("mb-connects.*")
+    }
+    return result.stdout.split(), connects
+
+
+def test_musicbrainz_points_at_the_cache_and_connects_are_recorded(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path
+) -> None:
+    # The daemon, its pipeline workers and the broker each import
+    # musicbrainzngs themselves; only the guard reaches all of them (here a
+    # spawn grandchild named like the broker).
+    out, connects = _mb_probe(env, layout, tmp_path, point=True)
+    parent, host, child, child_host, https = out
+    assert host == child_host and host.startswith("127.0.0.1:")
+    assert https == "False"
+    assert set(connects) == {int(parent), int(child)}
+    assert [c["name"] for c in connects[int(parent)]] == ["MainProcess"]
+    assert [c["name"] for c in connects[int(child)]] == ["mb-broker"]
+
+
+def test_musicbrainz_control_without_the_host_keeps_its_default(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path
+) -> None:
+    out, connects = _mb_probe(env, layout, tmp_path, point=False)
+    assert out[1] == "musicbrainz.org"
+    assert connects == {}

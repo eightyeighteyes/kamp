@@ -10,11 +10,13 @@ the evidence model *would* decide.
 
 Two passes, each behind its own MusicBrainz cache:
 
-1. **Controls.** Fifteen synthetic albums (silent MP3s with the stand-in
+1. **Controls.** Sixteen synthetic albums (silent MP3s with the stand-in
    catalogue's lengths, no MBIDs unless the control says so) against the
    loopback stand-in and a scratch control cache. Each must come out as
    :data:`EVIDENCE_CONTROLS` says, exactly; a control that does not fails
    the run. The controls carry fake MBIDs and never touch the user's cache.
+   Two direct ``tagger.rank_by_mbid`` calls (:data:`DIRECT_CALLS`, KAMP-861)
+   run in the same child, since no pipeline path calls it yet.
 2. **The fixture**, against ``--cache`` (``--offline``: nothing leaves the
    machine). A reference release (KAMP-834's Picard rule) is looked up
    through the same cache, for agreement per outcome.
@@ -187,13 +189,11 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
     EvidenceControl(
         "E12-user-title", 12, "Evidence User Title", "fix_and_flag", ("user_edit_kept",)
     ),
-    EvidenceControl(
-        "E13-album-search-only",
-        13,
-        "Evidence Album Search",
-        "hold",
-        ("unranked_match",),
-    ),
+    # KAMP-861: tier 2 is ranked as one candidate. Titles differ from the
+    # release's ("Unlisted N" vs "Song N") but everything else agrees, so
+    # the evidence is about 0.958 (TIER_TWO_EVIDENCE), "confident": auto-fix.
+    # Before KAMP-861 this was hold ("unranked_match", tier "unranked").
+    EvidenceControl("E13-album-search-only", 13, "Evidence Album Search", "auto_fix"),
     EvidenceControl(
         "E14-withheld", 14, "Evidence Withheld Lookups", "not measured: cache miss"
     ),
@@ -202,6 +202,13 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
         15,
         "Evidence Already Tagged",
         "not measured: no candidate path",
+    ),
+    # KAMP-861: "Unlisted" titles force tier 2, and the album search lists a
+    # ghost first (deleted since indexing: its lookup answers 404). The 404
+    # is skipped and the real release ranked, as E13. Before KAMP-861 the
+    # 404 quarantined the album (hold, no_match_found, tier none).
+    EvidenceControl(
+        "E16-first-lookup-gone", 16, "Evidence First Lookup Gone", "auto_fix"
     ),
 )
 
@@ -212,6 +219,24 @@ _BY_NAME = {c.name: c for c in EVIDENCE_CONTROLS}
 USER_TITLE = "Evidence Renamed By Hand"
 #: E2's second edition: identical, so the scorer can only tie them.
 TWIN_RELEASE = 83922
+#: E16's ghost: listed by the album search ahead of the real release (a
+#: lower MBID with the same score), answering 404 on lookup.
+GHOST_RELEASE = 84060
+#: Controls whose files carry titles no recording search matches.
+_UNLISTED = ("E13-", "E16-")
+
+#: What E13 and E16 must show besides their outcome (written before the
+#: first run; a test pins them against the stand-in's real release body).
+#: Titles "<album> Unlisted N" vs "<album> Song N" are similar but not equal,
+#: and album, artist, track count and lengths all agree. The title
+#: similarity (0.825 and 0.854), and so the evidence, depends on the album
+#: name's length; the test pins both against the served body.
+TIER_TWO_EVIDENCE = {"E13-": 0.958, "E16-": 0.965}
+TIER_TWO_LOOKUPS = {"E13-": 1, "E16-": 2}
+
+
+def _per_control(table: Mapping[str, Any], spec: EvidenceControl) -> Any:
+    return next(v for prefix, v in table.items() if spec.name.startswith(prefix))
 
 
 def _file_name(spec: EvidenceControl, i: int) -> str:
@@ -253,7 +278,8 @@ def _release_obj(spec: EvidenceControl, mbid: int) -> dict[str, Any]:
 
 
 def control_catalogue() -> Catalogue:
-    """The controls' releases (E7 is deliberately absent)."""
+    """The controls' releases (E7 is deliberately absent; E16's ghost is
+    listed by search but 404s on lookup)."""
     releases = []
     for spec in EVIDENCE_CONTROLS:
         if spec.name.startswith("E7-"):
@@ -261,7 +287,9 @@ def control_catalogue() -> Catalogue:
         releases.append(_release_obj(spec, spec.release))
         if spec.name.startswith("E2-"):
             releases.append(_release_obj(spec, TWIN_RELEASE))
-    return Catalogue.of(releases)
+        if spec.name.startswith("E16-"):
+            releases.append(_release_obj(spec, GHOST_RELEASE))
+    return Catalogue.of(releases, ghosts=[_mbid(GHOST_RELEASE)])
 
 
 def stand_in_catalogue() -> Catalogue:
@@ -290,7 +318,7 @@ def build_evidence_controls(dest: Path) -> list[EvidenceControl]:
             length = _LENGTHS_MS[i - 1]
             if spec.name.startswith("E6-"):
                 length += 40_000
-            if spec.name.startswith("E13-"):
+            if spec.name.startswith(_UNLISTED):
                 title = f"{spec.album} Unlisted {i}"
             if spec.name.startswith("E12-") and i == 1:
                 title = USER_TITLE
@@ -398,8 +426,8 @@ def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
         problems.append(f"margin {match.get('margin')}, expected 0.0")
     if spec.name.startswith("E7-") and ev.get("tier") != "none":
         problems.append(f"tier {ev.get('tier')!r}, expected 'none'")
-    if spec.name.startswith("E13-") and ev.get("tier") != "unranked":
-        problems.append(f"tier {ev.get('tier')!r}, expected 'unranked'")
+    if spec.name.startswith(_UNLISTED):
+        problems += _tier_two_checks(spec, ev)
     if spec.name.startswith("E10-"):
         c = ev.get("completeness") or {}
         shares = [
@@ -416,6 +444,115 @@ def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
         if (rel, "title") in written or (rel, "title") not in kept:
             problems.append("the user's title is not kept out of MusicBrainz's values")
     return problems
+
+
+def _tier_two_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
+    """E13/E16 (KAMP-861): tier 2 ranked as one candidate, at its cost."""
+    match = ev.get("match") or {}
+    decision = ev.get("decision") or {}
+    problems = []
+    if ev.get("tier") != "ranked":
+        problems.append(f"tier {ev.get('tier')!r}, expected 'ranked'")
+    if match.get("candidates") != 1 or match.get("margin") is not None:
+        problems.append(
+            f"candidates {match.get('candidates')} margin {match.get('margin')},"
+            " expected 1 and None"
+        )
+    if match.get("confidence") != "confident":
+        problems.append(f"confidence {match.get('confidence')!r}, expected confident")
+    evidence = match.get("evidence")
+    expected = _per_control(TIER_TWO_EVIDENCE, spec)
+    if evidence is None or abs(float(evidence) - expected) > 0.005:
+        problems.append(f"evidence {evidence}, expected ~{expected}")
+    if not decision.get("mb_values"):
+        problems.append("no MusicBrainz values")
+    want = _per_control(TIER_TWO_LOOKUPS, spec)
+    lookups = list(ev.get("mb_calls") or []).count("get_release_by_id")
+    if lookups != want:
+        problems.append(f"{lookups} release lookups, expected exactly {want}")
+    codes = list(ev.get("http_codes") or [])
+    expected_codes = [404] if spec.name.startswith("E16-") else []
+    if codes != expected_codes:
+        problems.append(f"http_codes {codes}, expected {expected_codes}")
+    return problems
+
+
+# ------------------------------------------------- direct calls (KAMP-861)
+
+
+@dataclass(frozen=True)
+class DirectCall:
+    """A ``tagger.rank_by_mbid`` call the evidence child makes directly,
+    since no pipeline path calls it yet (KAMP-862 wires it in)."""
+
+    name: str
+    control: str  # whose files are the observed tracks
+    mbid: int
+
+
+DIRECT_CALLS = (
+    # The files' own release: one lookup, ranked as the mbid source.
+    DirectCall("M1-rank-by-mbid", "E15-already-tagged", 84051),
+    # E7's release is not in the catalogue: one 404, then a plain error.
+    DirectCall("M2-rank-by-mbid-gone", "E15-already-tagged", 83971),
+)
+
+MISSING_RANK_BY_MBID = "not measured: rank_by_mbid missing"
+
+
+def direct_call_config(src: Path) -> list[dict[str, Any]]:
+    """The evidence child's ``direct`` config: files and MBIDs per call."""
+    return [
+        {
+            "name": c.name,
+            "files": str(src / _BY_NAME[c.control].key),
+            "mbids": [_mbid(c.mbid)],
+        }
+        for c in DIRECT_CALLS
+    ]
+
+
+def check_direct_calls(results: Mapping[str, Mapping[str, Any]]) -> list[Outcome]:
+    """One Outcome per direct call. A tree without ``rank_by_mbid`` (before
+    KAMP-861) says so in the detail; it is still a FAIL, because a check
+    that can't run never passes (scripts/CLAUDE.md)."""
+    out = []
+    for call in DIRECT_CALLS:
+        r = results.get(call.name)
+        if r is None:
+            out.append(Outcome(call.name, "FAIL", "never ran"))
+            continue
+        if r.get("missing"):
+            out.append(Outcome(call.name, "FAIL", MISSING_RANK_BY_MBID))
+            continue
+        problems = []
+        lookups = list(r.get("mb_calls") or []).count("get_release_by_id")
+        if lookups != 1:
+            problems.append(f"{lookups} lookups, expected exactly 1")
+        if call.name.startswith("M1-"):
+            if r.get("source") != "mbid" or r.get("candidates") != 1:
+                problems.append(
+                    f"source {r.get('source')!r} candidates {r.get('candidates')},"
+                    " expected 'mbid' and 1"
+                )
+            if r.get("best") != _mbid(call.mbid):
+                problems.append(f"best {r.get('best')}, expected {_mbid(call.mbid)}")
+            if r.get("evidence") != 1.0:
+                problems.append(f"evidence {r.get('evidence')}, expected 1.0")
+            if not any(line.endswith(" via=mbid") for line in r.get("log", [])):
+                problems.append("no ' via=mbid' scoring line")
+        else:
+            if r.get("error_type") != "TaggingError":
+                problems.append(
+                    f"raised {r.get('error_type')!r}, expected TaggingError"
+                )
+            if "none of the files' release MBIDs resolved" not in r.get("error", ""):
+                problems.append(f"error {r.get('error')!r}")
+            if r.get("http_codes") != [404]:
+                problems.append(f"http_codes {r.get('http_codes')}, expected [404]")
+        detail = "; ".join(problems) if problems else "as expected"
+        out.append(Outcome(call.name, "FAIL" if problems else "PASS", detail))
+    return out
 
 
 def require_controls(outcomes: Sequence[Outcome]) -> None:
@@ -641,11 +778,17 @@ def run_controls(
             abort=None,
             timeout=opts.child_timeout,
             script=EVIDENCE_CHILD,
-            extra={"provenance": control_provenance()},
+            extra={
+                "provenance": control_provenance(),
+                "direct": direct_call_config(scratch / "control-src"),
+            },
         )
     _check_child(checks, "controls", child, len(keys))
     records = _records(child)
     outcomes = check_evidence_controls(records)
+    direct_path = Path(child.out_dir) / "direct.json"
+    direct = json.loads(direct_path.read_text("utf-8")) if direct_path.exists() else {}
+    outcomes += check_direct_calls(direct)
     for o in outcomes:
         print(f"  {o.result}  control {o.name}: {o.detail}", flush=True)
     try:

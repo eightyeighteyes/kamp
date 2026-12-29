@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kamp_daemon import mb_identity
 from kamp_daemon.config import (
     ArtworkConfig,
     Config,
@@ -155,7 +156,7 @@ class TestRunInSubprocess:
 
         mock_ua.assert_called_once()
         _, _, contact = mock_ua.call_args.args
-        assert contact == "tedd.e.terry+kamp@gmail.com"
+        assert contact == mb_identity.CONTACT
 
     def test_worker_exception_propagates(self, tmp_path: Path) -> None:
         """Exceptions raised in the worker are re-raised by run_in_subprocess()."""
@@ -326,7 +327,12 @@ class TestOnDirectorySentinel:
             from kamp_daemon.pipeline import _pipeline_worker
 
             _pipeline_worker(
-                tmp_path / "album.zip", _make_config(tmp_path), stage_q, log_q, result_q
+                tmp_path / "album.zip",
+                _make_config(tmp_path),
+                None,  # no broker endpoint (KAMP-861)
+                stage_q,
+                log_q,
+                result_q,
             )
 
         sentinel_msgs = [m for m in list(stage_q.queue) if m.startswith(_DIR_SENTINEL)]

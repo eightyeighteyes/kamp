@@ -232,38 +232,63 @@ def _patch_playback(module: ModuleType) -> None:
     setattr(engine, "_spawn_mpv", _spawn_mpv)
 
 
+def _mb_host() -> str:
+    return os.environ.get("KAMP_HARNESS_MB_HOST", "")
+
+
+def _patch_musicbrainz(module: ModuleType) -> None:
+    """Point musicbrainzngs at the harness's loopback cache (KAMP-861).
+
+    ``KAMP_HARNESS_MB_HOST`` (``127.0.0.1:<port>``) reaches the daemon, its
+    pipeline workers and the MusicBrainz broker alike; the product has no
+    test hook for this. Its rate limiter is left on.
+    """
+    host = _mb_host()
+    set_hostname = getattr(module, "set_hostname", None)
+    if host and set_hostname is not None:
+        set_hostname(host, use_https=False)
+
+
 class _PatchingLoader(importlib.abc.Loader):
     """Runs the real loader, then patches the module it produced."""
 
-    def __init__(self, inner: importlib.abc.Loader) -> None:
+    def __init__(
+        self,
+        inner: importlib.abc.Loader,
+        patch: Callable[[ModuleType], None] = _patch_playback,
+    ) -> None:
         self._inner = inner
+        self._patch = patch
 
     def create_module(self, spec: importlib.machinery.ModuleSpec) -> Any:
         return self._inner.create_module(spec)
 
     def exec_module(self, module: ModuleType) -> None:
         self._inner.exec_module(module)
-        _patch_playback(module)
+        self._patch(module)
 
     def __getattr__(self, name: str) -> Any:
         # get_source, get_resource_reader, ...: whatever the real loader has.
         return getattr(self._inner, name)
 
 
-class _PlaybackHook(importlib.abc.MetaPathFinder):
-    """Intercepts the import of kamp_core.playback, wherever it comes from.
+class _ImportHook(importlib.abc.MetaPathFinder):
+    """Intercepts the import of one module, wherever it comes from, and
+    patches it once loaded.
 
     A post-import hook rather than an eager import: importing kamp here would
     run before PYTHONPATH's tree-under-test is settled, and every child that
-    never plays audio would pay for it.
+    never needs the module would pay for it.
     """
 
-    TARGET = "kamp_core.playback"
+    def __init__(self, target: str, patch: Callable[[ModuleType], None]) -> None:
+        self.target = target
+        self.patch = patch
 
     def find_spec(
         self, fullname: str, path: Sequence[str] | None, target: Any = None
     ) -> importlib.machinery.ModuleSpec | None:
-        if fullname != self.TARGET:
+        if fullname != self.target:
             return None
         for finder in sys.meta_path:
             if finder is self or not hasattr(finder, "find_spec"):
@@ -271,9 +296,19 @@ class _PlaybackHook(importlib.abc.MetaPathFinder):
             spec = finder.find_spec(fullname, path, target)
             if spec is not None:
                 if spec.loader is not None:
-                    spec.loader = _PatchingLoader(spec.loader)
+                    spec.loader = _PatchingLoader(spec.loader, self.patch)
                 return spec
         return None
+
+
+def _install_musicbrainz_hooks() -> None:
+    host = _mb_host()
+    if not host:
+        return
+    sys.meta_path.insert(0, _ImportHook("musicbrainzngs", _patch_musicbrainz))
+    directory = os.environ.get("KAMP_HARNESS_MARKER_DIR")
+    if directory:
+        _netguard.record_connects(int(host.rsplit(":", 1)[1]), Path(directory))
 
 
 def _write_marker(guards: list[str]) -> None:
@@ -304,8 +339,12 @@ def activate() -> None:
         _block_keychain_modules()
         _install_keyring()
         _install_network_guard()
-        sys.meta_path.insert(0, _PlaybackHook())
-        _write_marker(["state_dir", "keychain", "keyring", "network", "playback"])
+        sys.meta_path.insert(0, _ImportHook("kamp_core.playback", _patch_playback))
+        _install_musicbrainz_hooks()
+        guards = ["state_dir", "keychain", "keyring", "network", "playback"]
+        if _mb_host():
+            guards.append("musicbrainz_host")
+        _write_marker(guards)
     except BaseException as exc:  # noqa: BLE001 - fail closed on anything
         _fatal(f"guard failed to install: {type(exc).__name__}: {exc}")
 

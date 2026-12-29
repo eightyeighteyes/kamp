@@ -13,17 +13,13 @@ from __future__ import annotations
 import argparse
 from typing import IO, TYPE_CHECKING, Any
 import asyncio
-import importlib.metadata
 import logging
 import os
 import platform
 import shutil
 import signal
 import sys
-import tomllib
 from pathlib import Path
-
-import musicbrainzngs
 
 if TYPE_CHECKING:
     import logging.handlers
@@ -41,6 +37,7 @@ from .config import (
     write_secret_file,
 )
 from .daemon_core import DaemonCore, _PID_PATH
+from .mb_identity import apply_user_agent, kamp_version
 
 # Stable Homebrew binary locations (Apple Silicon, then Intel). Checked in order
 # before falling back to PATH, to avoid pyenv shims shadowing the Homebrew install.
@@ -57,26 +54,9 @@ _WIN_MPV_PATHS = [
     r"C:\Program Files\mpv\mpv.exe",
 ]
 
-# pyproject.toml lives one level above the package directory and is the canonical
-# version source kept up to date by release-please.  Prefer it over
-# importlib.metadata, which reads the *installed* package and can return a stale
-# version when running directly from a source checkout alongside an older install.
-_PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
-
-
-def _get_version() -> str:
-    if _PYPROJECT.exists():
-        with open(_PYPROJECT, "rb") as f:
-            data = tomllib.load(f)
-        # pyproject.toml uses [tool.poetry], not the PEP 621 [project] table
-        version = data.get("tool", {}).get("poetry", {}).get("version") or data.get(
-            "project", {}
-        ).get("version")
-        return str(version or "unknown") + "-dev"
-    try:
-        return importlib.metadata.version("kamp")
-    except importlib.metadata.PackageNotFoundError:
-        return "unknown"
+# KAMP-861: one version source for the banner, --version and the MusicBrainz
+# user agent (see mb_identity.kamp_version for the precedence).
+_get_version = kamp_version
 
 
 def main() -> None:
@@ -323,14 +303,9 @@ def main() -> None:
     # Close the init DB; each long-running command opens its own connection.
     _init_db.close()
 
-    # app_name, app_version, and contact are not user-configurable — hardcoded
-    # here so the User-Agent we send to MusicBrainz always accurately identifies
-    # the software and provides a stable contact address.
-    musicbrainzngs.set_useragent(
-        "kamp",
-        _get_version(),
-        "tedd.e.terry+kamp@gmail.com",
-    )
+    # Not user-configurable: kamp_daemon/mb_identity.py is the one source
+    # every MusicBrainz client in Kamp uses (KAMP-861).
+    apply_user_agent()
 
     if command == "server":
         library_override = getattr(args, "library", None)
@@ -1573,6 +1548,13 @@ def _cmd_daemon(
             index, Config.load(index), album_artist, album
         )
 
+    # KAMP-861: one process sends every MusicBrainz request (the picker here,
+    # the import workers through their endpoint), so the daemon stays at 1
+    # request/s. Never blocks start-up; each call falls back on its own.
+    from . import mb_broker as _mb_broker_mod
+
+    _mb_broker = _mb_broker_mod.start_for_daemon()
+
     app = create_app(
         index=index,
         engine=engine,
@@ -2218,6 +2200,8 @@ def _cmd_daemon(
     finally:
         if _diag_sampler is not None:
             _diag_sampler.stop()
+        if _mb_broker is not None:
+            _mb_broker.stop()
         preview_player.shutdown()
         engine.shutdown()
     # Flush any accumulated artist play time before closing the DB.

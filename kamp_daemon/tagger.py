@@ -194,10 +194,6 @@ def read_release_mbids(path: Path) -> tuple[str, str]:
     return "", ""
 
 
-def configure_musicbrainz(app_name: str, app_version: str, contact: str) -> None:
-    musicbrainzngs.set_useragent(app_name, app_version, contact)
-
-
 def read_track_metadata_from_file(path: Path) -> TrackMetadata:
     """Read basic track metadata from an audio file into a TrackMetadata object.
 
@@ -1023,15 +1019,24 @@ def _lookup_release_by_recordings(audio_files: list[Path]) -> ReleaseInfo:
 
 @dataclass(frozen=True)
 class ReleaseChoice:
-    """The release tier 1 or 2 chose, and tier 1's ranking (KAMP-76).
+    """The release a lookup chose, and its ranking (KAMP-76, KAMP-861).
 
     *ranking* is every hydrated candidate, best first, with its component
-    scores, the margin and the close-runner-up flag; None when tier 2 (the
-    album search) chose, which ranks nothing.
+    scores, the margin and the close-runner-up flag. Since KAMP-861 every
+    lookup path ranks; None remains only for callers that build a choice
+    without one.
+
+    *source* names the path: ``"recordings"`` (tier 1's per-track
+    searches), ``"album_search"`` (tier 2, always one candidate, margin
+    None) or ``"mbid"`` (:func:`rank_by_mbid`). A single-candidate path has
+    no runner-up to compare, so a consumer may want to treat it apart.
+    *best_raw* is the winner's hydrated release dict.
     """
 
     release: ReleaseInfo
     ranking: ReleaseRanking | None = None
+    source: str = ""
+    best_raw: dict[str, Any] | None = None
 
 
 def _as_observed(track: tuple[str, str, str] | ObservedTrack) -> ObservedTrack:
@@ -1128,21 +1133,7 @@ def choose_release(
 
     raws = _hydrate(_tier_one_candidates(observed))
     if raws:
-        ranking = rank_releases(observed, raws)
-        best = ranking.best
-        margin = ranking.margin
-        # Read by the tag-compare harness's child (score histogram); keep
-        # the wording or update scripts/harness/tagcompare/child.py with it.
-        logger.info(
-            "Release scoring: chose %s score=%.3f margin=%s candidates=%d%s",
-            best.mbid,
-            best.score,
-            "none" if margin is None else f"{margin:.3f}",
-            len(ranking.ranked),
-            " close-runner-up" if ranking.close_runner_up else "",
-        )
-        winner = next(r for r in raws if r.get("id") == best.mbid)
-        return ReleaseChoice(_parse_release(winner), ranking)
+        return _ranked_choice(observed, raws, "recordings")
 
     # Tier 2: album-level artist + album search using first track's data
     first = observed[0]
@@ -1152,7 +1143,39 @@ def choose_release(
         first.artist,
         first.album,
     )
-    return ReleaseChoice(_search_release(first.artist, first.album))
+    _release, raw = _search_release_with_raw(first.artist, first.album)
+    # KAMP-861: scored as a single candidate, so the evidence decision sees
+    # a real ranking (margin None) instead of "unranked", which it always
+    # held. The search and its one lookup are unchanged; scoring is local.
+    return _ranked_choice(observed, [raw], "album_search")
+
+
+def _ranked_choice(
+    observed: list[ObservedTrack], raws: list[dict[str, Any]], source: str
+) -> ReleaseChoice:
+    """Rank *raws* against *observed*, log the choice, and return it.
+
+    ``rank_releases`` is read from the module global, so the tag-compare
+    evidence child's spy on it fires on every path.
+    """
+    ranking = rank_releases(observed, raws)
+    best = ranking.best
+    margin = ranking.margin
+    # Read by the tag-compare harness's child (score histogram); keep the
+    # wording or update scripts/harness/tagcompare/child.py with it. The
+    # path suffix goes last, after " close-runner-up", so that regex (which
+    # is unanchored at the end) still reads the flag; tier 1 has none.
+    logger.info(
+        "Release scoring: chose %s score=%.3f margin=%s candidates=%d%s%s",
+        best.mbid,
+        best.score,
+        "none" if margin is None else f"{margin:.3f}",
+        len(ranking.ranked),
+        " close-runner-up" if ranking.close_runner_up else "",
+        "" if source == "recordings" else f" via={source}",
+    )
+    winner = next(r for r in raws if r.get("id") == best.mbid)
+    return ReleaseChoice(_parse_release(winner), ranking, source, winner)
 
 
 def lookup_release_from_tracks(
@@ -1173,6 +1196,47 @@ def lookup_release_from_tracks(
         TaggingError: If no release can be found.
     """
     return choose_release(tracks).release
+
+
+def rank_by_mbid(
+    tracks: Sequence[tuple[str, str, str] | ObservedTrack],
+    mbids: Sequence[str],
+) -> ReleaseChoice:
+    """Rank the releases the files claim by MBID (KAMP-861).
+
+    Looks up each distinct MBID in first-seen order, at most
+    _MAX_MB_CANDIDATES (one request each, no searches), and ranks what
+    hydrates against *tracks*. A 404 or an unparseable release is skipped
+    (via :func:`_hydrate`); a 400/401 or a request that fails after retries
+    propagates as TaggingError. A merged MBID comes back as its target, so
+    candidates are de-duplicated by the returned id.
+
+    What it proves: files tagged from the release they claim agree with it
+    on album, artist and titles by construction, so only lengths and
+    per-medium track counts are independent evidence. It catches a claim
+    the files contradict, not a wrong claim the tags were copied from.
+
+    Not called by the pipeline yet. KAMP-862 wires it into the all-tagged
+    branch and must call it as ``tagger.rank_by_mbid`` (so the evidence
+    harness's spy fires), read the observed tracks before the local repair,
+    and bound its latency.
+
+    Raises TaggingError (exactly, never ReleaseNotFoundError) when no MBID
+    resolves.
+    """
+    observed = [_as_observed(t) for t in tracks]
+    distinct = list(dict.fromkeys(m for m in mbids if m))[:_MAX_MB_CANDIDATES]
+    raws: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in _hydrate(distinct):
+        rid = str(raw.get("id", ""))
+        if rid in seen:
+            continue
+        seen.add(rid)
+        raws.append(raw)
+    if not raws:
+        raise TaggingError("none of the files' release MBIDs resolved")
+    return _ranked_choice(observed, raws, "mbid")
 
 
 _MAX_MB_CANDIDATES = 5
@@ -1227,13 +1291,49 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
 _NOT_RETRIED = frozenset({400, 401})
 
 
+#: How one ``_mb_call`` attempt reaches MusicBrainz: ``(fn, args, kwargs)``
+#: to the response. KAMP-861: a daemon installs the broker client
+#: (``mb_broker.BrokerTransport``) so every process shares one limiter.
+MbTransport = Callable[[Callable[..., Any], tuple[Any, ...], dict[str, Any]], Any]
+
+
+def _in_process(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    return fn(*args, **kwargs)
+
+
+_transport: MbTransport = _in_process
+
+
+def set_mb_transport(transport: MbTransport | None) -> MbTransport:
+    """Install *transport* for this process (None: in process); returns the
+    previous one so a worker can restore it in ``finally``."""
+    global _transport
+    previous = _transport
+    _transport = transport or _in_process
+    return previous
+
+
+def get_mb_transport() -> MbTransport:
+    return _transport
+
+
 def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call a musicbrainzngs function, retrying on transient errors with exponential backoff."""
+    """Call a musicbrainzngs function, retrying on transient errors with exponential backoff.
+
+    Each attempt goes through the process's transport (in process unless a
+    daemon installed the broker client, KAMP-861); the retry rules below
+    apply to whatever it raises. The broker client sends only real
+    allowlisted musicbrainzngs functions, so a spy that wraps *fn* in a
+    closure (the tag-compare evidence child does) works only in process;
+    a spy on the broker path must wrap the transport instead.
+    """
     delay = 1.0
     max_retries = 3
     for attempt in range(max_retries + 1):
         try:
-            return fn(*args, **kwargs)
+            return _transport(fn, args, kwargs)
         except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
             # A 404 is deterministic — retrying only burns the backoff delay.
             cause = getattr(exc, "cause", None)
@@ -1267,9 +1367,18 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 def _search_release(artist: str, album: str) -> ReleaseInfo:
     """Return the single best-matching release (see _first_usable_release)."""
-    release = _first_usable_release(artist, album)
-    if release is not None:
-        return release
+    return _search_release_with_raw(artist, album)[0]
+
+
+def _search_release_with_raw(
+    artist: str, album: str
+) -> tuple[ReleaseInfo, dict[str, Any]]:
+    """The best-matching release and its hydrated dict, which tier 2's
+    ranking scores (KAMP-861). Raises a plain TaggingError when no
+    candidate hydrates and parses."""
+    found = _first_usable_release(artist, album)
+    if found is not None:
+        return found
     raise TaggingError(
         f"No parseable MusicBrainz release for artist={artist!r} album={album!r}"
     )
@@ -1322,7 +1431,9 @@ def _search_release_candidates_raw(
     return sorted(raw_releases, key=_sort_key)
 
 
-def _first_usable_release(artist: str, album: str) -> ReleaseInfo | None:
+def _first_usable_release(
+    artist: str, album: str
+) -> tuple[ReleaseInfo, dict[str, Any]] | None:
     """The first search result, best first, that hydrates and parses; None
     if none does.
 
@@ -1334,20 +1445,31 @@ def _first_usable_release(artist: str, album: str) -> ReleaseInfo | None:
     search keeps its limit, so its request (and cache key) is unchanged.
     A failure on a later candidate it no longer fetches (a 404, a missing
     id, a request that fails after retries) used to escape and quarantine
-    the album; now the album is tagged with the earlier release. A failure
-    on a candidate it does fetch still raises, as before.
+    the album; now the album is tagged with the earlier release.
+
+    KAMP-861: a 404 on a fetched candidate is skipped like an unparseable
+    one. The search index can list a release that has since been deleted
+    or merged, and that used to quarantine the album. Each 404 costs
+    exactly one lookup; every other failure (400, 401, retries exhausted)
+    still raises at once. When every candidate 404s the caller raises a
+    plain TaggingError, never ReleaseNotFoundError.
     """
     sorted_raw = _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES)
     for candidate in sorted_raw:
         candidate_mbid: str = candidate["id"]
         logger.debug("Fetching full release details for %s", candidate_mbid)
-        detail = _mb_call(
-            musicbrainzngs.get_release_by_id,
-            candidate_mbid,
-            includes=_BASE_INCLUDES,
-        )
         try:
-            return _parse_release(detail["release"])
+            detail = _mb_call(
+                musicbrainzngs.get_release_by_id,
+                candidate_mbid,
+                includes=_BASE_INCLUDES,
+            )
+        except ReleaseNotFoundError:
+            logger.debug("Search result %s not found; skipped", candidate_mbid)
+            continue
+        try:
+            raw: dict[str, Any] = detail["release"]
+            return _parse_release(raw), raw
         except (ValueError, KeyError) as exc:
             # Skip a release whose metadata cannot be parsed.
             logger.debug("Skipping release %s: %s", candidate_mbid, exc)

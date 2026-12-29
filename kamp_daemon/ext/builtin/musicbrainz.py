@@ -23,6 +23,7 @@ from kamp_daemon.ext.types import TrackMetadata
 if TYPE_CHECKING:
     # Only imported for type-checking; at runtime we use lazy imports inside
     # methods so the extension probe does not fire on musicbrainzngs side-effects.
+    from kamp_core.release_scoring import ObservedTrack
     from kamp_daemon.tagger import ReleaseInfo, TrackInfo
 
 logger = logging.getLogger(__name__)
@@ -68,30 +69,37 @@ class KampMusicBrainzTagger(BaseTagger):
             failure (propagated to host).
         """
         # Lazy imports: probe runs at module import time; keep module-level clean.
-        from kamp_core.release_scoring import ObservedTrack
         from kamp_daemon.tagger import lookup_release_from_tracks
-
-        # Only artist, title and album go into the queries (unchanged by
-        # KAMP-76). The rest is evidence: KAMP-76 scores each candidate
-        # release against the files' numbers, discs and lengths.
-        observed = [
-            ObservedTrack(
-                title=t.title,
-                artist=t.artist,
-                album=t.album,
-                album_artist=t.album_artist,
-                track_number=t.track_number,
-                disc_number=t.disc_number,
-                duration=t.duration,
-            )
-            for t in tracks
-        ]
 
         # Let TaggingError propagate — the host (pipeline_impl.py) is responsible
         # for deciding whether to quarantine on lookup failure.
-        release = lookup_release_from_tracks(observed)
+        release = lookup_release_from_tracks(observed_tracks(tracks))
         matches = match_release_tracks(tracks, release, copy_keys)
         return [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
+
+
+def observed_tracks(tracks: Sequence[TrackMetadata]) -> list["ObservedTrack"]:
+    """The lookup's view of *tracks*.
+
+    Only artist, title and album go into the queries (unchanged by
+    KAMP-76). The rest is evidence: KAMP-76 scores each candidate release
+    against the files' numbers, discs and lengths. Shared with the
+    tag-compare evidence child's direct ``rank_by_mbid`` calls (KAMP-861).
+    """
+    from kamp_core.release_scoring import ObservedTrack
+
+    return [
+        ObservedTrack(
+            title=t.title,
+            artist=t.artist,
+            album=t.album,
+            album_artist=t.album_artist,
+            track_number=t.track_number,
+            disc_number=t.disc_number,
+            duration=t.duration,
+        )
+        for t in tracks
+    ]
 
 
 def match_release_tracks(

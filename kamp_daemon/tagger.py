@@ -1291,13 +1291,49 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
 _NOT_RETRIED = frozenset({400, 401})
 
 
+#: How one ``_mb_call`` attempt reaches MusicBrainz: ``(fn, args, kwargs)``
+#: to the response. KAMP-861: a daemon installs the broker client
+#: (``mb_broker.BrokerTransport``) so every process shares one limiter.
+MbTransport = Callable[[Callable[..., Any], tuple[Any, ...], dict[str, Any]], Any]
+
+
+def _in_process(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    return fn(*args, **kwargs)
+
+
+_transport: MbTransport = _in_process
+
+
+def set_mb_transport(transport: MbTransport | None) -> MbTransport:
+    """Install *transport* for this process (None: in process); returns the
+    previous one so a worker can restore it in ``finally``."""
+    global _transport
+    previous = _transport
+    _transport = transport or _in_process
+    return previous
+
+
+def get_mb_transport() -> MbTransport:
+    return _transport
+
+
 def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call a musicbrainzngs function, retrying on transient errors with exponential backoff."""
+    """Call a musicbrainzngs function, retrying on transient errors with exponential backoff.
+
+    Each attempt goes through the process's transport (in process unless a
+    daemon installed the broker client, KAMP-861); the retry rules below
+    apply to whatever it raises. The broker client sends only real
+    allowlisted musicbrainzngs functions, so a spy that wraps *fn* in a
+    closure (the tag-compare evidence child does) works only in process;
+    a spy on the broker path must wrap the transport instead.
+    """
     delay = 1.0
     max_retries = 3
     for attempt in range(max_retries + 1):
         try:
-            return fn(*args, **kwargs)
+            return _transport(fn, args, kwargs)
         except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
             # A 404 is deterministic — retrying only burns the backoff delay.
             cause = getattr(exc, "cause", None)

@@ -15,9 +15,12 @@ import multiprocessing
 import queue
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import Config
+
+if TYPE_CHECKING:
+    from .mb_broker import BrokerEndpoint
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,19 @@ _NOTIFY_SENTINEL = "__notify__:"
 # so the parent can route the stage to the right album card. The old bare stage
 # string is still accepted by _handle_stage_msg for defensiveness.
 _STAGE_SENTINEL = "__stage__:"
+
+# KAMP-861: the MusicBrainz broker's endpoint, set once by the daemon
+# (mb_broker.start_for_daemon) and passed to every pipeline worker as a
+# spawn argument. A module global rather than a DaemonCore/watcher argument:
+# the watcher calls run_in_subprocess from several places, and this keeps
+# the endpoint (which carries the broker's key) out of the environment.
+# None (CLI paths with no daemon) keeps the workers' in-process client.
+_mb_endpoint: "BrokerEndpoint | None" = None
+
+
+def set_mb_endpoint(endpoint: "BrokerEndpoint | None") -> None:
+    global _mb_endpoint
+    _mb_endpoint = endpoint
 
 
 def _pipeline_worker(

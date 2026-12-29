@@ -1,0 +1,870 @@
+"""The MusicBrainz broker's server and client, in process (KAMP-861).
+
+``serve()`` runs on a thread here, against a loopback MusicBrainz
+stand-in that records every request's path, User-Agent and start time, so
+each test asserts exactly what reached "upstream". Only the spawn wrapper
+(``_broker_main``) is left to tests/test_mb_broker_spawn.py.
+
+Nothing here reaches musicbrainz.org: musicbrainzngs is pointed at the
+stand-in for the test and restored afterwards.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import inspect
+import logging
+import multiprocessing.connection
+import os
+import pickle
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from unittest.mock import patch
+from urllib.parse import unquote_plus
+
+import musicbrainzngs
+import pytest
+
+from kamp_daemon import mb_broker, tagger
+from kamp_daemon.mb_broker import (
+    BrokerConfig,
+    BrokerEndpoint,
+    BrokerListener,
+    BrokerTransport,
+    Priority,
+)
+from scripts.harness.tagcompare.standin import Catalogue, StandInMusicBrainz
+from tests.test_release_choice import ALBUM, ARTIST, TITLES, _mbid, _release
+
+mbz: Any = musicbrainzngs.musicbrainz
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="AF_UNIX socket files (KAMP-281 for Windows ACLs)"
+)
+
+_RECORDING_XML = (
+    b'<?xml version="1.0" encoding="UTF-8"?>'
+    b'<metadata xmlns="http://musicbrainz.org/ns/mmd-2.0#">'
+    b'<recording id="00000000-0000-4000-8000-000000007001"><title>Alpha</title>'
+    b"</recording></metadata>"
+)
+
+
+class StandIn:
+    """A loopback MusicBrainz answering from a catalogue.
+
+    ``log`` has ``(path, user_agent, start_time)`` for every request.
+    ``gate`` holds any request whose decoded path contains ``gate_word``
+    until it is set; ``slow_word`` requests sleep ``slow_s`` first.
+    """
+
+    def __init__(self, catalogue: Catalogue) -> None:
+        self.answers = StandInMusicBrainz(catalogue)  # its respond() only
+        self.log: list[tuple[str, str, float]] = []
+        self.gate = threading.Event()
+        self.gate_word = ""
+        self.slow_word = ""
+        self.slow_s = 0.0
+        self._lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server API
+                path = unquote_plus(self.path)
+                with outer._lock:
+                    outer.log.append(
+                        (path, self.headers.get("User-Agent", ""), time.time())
+                    )
+                if outer.gate_word and outer.gate_word in path:
+                    outer.gate.wait(30)
+                if outer.slow_word and outer.slow_word in path:
+                    time.sleep(outer.slow_s)
+                if re.fullmatch(r"/ws/2/recording/[0-9a-f-]{36}.*", path):
+                    status, body = 200, _RECORDING_XML
+                else:
+                    status, body, _ = outer.answers.respond(self.path)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass  # the client timed out and left; nothing to answer
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        ).start()
+
+    @property
+    def host(self) -> str:
+        return f"127.0.0.1:{self.server.server_address[1]}"
+
+    def paths(self) -> list[str]:
+        with self._lock:
+            return [p for p, _, _ in self.log]
+
+    def close(self) -> None:
+        self.gate.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def standin() -> Iterator[StandIn]:
+    s = StandIn(Catalogue.of([_release(n, "CD") for n in range(1, 4)]))
+    yield s
+    s.close()
+
+
+@pytest.fixture(autouse=True)
+def _clean_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    mb_broker._health.reset()
+    monkeypatch.setattr(mbz, "_useragent", "kamp-test/0 ( broker unit test )")
+    monkeypatch.setattr(mbz, "_client", "kamp-test-0")
+    before = tagger.get_mb_transport()
+    yield
+    tagger.set_mb_transport(before)
+    mb_broker._health.reset()
+
+
+def fast(standin: StandIn, **kw: Any) -> BrokerConfig:
+    """Production config pointed at the stand-in, without the waits."""
+    base: dict[str, Any] = dict(
+        hostname=standin.host,
+        use_https=False,
+        rate_limit=False,
+        retry_delay_s=0.0,
+        handshake_timeout_s=2.0,
+    )
+    base.update(kw)
+    return BrokerConfig(**base)
+
+
+@contextlib.contextmanager
+def broker(config: BrokerConfig) -> Iterator[BrokerEndpoint]:
+    """An in-thread broker on a fresh endpoint; musicbrainzngs (shared by
+    the broker's executor and any in-process fallback) points at *config*."""
+    undo = mb_broker.apply_config(config)
+    endpoint = BrokerEndpoint.create()
+    listener = BrokerListener(endpoint)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=mb_broker.serve, args=(listener, stop, config), daemon=True
+    )
+    thread.start()
+    try:
+        yield endpoint
+    finally:
+        stop.set()
+        listener.wake()
+        thread.join(timeout=5)
+        listener.close()
+        undo()
+        if endpoint.directory:
+            shutil.rmtree(endpoint.directory, ignore_errors=True)
+
+
+def _wait(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+def _seqs(caplog: pytest.LogCaptureFixture, verb: str) -> list[int]:
+    out = []
+    for m in list(caplog.messages):
+        hit = re.match(rf"mb-broker: {verb} seq=(\d+)", m)
+        if hit:
+            out.append(int(hit.group(1)))
+    return out
+
+
+def _fallback_warnings(caplog: pytest.LogCaptureFixture) -> int:
+    return sum("broker unreachable" in m for m in list(caplog.messages))
+
+
+def _get(mbid: str) -> tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]:
+    return (
+        musicbrainzngs.get_release_by_id,
+        (mbid,),
+        {"includes": tagger._BASE_INCLUDES},
+    )
+
+
+@pytest.fixture
+def debug_logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.DEBUG, logger="kamp_daemon.mb_broker")
+    return caplog
+
+
+# ------------------------------------------------------------------ round trip
+
+
+class TestRoundTrip:
+    def test_every_allowed_function_answers_as_in_process(
+        self, standin: StandIn
+    ) -> None:
+        calls: list[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = [
+            (
+                musicbrainzngs.search_recordings,
+                (),
+                {
+                    "recording": TITLES[0],
+                    "artist": ARTIST,
+                    "release": ALBUM,
+                    "limit": 3,
+                },
+            ),
+            (
+                musicbrainzngs.search_releases,
+                (),
+                {"artist": ARTIST, "release": ALBUM, "limit": 5},
+            ),
+            _get(_mbid(1)),
+            (musicbrainzngs.get_recording_by_id, (_mbid(7001),), {"includes": []}),
+        ]
+        assert {fn.__name__ for fn, _, _ in calls} == mb_broker.ALLOWED
+        with broker(fast(standin)) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH, fast(standin))
+            for fn, args, kwargs in calls:
+                assert transport(fn, args, kwargs) == fn(*args, **kwargs)
+
+    def test_the_broker_sends_the_agent_its_process_set(self, standin: StandIn) -> None:
+        with broker(fast(standin)) as ep:
+            BrokerTransport(ep, Priority.BATCH)(*_get(_mbid(1)))
+        assert [ua for _, ua, _ in standin.log] == [mbz._useragent]
+
+
+# ------------------------------------------------------------------ refusals
+
+
+class TestRefusals:
+    def test_the_client_sends_only_real_allowlisted_functions(
+        self, standin: StandIn
+    ) -> None:
+        with broker(fast(standin)) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH)
+            with pytest.raises(ValueError):
+                transport(musicbrainzngs.browse_releases, (), {"artist": "x"})
+
+            def closure(*a: Any, **k: Any) -> Any:  # what a spy would send
+                return musicbrainzngs.get_release_by_id(*a, **k)
+
+            closure.__name__ = "get_release_by_id"
+            with pytest.raises(ValueError):
+                transport(closure, (_mbid(1),), {})
+        assert standin.log == []
+
+    def test_the_server_never_calls_a_name_outside_the_allowlist(
+        self, standin: StandIn
+    ) -> None:
+        with broker(fast(standin)) as ep:
+            conn = mb_broker.connect(ep)
+            conn.send(("call", 1, "browse_releases", (), {}, time.time() + 300))
+            assert conn.poll(5)
+            assert conn.recv() == ("refused", "browse_releases")
+            conn.close()
+        assert standin.log == []
+
+
+# ------------------------------------------------------------------ handshake
+
+
+class TestHandshake:
+    def test_a_wrong_key_is_refused_before_any_pickle_is_read(
+        self, standin: StandIn
+    ) -> None:
+        recv = multiprocessing.connection._ConnectionBase.recv
+        reads: list[Any] = []
+
+        def spy(self: Any) -> Any:
+            reads.append(self)
+            return recv(self)
+
+        with broker(fast(standin)) as ep:
+            wrong = dataclasses.replace(ep, authkey=b"\x00" * 32)
+            with patch.object(multiprocessing.connection._ConnectionBase, "recv", spy):
+                with pytest.raises((EOFError, mb_broker.HandshakeError, OSError)):
+                    mb_broker.connect(wrong, timeout=2)
+                time.sleep(0.3)  # give the server's handler time to (not) read
+        assert reads == []
+        assert standin.log == []
+
+    def test_bad_peers_do_not_stop_the_next_good_client(self, standin: StandIn) -> None:
+        # Blocker 2: multiprocessing's handshake runs inside accept(), so one
+        # silent peer used to wedge every caller.
+        with broker(fast(standin, handshake_timeout_s=10.0)) as ep:
+            silent = mb_broker._raw_connect(ep, 2)
+            dropper = mb_broker._raw_connect(ep, 2)
+            assert dropper.poll(2)
+            dropper.recv_bytes(256)  # the challenge, then hang up mid-handshake
+            dropper.close()
+            with pytest.raises((EOFError, mb_broker.HandshakeError, OSError)):
+                mb_broker.connect(dataclasses.replace(ep, authkey=b"x" * 32), 2)
+            started = time.monotonic()
+            result = BrokerTransport(ep, Priority.BATCH)(*_get(_mbid(1)))
+            assert time.monotonic() - started < 1.0
+            assert result["release"]["id"] == _mbid(1)
+            silent.close()
+
+    def test_the_default_handshake_timeout_is_five_seconds(self) -> None:
+        assert BrokerConfig().handshake_timeout_s == 5.0
+
+    def test_a_silent_listener_times_the_client_out_and_it_falls_back(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = fast(standin, handshake_timeout_s=0.3)
+        undo = mb_broker.apply_config(config)
+        endpoint = BrokerEndpoint.create()
+        listener = BrokerListener(endpoint)
+        held: list[Any] = []
+        stop = threading.Event()
+
+        def accept_and_say_nothing() -> None:
+            while not stop.is_set():
+                conn = listener.accept()
+                if conn is not None:
+                    held.append(conn)
+
+        thread = threading.Thread(target=accept_and_say_nothing, daemon=True)
+        thread.start()
+        try:
+            started = time.monotonic()
+            result = BrokerTransport(endpoint, Priority.BATCH, config)(*_get(_mbid(1)))
+            assert time.monotonic() - started < 3.0
+            assert result["release"]["id"] == _mbid(1)
+            assert _fallback_warnings(caplog) == 1
+            assert "TimeoutError" in caplog.text
+        finally:
+            stop.set()
+            listener.wake()
+            thread.join(5)
+            listener.close()
+            undo()
+            shutil.rmtree(endpoint.directory, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ errors
+
+
+class TestErrorsKeepTheirMeaning:
+    def test_a_404_is_release_not_found(self, standin: StandIn) -> None:
+        with broker(fast(standin)) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
+            with pytest.raises(tagger.ReleaseNotFoundError) as raised:
+                tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(99))
+        assert type(raised.value) is tagger.ReleaseNotFoundError
+        assert len(standin.log) == 1
+
+    def test_a_400_is_one_request_and_a_tagging_error(self, standin: StandIn) -> None:
+        standin.answers.force_status = {"/ws/2/release/": 400}
+        with broker(fast(standin)) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
+            with pytest.raises(tagger.TaggingError) as raised:
+                tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
+        assert type(raised.value) is tagger.TaggingError
+        assert "HTTP 400" in str(raised.value)
+        assert len(standin.log) == 1
+
+    def test_a_persistent_503_still_costs_exactly_32_requests(
+        self, standin: StandIn
+    ) -> None:
+        # KAMP-856's ceiling (4 _mb_call attempts x 8 musicbrainzngs tries)
+        # holds through the broker; nothing is duplicated or added.
+        standin.answers.force_status = {"/ws/2/release/": 503}
+        with broker(fast(standin)) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
+            with patch("kamp_daemon.tagger.time.sleep"):
+                with pytest.raises(tagger.TaggingError, match="after 3 retries"):
+                    tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
+        assert len(standin.log) == 32
+
+    def test_a_non_musicbrainz_error_comes_back_as_an_error(
+        self, standin: StandIn
+    ) -> None:
+        with broker(fast(standin)) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH)
+            # musicbrainzngs validates includes before any request.
+            with pytest.raises(musicbrainzngs.UsageError):
+                transport(
+                    musicbrainzngs.get_release_by_id, (_mbid(1),), {"includes": ["x"]}
+                )
+        assert standin.log == []
+
+
+# ------------------------------------------------------------------ deadline
+
+
+class TestDeadline:
+    def test_call_budget_matches_the_formula(self) -> None:
+        assert BrokerConfig().call_budget_s == 8 * 20 + 2.0 * 8 * 7 / 2 + 1 == 217
+        assert BrokerConfig(inner_retries=1, socket_timeout_s=5).call_budget_s == 6
+
+    def test_a_request_that_could_overrun_its_deadline_is_never_sent(
+        self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
+    ) -> None:
+        server = fast(standin, inner_retries=1, socket_timeout_s=5.0)
+        impatient = dataclasses.replace(server, queue_allowance_s=0.3)
+        standin.gate_word = _mbid(1)
+        with broker(server) as ep:
+            first = threading.Thread(
+                target=BrokerTransport(ep, Priority.BATCH, server), args=_get(_mbid(1))
+            )
+            first.start()
+            _wait(lambda: len(standin.log) == 1)
+            errors: list[BaseException] = []
+
+            def late() -> None:
+                try:
+                    BrokerTransport(ep, Priority.BATCH, impatient)(*_get(_mbid(2)))
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    errors.append(exc)
+
+            second = threading.Thread(target=late)
+            second.start()
+            _wait(lambda: 2 in _seqs(debug_logs, "enqueued"))
+            time.sleep(0.6)  # past the 0.3 s it had to start in
+            standin.gate.set()
+            first.join(10)
+            second.join(10)
+        assert [type(e) for e in errors] == [musicbrainzngs.NetworkError]
+        assert "broker queue deadline" in str(errors[0])
+        assert "mb-broker: skipped seq=2 reason=expired" in debug_logs.messages
+        assert standin.paths() == [p for p in standin.paths() if _mbid(2) not in p]
+
+    def test_a_caller_that_hung_up_never_has_its_request_sent(
+        self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
+    ) -> None:
+        standin.gate_word = _mbid(1)
+        with broker(fast(standin)) as ep:
+            first = threading.Thread(
+                target=BrokerTransport(ep, Priority.BATCH), args=_get(_mbid(1))
+            )
+            first.start()
+            _wait(lambda: len(standin.log) == 1)
+            conn = mb_broker.connect(ep)
+            conn.send(
+                ("call", 1, "get_release_by_id", (_mbid(2),), {}, time.time() + 300)
+            )
+            _wait(lambda: 2 in _seqs(debug_logs, "enqueued"))
+            conn.close()
+            time.sleep(0.5)  # the handler polls every 0.2 s
+            standin.gate.set()
+            first.join(10)
+            _wait(
+                lambda: "mb-broker: skipped seq=2 reason=cancelled"
+                in debug_logs.messages
+            )
+        assert not any(_mbid(2) in p for p in standin.paths())
+
+    def test_a_slow_upstream_never_doubles_one_attempt(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The client waits deadline + grace, and the call's own timeouts end
+        # it within the budget, so the client never gives up and falls back
+        # while the broker's request is still in flight.
+        config = fast(
+            standin, inner_retries=1, socket_timeout_s=0.5, queue_allowance_s=0.5
+        )
+        standin.slow_word = _mbid(1)
+        standin.slow_s = 2.0
+        with broker(config) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH, config)
+            with pytest.raises(musicbrainzngs.NetworkError):
+                transport(*_get(_mbid(1)))
+            assert len(standin.log) == 1
+            with pytest.raises(musicbrainzngs.NetworkError):
+                transport(*_get(_mbid(1)))
+            assert len(standin.log) == 2
+        assert _fallback_warnings(caplog) == 0
+        assert "did not answer" not in caplog.text
+
+
+# ------------------------------------------------------------------ priority
+
+
+class TestPriority:
+    def test_the_picker_jumps_the_import_queue(
+        self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
+    ) -> None:
+        standin.gate_word = _mbid(1)
+        with broker(fast(standin)) as ep:
+            threads = []
+
+            def call(priority: Priority, mbid: str, seq: int) -> None:
+                t = threading.Thread(
+                    target=BrokerTransport(ep, priority), args=_get(mbid)
+                )
+                t.start()
+                threads.append(t)
+                _wait(lambda: seq in _seqs(debug_logs, "enqueued"))
+
+            call(Priority.BATCH, _mbid(1), 1)
+            _wait(lambda: len(standin.log) == 1)  # batch 1 is running
+            call(Priority.BATCH, _mbid(2), 2)
+            call(Priority.BATCH, _mbid(3), 3)
+            call(Priority.INTERACTIVE, _mbid(2), 4)
+            standin.gate.set()
+            for t in threads:
+                t.join(10)
+        assert _seqs(debug_logs, "served") == [1, 4, 2, 3]
+
+
+# ------------------------------------------------------------------ fallback
+
+
+class TestFallback:
+    def _expect_fallback(
+        self, endpoint: BrokerEndpoint, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result = BrokerTransport(endpoint, Priority.BATCH)(*_get(_mbid(1)))
+        assert result["release"]["id"] == _mbid(1)
+        assert _fallback_warnings(caplog) == 1
+
+    @posix_only
+    def test_a_refused_socket_falls_back(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        undo = mb_broker.apply_config(fast(standin))
+        ep = BrokerEndpoint.create()
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(ep.address)
+        dead.close()  # the file stays; nobody listens: ECONNREFUSED
+        try:
+            self._expect_fallback(ep, caplog)
+            assert "ConnectionRefusedError" in caplog.text
+        finally:
+            undo()
+            shutil.rmtree(ep.directory)
+
+    def test_a_missing_endpoint_falls_back(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        undo = mb_broker.apply_config(fast(standin))
+        ep = BrokerEndpoint.create()
+        try:
+            self._expect_fallback(ep, caplog)
+        finally:
+            undo()
+            if ep.directory:
+                shutil.rmtree(ep.directory)
+
+    @pytest.mark.parametrize("winerror", [231, 121])
+    def test_windows_pipe_busy_and_semaphore_timeout_fall_back(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture, winerror: int
+    ) -> None:
+        # PipeClient waits out ERROR_PIPE_BUSY for 20 s, then raises these.
+        err = OSError(f"pipe error {winerror}")
+        err.winerror = winerror  # type: ignore[attr-defined]
+        with broker(fast(standin)) as ep:
+            with patch.object(mb_broker, "_raw_connect", side_effect=err):
+                self._expect_fallback(ep, caplog)
+
+    def test_a_listener_that_hangs_up_falls_back(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        undo = mb_broker.apply_config(fast(standin))
+        ep = BrokerEndpoint.create()
+        listener = BrokerListener(ep)
+        stop = threading.Event()
+
+        def accept_and_close() -> None:
+            while not stop.is_set():
+                conn = listener.accept()
+                if conn is not None:
+                    conn.close()
+
+        thread = threading.Thread(target=accept_and_close, daemon=True)
+        thread.start()
+        try:
+            self._expect_fallback(ep, caplog)
+            assert "EOFError" in caplog.text
+        finally:
+            stop.set()
+            listener.wake()
+            thread.join(5)
+            listener.close()
+            undo()
+            shutil.rmtree(ep.directory, ignore_errors=True)
+
+    def test_an_unhealthy_broker_is_not_even_tried(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with broker(fast(standin)) as ep:
+            mb_broker._health.unhealthy_until = time.time() + 30
+            with patch.object(
+                mb_broker, "_raw_connect", side_effect=AssertionError("tried")
+            ):
+                self._expect_fallback(ep, caplog)
+        assert "marked unhealthy" in caplog.text
+
+    def test_one_warning_per_outage_and_a_success_ends_it(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="kamp_daemon.mb_broker")
+        with broker(fast(standin)) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH)
+            with patch.object(mb_broker, "_raw_connect", side_effect=OSError("down")):
+                transport(*_get(_mbid(1)))
+                transport(*_get(_mbid(2)))
+            assert _fallback_warnings(caplog) == 1
+            transport(*_get(_mbid(1)))  # reaches the broker: outage over
+            assert "broker reachable again" in caplog.text
+            with patch.object(mb_broker, "_raw_connect", side_effect=OSError("down")):
+                transport(*_get(_mbid(1)))
+            assert _fallback_warnings(caplog) == 2
+
+    def test_a_broker_that_dies_mid_call_is_a_network_error(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The request was sent, so it must not also run in process: _mb_call's
+        # next attempt reconnects or falls back.
+        with broker(fast(standin)) as ep:
+            real = mb_broker.connect
+
+            def connect_then_die(endpoint: BrokerEndpoint, timeout: float) -> Any:
+                conn = real(endpoint, timeout)
+
+                class Dying:
+                    def send(self, obj: Any) -> None:
+                        conn.send(obj)
+
+                    def poll(self, timeout: float) -> bool:
+                        return True
+
+                    def recv(self) -> Any:
+                        raise EOFError
+
+                    def close(self) -> None:
+                        conn.close()
+
+                return Dying()
+
+            with patch.object(mb_broker, "connect", connect_then_die):
+                with pytest.raises(musicbrainzngs.NetworkError, match="mid-call"):
+                    BrokerTransport(ep, Priority.BATCH)(*_get(_mbid(1)))
+        assert _fallback_warnings(caplog) == 0
+
+    def test_a_broker_that_never_answers_is_marked_unhealthy(
+        self, standin: StandIn, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config = fast(standin, inner_retries=1, socket_timeout_s=0.1)
+        with broker(config) as ep:
+            real = mb_broker.connect
+
+            def connect_silent(endpoint: BrokerEndpoint, timeout: float) -> Any:
+                conn = real(endpoint, timeout)
+
+                class Silent:
+                    def send(self, obj: Any) -> None:
+                        pass  # the broker never hears of it
+
+                    def poll(self, timeout: float) -> bool:
+                        return False
+
+                    def close(self) -> None:
+                        conn.close()
+
+                return Silent()
+
+            with patch.object(mb_broker, "connect", connect_silent):
+                with pytest.raises(musicbrainzngs.NetworkError, match="did not answer"):
+                    BrokerTransport(ep, Priority.BATCH, config)(*_get(_mbid(1)))
+        assert mb_broker._health.unhealthy_until > time.time()
+
+
+# ------------------------------------------------------------------ concurrency
+
+
+class TestConcurrency:
+    def test_sixteen_callers_at_once_are_all_served_by_the_broker(
+        self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
+    ) -> None:
+        # Review item 4: up to 4 workers plus the picker's threadpool connect
+        # at once. Runs on the Windows CI job too, where it exercises pipes.
+        results: list[Any] = []
+        with broker(fast(standin)) as ep:
+            transport = BrokerTransport(ep, Priority.BATCH)
+            threads = [
+                threading.Thread(
+                    target=lambda m=n: results.append(
+                        transport(*_get(_mbid(1 + m % 3)))
+                    )
+                )
+                for n in range(16)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        assert len(results) == 16
+        assert _fallback_warnings(debug_logs) == 0
+        assert len(_seqs(debug_logs, "served")) == 16
+        assert len(standin.log) == 16
+
+
+# ------------------------------------------------------------------ health
+
+
+class TestPing:
+    def test_a_ping_reports_the_executor_without_touching_it(
+        self, standin: StandIn
+    ) -> None:
+        standin.gate_word = _mbid(1)
+        with broker(fast(standin)) as ep:
+            assert mb_broker.ping(ep, 2) == ("pong", None, 0, None)
+            worker = threading.Thread(
+                target=BrokerTransport(ep, Priority.BATCH), args=_get(_mbid(1))
+            )
+            worker.start()
+            _wait(lambda: len(standin.log) == 1)
+            pong = mb_broker.ping(ep, 2)
+            assert pong is not None and pong[1] is not None  # busy since
+            standin.gate.set()
+            worker.join(10)
+            pong = mb_broker.ping(ep, 2)
+            assert pong is not None and pong[1] is None and pong[3] is not None
+
+    def test_no_broker_is_no_pong(self) -> None:
+        ep = BrokerEndpoint.create()
+        try:
+            assert mb_broker.ping(ep, 0.5) is None
+        finally:
+            if ep.directory:
+                shutil.rmtree(ep.directory)
+
+
+# ------------------------------------------------------------------ endpoint
+
+
+class TestEndpoint:
+    def test_it_pickles_and_never_shows_its_key(self) -> None:
+        ep = BrokerEndpoint.create()
+        try:
+            assert pickle.loads(pickle.dumps(ep)) == ep
+            assert ep.authkey.hex() not in repr(ep)
+            assert len(ep.authkey) == 32
+        finally:
+            if ep.directory:
+                shutil.rmtree(ep.directory)
+
+    @posix_only
+    def test_the_socket_path_fits_and_its_dir_is_private(self) -> None:
+        ep = BrokerEndpoint.create()
+        try:
+            assert len(ep.address.encode()) < mb_broker.MAX_SOCKET_PATH
+            assert os.stat(ep.directory).st_mode & 0o777 == 0o700
+            assert Path(ep.address).parent == Path(ep.directory)
+        finally:
+            shutil.rmtree(ep.directory)
+
+    @posix_only
+    def test_a_stale_socket_left_by_a_kill_is_replaced(self, standin: StandIn) -> None:
+        # Blocker 3: SocketListener binds without unlinking, so a restart on
+        # the same path got EADDRINUSE after a SIGKILL.
+        ep = BrokerEndpoint.create()
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(ep.address)
+        stale.close()
+        assert Path(ep.address).exists()
+        try:
+            listener = BrokerListener(ep)
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.connect(ep.address)
+            probe.close()
+            listener.close()
+        finally:
+            shutil.rmtree(ep.directory)
+
+    @posix_only
+    def test_a_file_that_is_not_a_socket_is_refused_not_removed(self) -> None:
+        ep = BrokerEndpoint.create()
+        Path(ep.address).write_text("not a socket")
+        try:
+            with pytest.raises(FileExistsError):
+                BrokerListener(ep)
+            assert Path(ep.address).read_text() == "not a socket"
+        finally:
+            shutil.rmtree(ep.directory)
+
+    @posix_only
+    def test_nothing_is_unlinked_outside_a_private_dir(self) -> None:
+        ep = BrokerEndpoint.create()
+        os.chmod(ep.directory, 0o755)
+        try:
+            with pytest.raises(PermissionError):
+                mb_broker._unlink_stale_socket(ep)
+            outside = dataclasses.replace(ep, address="/tmp/elsewhere/s")
+            with pytest.raises(ValueError):
+                mb_broker._unlink_stale_socket(outside)
+        finally:
+            shutil.rmtree(ep.directory)
+
+    def test_the_musicbrainzngs_seam_is_pinned(self) -> None:
+        # The broker wraps this private function to set its retry knobs; an
+        # upgrade that changes it must fail here, not silently in production.
+        params = inspect.signature(mbz._safe_read).parameters
+        assert list(params) == [
+            "opener",
+            "req",
+            "body",
+            "max_retries",
+            "retry_delay_delta",
+        ]
+        assert params["max_retries"].default == BrokerConfig().inner_retries
+        assert params["retry_delay_delta"].default == BrokerConfig().retry_delay_s
+
+    def test_apply_config_is_undone(self, standin: StandIn) -> None:
+        before = (mbz.hostname, mbz.https, mbz.do_rate_limit, mbz._safe_read)
+        undo = mb_broker.apply_config(fast(standin))
+        assert mbz.hostname == standin.host and mbz.do_rate_limit is False
+        undo()
+        assert (mbz.hostname, mbz.https, mbz.do_rate_limit, mbz._safe_read) == before
+
+
+@posix_only
+class TestSweep:
+    def test_only_dead_dirs_of_ours_are_removed(self) -> None:
+        root = tempfile.mkdtemp(prefix="kmbtest-", dir=mb_broker._short_tmp())
+        try:
+            live = Path(root, "kmb-live")
+            dead = Path(root, "kmb-dead")
+            empty_old = Path(root, "kmb-empty")
+            empty_new = Path(root, "kmb-fresh")
+            other = Path(root, "not-ours")
+            for d in (live, dead, empty_old, empty_new, other):
+                d.mkdir()
+            listening = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listening.bind(str(live / "s"))
+            listening.listen(1)
+            gone = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            gone.bind(str(dead / "s"))
+            gone.close()
+            old = time.time() - 3600
+            os.utime(empty_old, (old, old))
+            removed = mb_broker.sweep_stale_dirs(root)
+            listening.close()
+            assert sorted(Path(p).name for p in removed) == ["kmb-dead", "kmb-empty"]
+            assert live.exists() and empty_new.exists() and other.exists()
+        finally:
+            shutil.rmtree(root)

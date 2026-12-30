@@ -103,7 +103,7 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "            _mb_call(\n"
         "                musicbrainzngs.get_release_by_id,\n"
         "                candidate_mbid,\n"
-        "                includes=_BASE_INCLUDES,\n"
+        "                includes=_RELEASE_INCLUDES,\n"
         "            )\n"
         "            return _parse_release(raw), raw\n",
     ),

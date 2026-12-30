@@ -23,6 +23,7 @@ from kamp_core.album_tags import COMPARED_FIELDS, TrackTags
 from kamp_core.recheck import REASONS as RECHECK_REASONS
 from kamp_core.release_scoring import ObservedTrack, ReleaseRanking, rank_releases
 from kamp_core.tag_provenance import TAG_FIELDS, from_patch_field
+from kamp_daemon.tagger import _RELEASE_INCLUDES
 from scripts.harness.isolation import REPO_ROOT
 from scripts.harness.tagcompare.standin import Catalogue
 from tests.test_album_normalizer import random_album
@@ -92,7 +93,9 @@ def _raw(
         },
         "media": built,
     }
-    body = Catalogue.of([rel]).release_xml(rel["id"])
+    # The body the product's own lookup gets: since KAMP-866 its includes
+    # credit every track, which is where a proposed track artist comes from.
+    body = Catalogue.of([rel]).release_xml(rel["id"], inc=_RELEASE_INCLUDES)
     assert body is not None
     parsed: dict[str, Any] = mbxml.parse_message(body)["release"]
     return parsed

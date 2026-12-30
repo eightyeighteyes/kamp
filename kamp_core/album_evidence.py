@@ -15,7 +15,8 @@ album:
   track numbers per disc, how file names relate to the numbers, the years;
 - **MusicBrainz agreement**: the ranked candidates (KAMP-76), the margin,
   whether the files and the best release agree on track count and length,
-  and the best release's own values (so a user edit can be compared);
+  and the best release's own values (so a user edit can be compared; a
+  track's artist only from its own credit, KAMP-866);
 - a fingerprint, carried for KAMP-340 and not used yet.
 
 :func:`decide` turns it into an :class:`AlbumDecision`: auto-fix,
@@ -225,6 +226,8 @@ class ReleaseTrack:
     disc: int
     position: int
     title: str
+    #: The track's own credit; "" when the body has none (never the album
+    #: artist, KAMP-866), which ``_track_values`` then leaves unproposed.
     artist: str
     recording_mbid: str
     #: Seconds, 0.0 when MusicBrainz has no length.
@@ -287,7 +290,9 @@ def release_values(raw: Mapping[str, Any]) -> ReleaseValues:
     product's ``get_release_by_id`` asks for them).
 
     Track titles are the recording's, as ``tagger._parse_release`` writes
-    them; a track's artist falls back to the release's.
+    them. A track's artist is its own credit, or "" (no proposal) when the
+    body has none: the album artist is not a track artist (KAMP-866, the
+    writer's rule).
     """
     album_artist = str(raw.get("artist-credit-phrase") or "") or credit_phrase(
         raw.get("artist-credit", [])
@@ -310,7 +315,7 @@ def release_values(raw: Mapping[str, Any]) -> ReleaseValues:
                     disc=disc,
                     position=_int(t.get("position"), j),
                     title=str(rec.get("title") or t.get("title") or ""),
-                    artist=credit_phrase(credit) or album_artist,
+                    artist=credit_phrase(credit),
                     recording_mbid=str(rec.get("id", "")),
                     length=int(length) / 1000.0 if length else 0.0,
                 )

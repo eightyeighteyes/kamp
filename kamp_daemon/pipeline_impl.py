@@ -76,19 +76,28 @@ def _note(sources: TagSources | None, path: Path, fields: dict[str, TagSource]) 
         sources.setdefault(path, {}).update(fields)
 
 
-def _mb_asserted(track: TrackMetadata) -> dict[str, TagSource]:
+def _mb_asserted(track: TrackMetadata, hint: TrackMetadata) -> dict[str, TagSource]:
     """The fields an approved MusicBrainz overwrite writes into a file.
 
-    Mirrors ``write_tags_from_track_metadata``: the four names always, a
-    date, number or id only when MusicBrainz knows it (a 0 or "" leaves
-    the file's own value, which is then not MusicBrainz's).
+    Mirrors ``write_tags_from_track_metadata``: the names, a date, number
+    or id only when MusicBrainz knows it (a 0 or "" leaves the file's own
+    value, which is then not MusicBrainz's).
+
+    KAMP-866: ``artist`` is ``mb`` only when a credit changed the file's
+    value (*hint* is the track as dropped). ``mb`` means MusicBrainz changed
+    the value; a credit equal to the file's artist, or no credit (the file's
+    artist kept), leaves the value as the file delivered it, ``import``,
+    like KAMP-840's rule that a no-op edit records nothing. The title note
+    stays unconditional, as before: that over-claims on an unmatched track,
+    which KAMP-862 fixes by deriving the notes from the written values.
     """
     out: dict[str, TagSource] = {
         "title": "mb",
-        "artist": "mb",
         "album": "mb",
         "album_artist": "mb",
     }
+    if track.artist != hint.artist:
+        out["artist"] = "mb"
     if track.release_date:
         out["release_date"] = "mb"
     if track.track_number:
@@ -526,7 +535,8 @@ def _tag_with_musicbrainz(
             "(existing: %r / %r, MB: %r / %r) — skipping ID3 write",
             first.artist if first else "",
             first.album if first else "",
-            enriched[0].artist if enriched else "",
+            # The gate's comparand: the release artist (KAMP-866).
+            enriched[0].album_artist if enriched else "",
             enriched[0].album if enriched else "",
         )
         mbid = enriched[0].release_mbid if enriched else ""
@@ -536,11 +546,11 @@ def _tag_with_musicbrainz(
     # where neither the release nor the file knows one (an unmatched track).
     multi_disc = any(t.disc_number > 1 for t in enriched)
     fallback = 0 if multi_disc else len(audio_files)
-    for audio_file, track in zip(audio_files, enriched):
+    for audio_file, track, hint in zip(audio_files, enriched, tracks):
         write_tags_from_track_metadata(
             audio_file, track, fallback_total_tracks=fallback
         )
-        _note(sources, audio_file, _mb_asserted(track))
+        _note(sources, audio_file, _mb_asserted(track, hint))
     # Use the first enriched track to carry release-level IDs forward.
     mbid = enriched[0].release_mbid if enriched else ""
     rg_mbid = enriched[0].release_group_mbid if enriched else ""
@@ -762,7 +772,7 @@ def _mb_tags_conflict(
     original: list[TrackMetadata],
     enriched: list[TrackMetadata],
 ) -> bool:
-    """Return True if MB-enriched artist or album differs from existing file tags.
+    """Return True if MB's release artist or album differs from track 1's tags.
 
     Only flags a conflict when the file already has non-empty artist/album tags
     — files with no tags at all can't conflict, only be filled in.
@@ -776,7 +786,17 @@ def _mb_tags_conflict(
     def _norm(s: str) -> str:
         return s.strip().lower()
 
-    if orig.artist and enr.artist and _norm(orig.artist) != _norm(enr.artist):
+    # KAMP-866: the comparand is the release artist (_parse_release sets
+    # album_artist = artist, and _apply_release writes the release's album
+    # artist on every track). Before KAMP-866 the enriched track artist *was*
+    # the release artist, so every decision is unchanged; comparing the
+    # track's own credit instead would newly gate a "feat." on track 1 and
+    # drop the whole release, titles and MBIDs included.
+    if (
+        orig.artist
+        and enr.album_artist
+        and _norm(orig.artist) != _norm(enr.album_artist)
+    ):
         return True
     if orig.album and enr.album and _norm(orig.album) != _norm(enr.album):
         return True

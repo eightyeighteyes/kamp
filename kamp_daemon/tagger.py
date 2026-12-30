@@ -43,13 +43,19 @@ _EDITION_RE = re.compile(
 )
 
 
-# MusicBrainz `inc` parameters. _BASE_INCLUDES covers every lookup; the manual
-# album-edit hydration additionally requests artist credits so each track's
-# credited artist (the compilation case) comes back — KAMP-583. The coupling is
-# named rather than implicit because _parse_release is shared: a caller that
-# omits the include silently yields TrackInfo.artist == "".
-_BASE_INCLUDES = ["artists", "recordings", "release-groups", "labels"]
-_DETAIL_INCLUDES = _BASE_INCLUDES + ["artist-credits"]
+# MusicBrainz `inc` parameters for every release lookup, the pipeline's and
+# the album-edit picker's alike. `artist-credits` makes MusicBrainz credit
+# each track (its own credit, else the release's), and a track's artist comes
+# only from that credit (KAMP-583, KAMP-866). One list, not one per caller,
+# because _parse_release is shared: a caller that omitted the include would
+# silently yield TrackInfo.artist == "" and write no artist at all.
+_RELEASE_INCLUDES = [
+    "artists",
+    "recordings",
+    "release-groups",
+    "labels",
+    "artist-credits",
+]
 
 
 class TaggingError(Exception):
@@ -101,9 +107,9 @@ class TrackInfo:
     title: str
     recording_mbid: str = ""
     total_tracks: int = 0
-    # Credited track artist (KAMP-583). Populated ONLY for releases fetched via
-    # lookup_release_by_mbid, whose _DETAIL_INCLUDES requests artist credits;
-    # the pipeline paths use _BASE_INCLUDES and leave this empty.
+    # Credited track artist (KAMP-583). Every lookup requests it through
+    # _RELEASE_INCLUDES (KAMP-866); "" means the body carried no credit (an
+    # old cache), which the writer reads as unknown, never as the release's.
     artist: str = ""
 
 
@@ -741,7 +747,7 @@ def _lookup_release_by_acoustid(
     detail = _mb_call(
         musicbrainzngs.get_release_by_id,
         winning_mbid,
-        includes=_BASE_INCLUDES,
+        includes=_RELEASE_INCLUDES,
     )
     return _parse_release(detail["release"]), file_acoustid_ids
 
@@ -1012,7 +1018,7 @@ def _lookup_release_by_recordings(audio_files: list[Path]) -> ReleaseInfo:
     detail = _mb_call(
         musicbrainzngs.get_release_by_id,
         winning_mbid,
-        includes=_BASE_INCLUDES,
+        includes=_RELEASE_INCLUDES,
     )
     return _parse_release(detail["release"])
 
@@ -1095,7 +1101,7 @@ def _hydrate(mbids: list[str]) -> list[dict[str, Any]]:
     for mbid in mbids:
         try:
             detail = _mb_call(
-                musicbrainzngs.get_release_by_id, mbid, includes=_BASE_INCLUDES
+                musicbrainzngs.get_release_by_id, mbid, includes=_RELEASE_INCLUDES
             )
             raw: dict[str, Any] = detail["release"]
             _parse_release(raw)
@@ -1272,13 +1278,14 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
     the merge target, so the returned ReleaseInfo.mbid may differ from the
     requested one; callers should use the returned id.
 
-    Uses _DETAIL_INCLUDES: this is the manual album-edit picker's path, the
-    only consumer of per-track artist credits (KAMP-583).
+    Uses _RELEASE_INCLUDES, like every other lookup, so the picker shows
+    each track's credited artist (KAMP-583) and the pipeline writes it
+    (KAMP-866).
     """
     detail = _mb_call(
         musicbrainzngs.get_release_by_id,
         mbid,
-        includes=_DETAIL_INCLUDES,
+        includes=_RELEASE_INCLUDES,
     )
     return _parse_release(detail["release"])
 
@@ -1462,7 +1469,7 @@ def _first_usable_release(
             detail = _mb_call(
                 musicbrainzngs.get_release_by_id,
                 candidate_mbid,
-                includes=_BASE_INCLUDES,
+                includes=_RELEASE_INCLUDES,
             )
         except ReleaseNotFoundError:
             logger.debug("Search result %s not found; skipped", candidate_mbid)
@@ -1550,7 +1557,7 @@ def _parse_release(raw: dict[str, Any]) -> ReleaseInfo:
             key = f"{disc_num}-{track_num}"
             # Track-level credit is what this release prints for the track — the
             # compilation case, where it diverges from the release artist. Empty
-            # unless the lookup requested _DETAIL_INCLUDES (KAMP-583).
+            # when the body carries no credit (KAMP-583, KAMP-866).
             tracks[key] = TrackInfo(
                 number=track_num,
                 disc=disc_num,

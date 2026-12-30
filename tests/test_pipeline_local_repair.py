@@ -274,6 +274,14 @@ def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
 ) -> None:
     # Red on main (no TCMP is ever written). Guard 3 of the plan: the
     # normaliser's VA inference sets TCMP, and the MB write leaves it alone.
+    #
+    # KAMP-866: the files say "Various Artists" and MusicBrainz credits each
+    # track. Before, this test's enriched tracks had the shape main produced
+    # (track 1's artist as the release artist, "Artist 1" on a VA release),
+    # which the gate passed only because it compared the enriched track
+    # artist. The gate now reads the release artist (album_artist), which a
+    # real lookup can never set apart from the files this way, so the drop is
+    # the one shape a VA release passes the gate with.
     assert config.paths.watch_folder is not None
     item = config.paths.watch_folder / "Mix"
     for i in range(1, 4):
@@ -281,14 +289,14 @@ def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
             item / f"{i:02d} - {TITLES[i - 1]}.mp3",
             album="Mix",
             album_artist="Various Artists",
-            artist=f"Artist {i}",
+            artist="Various Artists",
             title=TITLES[i - 1],
             trck=f"{i}/3",
             date="2010",
         )
     enriched = [
-        dataclasses.replace(t, artist="Artist 1", album_artist="Various Artists")
-        for t in _enriched(3, artist="Artist 1", album="Mix")
+        dataclasses.replace(t, artist=f"Artist {n}", album_artist="Various Artists")
+        for n, t in enumerate(_enriched(3, artist="Artist 1", album="Mix"), start=1)
     ]
     with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
         run(item, config)
@@ -296,6 +304,7 @@ def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
     assert len(tracks) == 3
     assert {t.compilation for t in tracks} == {True}
     assert {t.release_mbid for t in tracks} == {"rel-mb"}  # MB did write
+    assert sorted(t.artist for t in tracks) == ["Artist 1", "Artist 2", "Artist 3"]
 
 
 # ---------------------------------------------------------------- Bandcamp

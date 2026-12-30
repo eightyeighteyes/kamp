@@ -175,12 +175,14 @@ def test_an_unnumbered_track_is_never_matched_by_title() -> None:
     assert (out.mbid, out.track_number) == ("", 0)
 
 
-def test_the_track_artist_is_still_the_release_artist() -> None:
-    # Guard (passes on main): the VA per-track-artist rule is deferred, so
-    # MusicBrainz's artist output is exactly what it was.
+def test_a_track_artist_is_its_own_credit_else_the_files() -> None:
+    # KAMP-866 (inverts KAMP-837's "still the release artist" guard): track 1
+    # carries a credit and takes it; track 2 has none (a body without
+    # credits) and keeps the file's artist, never "Various Artists".
     va = _release([["A", "B"]], artist="Various Artists", title="Mix")
+    va.tracks["1-1"] = dataclasses.replace(va.tracks["1-1"], artist="Credited Act")
     out = _tag([_hint(1, artist="Alpha Act"), _hint(2, artist="Beta Act")], va)
-    assert {t.artist for t in out} == {"Various Artists"}
+    assert [t.artist for t in out] == ["Credited Act", "Beta Act"]
     assert {t.album_artist for t in out} == {"Various Artists"}
 
 
@@ -253,6 +255,17 @@ def test_the_conflict_gate_decides_exactly_as_before(name: str) -> None:
     # Guard: MusicBrainz precedence is the user's policy (KAMP-836). Old
     # matcher + old gate against new matcher + today's gate, end to end.
     hints, release = GATE_CASES[name]
-    old = _old_gate(hints, [_old_apply_release(t, release) for t in hints])
-    new = _mb_tags_conflict(hints, _tag(hints, release))
+    old_enriched = [_old_apply_release(t, release) for t in hints]
+    new_enriched = _tag(hints, release)
+    old = _old_gate(hints, old_enriched)
+    new = _mb_tags_conflict(hints, new_enriched)
     assert new == old
+    # KAMP-866 changed one input of this comparison: the enriched *artist*
+    # (now the track's credit, else the file's; these releases carry no
+    # credits), not the gate's comparand, which reads the release artist
+    # through album_artist. So the album-level names are still the old ones,
+    # and the artist is asserted on its own.
+    for o, n, h in zip(old_enriched, new_enriched, hints):
+        assert (n.album, n.album_artist) == (o.album, o.album_artist)
+        assert o.artist == release.artist
+        assert n.artist == h.artist

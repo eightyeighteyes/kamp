@@ -20,8 +20,6 @@ from kamp_daemon.tagger import (
     ReleaseNotFoundError,
     TaggingError,
     TrackInfo,
-    _BASE_INCLUDES,
-    _DETAIL_INCLUDES,
     _lookup_release_by_acoustid,
     _lookup_release_by_recordings,
     _parse_release,
@@ -582,8 +580,9 @@ class TestParseReleaseTrackArtist:
         assert release.album_artist == "Various Artists"
 
     def test_release_without_track_credits_leaves_artist_empty(self) -> None:
-        """Releases fetched without the artist-credits include (the pipeline
-        paths) parse fine and simply carry no track artist."""
+        """A body without track credits (an old cache, or a lookup without
+        the artist-credits include) parses fine and carries no track artist,
+        which the writer reads as unknown (KAMP-866)."""
         release = _parse_release(SAMPLE_RELEASE_DETAIL["release"])
         assert all(t.artist == "" for t in release.tracks.values())
 
@@ -948,7 +947,7 @@ def _old_search_releases(artist: str, album: str) -> list[ReleaseInfo]:
         detail = tagger._mb_call(
             musicbrainzngs.get_release_by_id,
             candidate_mbid,
-            includes=tagger._BASE_INCLUDES,
+            includes=tagger._RELEASE_INCLUDES,
         )
         try:
             releases.append(tagger._parse_release(detail["release"]))
@@ -1865,7 +1864,8 @@ class TestLookupReleaseByRecordings:
 
         mock_get.assert_called_once_with(
             "abc-123",
-            includes=["artists", "recordings", "release-groups", "labels"],
+            # KAMP-866: credits too, so each track's own artist comes back.
+            includes=tagger._RELEASE_INCLUDES,
         )
         assert result.mbid == "abc-123"
 

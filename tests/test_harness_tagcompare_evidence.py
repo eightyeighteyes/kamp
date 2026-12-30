@@ -140,7 +140,10 @@ def test_the_tier_two_controls_are_pinned_against_the_served_release(
         files = audio_files(root)
         tags = read_album_tags(root, files)
         hints = [tagger.read_track_metadata_from_file(p) for p in files]
-        body = catalogue.release_xml(ev._mbid(spec.release))
+        # The product's own includes (KAMP-866: the body credits every track).
+        body = catalogue.release_xml(
+            ev._mbid(spec.release), inc=tagger._RELEASE_INCLUDES
+        )
         assert body is not None
         raw = mbxml.parse_message(body)["release"]
         ranking = rank_releases(observed_tracks(hints), [raw])

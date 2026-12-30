@@ -23,6 +23,7 @@ from kamp_core.release_match import (
     score_release,
     similarity2,
 )
+from scripts.harness.tagcompare.reference import LOOKUP_INCLUDES
 from scripts.harness.tagcompare.standin import Catalogue
 
 CLEAN = "00000000-0000-4000-8000-000000000101"
@@ -38,7 +39,9 @@ def catalogue() -> Catalogue:
 
 
 def _release(catalogue: Catalogue, mbid: str) -> dict[str, Any]:
-    body = catalogue.release_xml(mbid)
+    # The Picard reference's own includes: since KAMP-866 the stand-in
+    # credits tracks only for a lookup that asks for artist-credits.
+    body = catalogue.release_xml(mbid, inc=LOOKUP_INCLUDES)
     assert body is not None
     release: dict[str, Any] = mbxml.parse_message(body)["release"]
     return release

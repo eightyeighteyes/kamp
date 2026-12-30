@@ -12,6 +12,7 @@ and ``tagger._mb_call`` raises (the ``offline`` fixture), as is artwork.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -98,9 +99,11 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
     with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
         run(_item(config), config, index_path=db)
     first = _scan(config, db)
+    # No "artist" (KAMP-866): MusicBrainz's artist equals the file's "The
+    # Band", so the value is the file's and stays import. A credit that
+    # changes it is mb (the next test).
     mb = {
         "title",
-        "artist",
         "album",
         "album_artist",
         "release_date",
@@ -117,6 +120,20 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
         assert set(_not_import(sources).values()) == {"mb"}, title
     # A second scan (the files are untouched) changes nothing.
     assert _scan(config, db) == first
+
+
+def test_a_credit_that_changes_the_artist_is_recorded_as_mb(
+    config: Config, db: Path
+) -> None:
+    # KAMP-866: only a credit that changed the file's value is MusicBrainz's.
+    _damaged_album(_item(config), mbid="")
+    enriched = _enriched(5, artist="The Band", album="Real Album")
+    enriched[1] = dataclasses.replace(enriched[1], artist="The Band feat. Guest")
+    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+        run(_item(config), config, index_path=db)
+    sources = _scan(config, db)
+    assert sources["Bravo"]["artist"] == "mb"
+    assert {sources[t]["artist"] for t in TITLES if t != "Bravo"} == {"import"}
 
 
 def test_a_conflicting_match_records_only_the_repair(config: Config, db: Path) -> None:

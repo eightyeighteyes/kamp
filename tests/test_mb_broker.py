@@ -602,7 +602,10 @@ class TestFallback:
         thread.start()
         try:
             self._expect_fallback(ep, caplog)
-            assert "EOFError" in caplog.text
+            # Why either: a peer that closes right after accept surfaces as EOFError
+            # on POSIX but as BrokenPipeError (WinError 109) on a Windows named
+            # pipe. Both mean "the listener hung up", which is what this pins.
+            assert "EOFError" in caplog.text or "BrokenPipeError" in caplog.text
         finally:
             stop.set()
             listener.wake()

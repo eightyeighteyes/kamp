@@ -79,6 +79,8 @@ class CacheStats:
     misses: int = 0
     upstream_calls: int = 0
     upstream_failures: int = 0
+    #: Answers the cache forced itself (KAMP-862's ``force``).
+    forced: int = 0
     #: ``"<status> <key>"`` for the first few failures: a bare count can't
     #: tell MusicBrainz rate limiting (503) from an outage or a timeout (502).
     failure_samples: list[str] = field(default_factory=list)
@@ -143,10 +145,16 @@ class MusicBrainzCache:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         withhold: Callable[[str], bool] | None = None,
+        force: Callable[[str], int] | None = None,
     ) -> None:
         """*withhold* answers matching keys as an offline miss, cached or
         not: the evidence harness's positive control for a cache miss
-        (KAMP-839)."""
+        (KAMP-839).
+
+        *force* (KAMP-862) maps a key to an HTTP status the cache answers
+        itself (0: not forced), online or offline, never cached and never
+        counted as a miss: the lookup outcomes the evidence controls and
+        the daemon harness force (a 503, a 400) are the same in every mode."""
         if not offline and not user_agent.strip():
             raise ValueError(
                 "online mode needs an explicit user-agent (--user-agent); there"
@@ -164,6 +172,7 @@ class MusicBrainzCache:
         self.min_interval = min_interval
         self.stats = CacheStats()
         self.withhold = withhold
+        self.force = force
         self.aborted = threading.Event()
         self._clock = clock
         self._sleep = sleep
@@ -269,6 +278,10 @@ class MusicBrainzCache:
     def get(self, path: str) -> tuple[int, str, bytes]:
         """``(status, content_type, body)`` for a ``/ws/2`` path + query."""
         key = cache_key(path)
+        forced = self.force(key) if self.force is not None else 0
+        if forced:
+            self._bump("forced")
+            return forced, "application/xml", b"<error><text>forced</text></error>"
         withheld = self.withhold is not None and self.withhold(key)
         cached = None if withheld else self._load(key)
         if cached is not None:

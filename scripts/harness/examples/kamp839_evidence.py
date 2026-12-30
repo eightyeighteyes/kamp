@@ -1,7 +1,7 @@
 """KAMP-839 harness: the evidence model's controls, and mutants that fail them.
 
 Runs the tag-compare evidence mode (``scripts.harness.tagcompare.evidence``)
-with no fixture, so only its twenty control albums and two direct
+with no fixture, so only its twenty-three control albums and two direct
 ``rank_by_mbid`` calls run, against the loopback stand-in and a scratch
 control cache. Nothing reaches the network, the user's cache, the
 production state dir or port 47483.
@@ -16,8 +16,8 @@ production state dir or port 47483.
 - one mutant per rule (:data:`MUTANTS`), each in a worktree of HEAD, run
   offline on the branch's control cache: only its own control fails;
 - the parent's cache-miss classifier mutated in this process: only E14;
-- ``origin/main`` (before KAMP-874): exactly M2, whose error is a bare
-  TaggingError where the branch raises NoReleaseFoundError.
+- ``origin/main`` (KAMP-874 merged, before KAMP-862): the controls whose
+  decision the pipeline now makes (E13, E15, E16, E17b, E19, E20, E21).
 
 A tree that asks for other release-lookup includes than the branch
 (:data:`ONLINE_TREES`: the dropped-include mutant) can't be answered from
@@ -146,11 +146,37 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         '    "labels",\n    "artist-credits",\n]\n',
         '    "labels",\n]\n',
     ),
-    "mutant-gate-on-track-artist": (
+    # KAMP-862 removed the conflict gate, and its mutant with it
+    # (mutant-gate-on-track-artist). Its own mutants, walked through:
+    # E13 and E16 lose their flag and come out auto_fix.
+    "mutant-no-album-search-flag": (
+        "kamp_core/album_evidence.py",
+        '        if match.source == "album_search":\n'
+        "            flags.add(Reason.ALBUM_SEARCH_ONLY)\n",
+        '        if match.source == "album_search":\n            pass\n',
+    ),
+    # E19's 503 raises LookupUnavailableError (_hydrate doesn't swallow
+    # it); read as "none", decide records no_match_found. E21 is unaffected.
+    "mutant-lookup-failed-as-no-match": (
         "kamp_daemon/pipeline_impl.py",
-        "        and enr.album_artist\n"
-        "        and _norm(orig.artist) != _norm(enr.album_artist)\n",
-        "        and enr.artist\n        and _norm(orig.artist) != _norm(enr.artist)\n",
+        '        logger.warning("MusicBrainz could not be reached: %s", exc)\n'
+        '        return "failed"\n',
+        '        logger.warning("MusicBrainz could not be reached: %s", exc)\n'
+        '        return "none"\n',
+    ),
+    # E21's 400 reads lookup_failed. E14 (an offline miss) stays not measured.
+    "mutant-refused-as-failed": (
+        "kamp_daemon/pipeline_impl.py",
+        '        logger.warning("MusicBrainz refused the lookup: %s", exc)\n'
+        '        return "refused"\n',
+        '        logger.warning("MusicBrainz refused the lookup: %s", exc)\n'
+        '        return "failed"\n',
+    ),
+    # resolve ignores the claim: every claimed control searches first.
+    "mutant-rank-by-search": (
+        "kamp_daemon/ext/builtin/musicbrainz.py",
+        "        if claimed_mbids is not None:\n",
+        "        if False:\n",
     ),
     "mutant-evidence-album-artist": (
         "kamp_core/album_evidence.py",
@@ -235,7 +261,12 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     "mutant-unreadable-ignored": {"E10-unreadable-file", "run-checks"},
     "mutant-no-filename-flag": {"E3-numbers-from-names", "run-checks"},
     "mutant-no-missing-reason": {"E8-album-blank", "run-checks"},
-    "mutant-unknown-durations-confident": {"E9-three-tracks", "run-checks"},
+    # KAMP-862: E20's three claimed tracks are unknown durations too.
+    "mutant-unknown-durations-confident": {
+        "E9-three-tracks",
+        "E20-tagged-ep",
+        "run-checks",
+    },
     "mutant-exemption-ignored": {"E11-bandcamp", "run-checks"},
     CLASSIFIER_MUTANT: {"E14-withheld", "run-checks"},
     # KAMP-861 (written before the first run).
@@ -254,33 +285,60 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     # ("fall back to the album artist") can fail nothing here: the stand-in
     # credits every track, so a fallback never runs (the unit test pins it).
     # Its reachable form proposes the album artist on every track.
+    # KAMP-862: E17b is written now (no gate), so every artist mutant
+    # fails it too.
     "mutant-release-artist": {
         "E17-compilation-va",
+        "E17b-compilation-real-artists",
         "E18-feat-track-two",
         "E18b-feat-track-one",
         "run-checks",
     },
     "mutant-no-artist-credits": {
         "E17-compilation-va",
-        "E18-feat-track-two",
-        "E18b-feat-track-one",
-        "run-checks",
-    },
-    "mutant-gate-on-track-artist": {
-        "E17-compilation-va",
         "E17b-compilation-real-artists",
+        "E18-feat-track-two",
         "E18b-feat-track-one",
         "run-checks",
     },
     "mutant-evidence-album-artist": {
         "E17-compilation-va",
+        "E17b-compilation-real-artists",
         "E18-feat-track-two",
         "E18b-feat-track-one",
         "run-checks",
     },
-    # KAMP-874: main's M2 raises a bare TaggingError, which the check now
-    # requires to be NoReleaseFoundError. Everything else is unchanged.
-    MAIN_TREE: {"M2-rank-by-mbid-gone", "run-checks"},
+    # KAMP-862 (written before the first run, each walked through).
+    "mutant-no-album-search-flag": {
+        "E13-album-search-only",
+        "E16-first-lookup-gone",
+        "run-checks",
+    },
+    "mutant-lookup-failed-as-no-match": {"E19-lookup-unavailable", "run-checks"},
+    "mutant-refused-as-failed": {"E21-lookup-refused", "run-checks"},
+    # The plan named E15 only. Walked through, every claimed control
+    # searches: E20 records searches, and E19's and E21's searches run
+    # before their forced lookup, so all four fail "release lookups only".
+    "mutant-rank-by-search": {
+        "E15-already-tagged",
+        "E19-lookup-unavailable",
+        "E20-tagged-ep",
+        "E21-lookup-refused",
+        "run-checks",
+    },
+    # main (KAMP-874 merged, before KAMP-862): the evidence is the child's
+    # rebuild, which decides tier 2 unflagged (E13, E16); the all-tagged
+    # skip never looks E15, E19, E20 or E21 up; the gate keeps E17b.
+    MAIN_TREE: {
+        "E13-album-search-only",
+        "E15-already-tagged",
+        "E16-first-lookup-gone",
+        "E17b-compilation-real-artists",
+        "E19-lookup-unavailable",
+        "E20-tagged-ep",
+        "E21-lookup-refused",
+        "run-checks",
+    },
 }
 
 #: Every name a ``--compare-tree`` tree reports: its own controls plus the

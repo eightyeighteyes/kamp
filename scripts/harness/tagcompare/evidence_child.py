@@ -10,8 +10,12 @@ exactly the pipeline's:
 
 - ``pipeline_impl.read_album_tags`` / ``assess_album``: the tracks as
   dropped (before the local repair) and the normaliser's assessment;
-- ``tagger.choose_release``: whether a lookup happened at all, its
+- ``tagger.choose_release`` and ``tagger.rank_by_mbid`` (KAMP-862's
+  all-tagged lookup): whether a lookup happened at all, its
   ``ReleaseChoice`` (with KAMP-76's ranking) or its exception;
+- ``album_evidence.build_album_evidence`` / ``decide`` (KAMP-862): the
+  product's own evidence and decision, when the tree under test decides
+  in the pipeline;
 - ``tagger.rank_releases``: the hydrated candidate dicts, so the best
   release's own values reach the evidence;
 - ``tagger._mb_call``: every HTTP status a MusicBrainz call failed with,
@@ -19,9 +23,10 @@ exactly the pipeline's:
 - ``musicbrainz.match_release_tracks``: the product matcher's pairing of
   files to release tracks.
 
-Then it builds the evidence and the decision with the tree under test's
-``kamp_core.album_evidence`` and writes them into the item's record. The
-parent decides what is "not measured"; the child only records.
+It records the product's decision when the pipeline made one (KAMP-862),
+and otherwise (a tree that never calls ``decide``) builds the evidence and
+the decision itself with the tree under test's ``kamp_core.album_evidence``.
+The parent decides what is "not measured"; the child only records.
 
 ``time.sleep`` is a no-op in this process only: ``_mb_call`` backs off
 1 + 2 + 4 s on every failed call, and an offline run's misses would
@@ -84,25 +89,46 @@ class Spies:
                 spy.directory, spy.files, spy.tracks = directory, list(files), tracks
             return tracks
 
-        assess_album = pipeline_impl.assess_album
+        # KAMP-862 trees assess inside build_album_evidence, not here.
+        assess_album = getattr(pipeline_impl, "assess_album", None)
 
         def assess_spy(tracks: Any, **kw: Any) -> Any:
+            assert assess_album is not None
             result = assess_album(tracks, **kw)
             if spy.normalization is None:
                 spy.normalization = result
             return result
 
-        choose_release = tagger.choose_release
+        def lookup_spy(fn: Callable[..., Any]) -> Callable[..., Any]:
+            def spied(*args: Any, **kwargs: Any) -> Any:
+                spy.lookup_called = True
+                try:
+                    spy.choice = fn(*args, **kwargs)
+                except Exception as exc:
+                    spy.lookup_error = f"{type(exc).__name__}: {exc}"[:500]
+                    spy.codes += _codes(exc)
+                    raise
+                return spy.choice
 
-        def choose_spy(tracks: Any) -> Any:
-            spy.lookup_called = True
-            try:
-                spy.choice = choose_release(tracks)
-            except Exception as exc:
-                spy.lookup_error = f"{type(exc).__name__}: {exc}"[:500]
-                spy.codes += _codes(exc)
-                raise
-            return spy.choice
+            return spied
+
+        choose_spy = lookup_spy(tagger.choose_release)
+        rank_by_mbid = getattr(tagger, "rank_by_mbid", None)
+        # The direct calls (run_direct) use the unspied function.
+        self.rank_by_mbid = rank_by_mbid
+
+        ae: Any = importlib.import_module("kamp_core.album_evidence")
+        build = ae.build_album_evidence
+        decide = ae.decide
+
+        def build_spy(*args: Any, **kwargs: Any) -> Any:
+            spy.last_evidence = build(*args, **kwargs)
+            return spy.last_evidence
+
+        def decide_spy(evidence: Any) -> Any:
+            decision = decide(evidence)
+            spy.product = (evidence, decision)
+            return decision
 
         rank_releases = tagger.rank_releases
 
@@ -136,8 +162,13 @@ class Spies:
             return spy.matches
 
         pipeline_impl.read_album_tags = read_spy
-        pipeline_impl.assess_album = assess_spy
+        if assess_album is not None:
+            pipeline_impl.assess_album = assess_spy
         tagger.choose_release = choose_spy
+        if rank_by_mbid is not None:
+            tagger.rank_by_mbid = lookup_spy(rank_by_mbid)
+        ae.build_album_evidence = build_spy
+        ae.decide = decide_spy
         tagger.rank_releases = rank_spy
         tagger._mb_call = mb_call_spy
         mb_ext.match_release_tracks = match_spy
@@ -154,6 +185,9 @@ class Spies:
         self.codes: list[int] = []
         self.mb_calls: list[str] = []
         self.matches: Any = None
+        self.last_evidence: Any = None
+        #: (evidence, decision) the product's own decide() made (KAMP-862).
+        self.product: Any = None
 
     def _pairing(self) -> dict[str, tuple[int, int]] | None:
         if self.matches is None or self.directory is None:
@@ -171,7 +205,13 @@ class Spies:
             "lookup_error": self.lookup_error,
             "http_codes": sorted(set(self.codes)),
             "mb_calls": list(self.mb_calls),
-            "assessed": self.tracks is not None and self.normalization is not None,
+            "assessed": self.tracks is not None
+            and (self.normalization is not None or self.product is not None),
+            # Whose decision this is: the pipeline's own (KAMP-862) or the
+            # child's rebuild for a tree that never calls decide().
+            "decided_by": (
+                "product" if self.product is not None and not provenance else "child"
+            ),
         }
         if not record["assessed"]:
             return record
@@ -182,8 +222,12 @@ class Spies:
         return record
 
     def _decide(self, provenance: dict[str, Any] | None) -> dict[str, Any]:
-        from kamp_core import album_evidence as ae
-
+        ae: Any = importlib.import_module("kamp_core.album_evidence")
+        # A control's synthetic provenance (E12) never reaches the pipeline,
+        # which has none for a watch-folder file: rebuild with it instead.
+        if self.product is not None and not provenance:
+            evidence, decision = self.product
+            return self._record(ae, evidence, decision)
         ranking = getattr(self.choice, "ranking", None)
         release = None
         if ranking is not None:
@@ -208,6 +252,9 @@ class Spies:
             **tree_kwargs,
         )
         decision = ae.decide(evidence)
+        return self._record(ae, evidence, decision)
+
+    def _record(self, ae: Any, evidence: Any, decision: Any) -> dict[str, Any]:
         m = evidence.match
         return {
             "decision": decision.to_json(),
@@ -215,6 +262,9 @@ class Spies:
             "completeness": asdict(evidence.completeness),
             "match": {
                 "best_mbid": m.best.mbid if m.best else "",
+                # KAMP-874's fields (older trees have neither).
+                "source": getattr(m, "source", ""),
+                "lookup": getattr(m, "lookup", "none"),
                 "score": m.best.score if m.best else None,
                 "evidence": m.best.evidence if m.best else None,
                 "margin": m.margin,
@@ -248,9 +298,10 @@ class _Lines(logging.Handler):
 
 def run_direct(calls: list[dict[str, Any]], spies: Spies) -> dict[str, Any]:
     """KAMP-861's ``tagger.rank_by_mbid``, called directly on a control's
-    files (no pipeline path calls it yet). A tree without it says so."""
+    files (unspied, so the call is the direct one, not a pipeline lookup).
+    A tree without it says so."""
     tagger: Any = importlib.import_module("kamp_daemon.tagger")
-    rank = getattr(tagger, "rank_by_mbid", None)
+    rank = spies.rank_by_mbid
     results: dict[str, Any] = {}
     for call in calls:
         if rank is None:

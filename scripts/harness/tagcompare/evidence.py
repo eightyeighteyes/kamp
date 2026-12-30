@@ -4,32 +4,34 @@
 runs Kamp's real import pipeline over copies of the fixture in a guarded
 child (``evidence_child.py``) that records, for every album, the evidence
 ``kamp_core.album_evidence`` builds and the decision it makes: auto-fix,
-fix-and-flag or hold, and why. Nothing is wired into the product: the
-pipeline still writes what it always did; this mode only measures what
-the evidence model *would* decide.
+fix-and-flag or hold, and why. Since KAMP-862 the pipeline decides with
+it, and the child records the product's own decision (spies on
+``build_album_evidence`` and ``decide``); for an older tree it rebuilds the
+decision the pipeline *would* make.
 
 Two passes, each behind its own MusicBrainz cache:
 
-1. **Controls.** Twenty synthetic albums (silent MP3s with the stand-in
-   catalogue's lengths, no MBIDs unless the control says so) against the
-   loopback stand-in and a scratch control cache. Each must come out as
-   :data:`EVIDENCE_CONTROLS` says, exactly; a control that does not fails
-   the run. The controls carry fake MBIDs and never touch the user's cache.
-   Two direct ``tagger.rank_by_mbid`` calls (:data:`DIRECT_CALLS`, KAMP-861)
-   run in the same child, since no pipeline path calls it yet.
+1. **Controls.** Twenty-three synthetic albums (silent MP3s with the
+   stand-in catalogue's lengths, no MBIDs unless the control says so)
+   against the loopback stand-in and a scratch control cache. Each must
+   come out as :data:`EVIDENCE_CONTROLS` says, exactly; a control that does
+   not fails the run. The controls carry fake MBIDs and never touch the
+   user's cache. Two direct ``tagger.rank_by_mbid`` calls
+   (:data:`DIRECT_CALLS`, KAMP-861) run in the same child, unspied.
 2. **The fixture**, against ``--cache`` (``--offline``: nothing leaves the
    machine). A reference release (KAMP-834's Picard rule) is looked up
    through the same cache, for agreement per outcome.
 
 **Not measured is not hold.** An offline cache miss answers HTTP 400 and
-the product turns it into a ``LookupRefusedError`` (a ``TaggingError``;
-KAMP-874 typed the lookup errors), which the pipeline quarantines exactly
-like "no match found". The child records every HTTP status a MusicBrainz call failed
-with, and :func:`classify` reports an album with a 400 as ``not measured:
-cache miss`` (a 5xx as ``not measured: upstream failure``). An album whose
-files all carry a release MBID is never looked up (``is_tagged``), so it is
-``not measured: no candidate path``: KAMP-842 decides how to rank by MBID.
-Misses never fail the run; they are counted.
+the product turns it into a ``LookupRefusedError``, which KAMP-862 holds
+as ``lookup_refused`` (and a 5xx as ``lookup_failed``). The child records
+every HTTP status a MusicBrainz call failed with, and :func:`classify`
+reports an album with a 400 as ``not measured: cache miss`` (a 5xx as
+``not measured: upstream failure``), unless the control forced that status
+on purpose (E19, E21: ``forced=True``), whose hold is the decision being
+measured. Since KAMP-862 an album whose files all carry a release MBID is
+looked up by it (``rank_by_mbid``). Misses never fail the run; they are
+counted.
 
 A tree without ``kamp_core/album_evidence.py`` (before KAMP-839) is refused
 with exit 2, "module missing": it is neither a pass nor a failure.
@@ -144,6 +146,12 @@ class EvidenceControl:
     disk_artists: tuple[str, ...] = ()
     #: KAMP-866: whether the run writes the release (the gate passes).
     written: bool = True
+    #: KAMP-862: the files carry the release MBID (an all-tagged album).
+    claimed: bool = False
+    #: KAMP-862: the stand-in answers this status for the release's lookup
+    #: (0: none). The hold it causes is the decision under test, so
+    #: :func:`classify` does not read it as a miss or an outage.
+    force: int = 0
 
     @property
     def key(self) -> str:
@@ -231,25 +239,38 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
     ),
     # KAMP-861: tier 2 is ranked as one candidate. Titles differ from the
     # release's ("Unlisted N" vs "Song N") but everything else agrees, so
-    # the evidence is about 0.958 (TIER_TWO_EVIDENCE), "confident": auto-fix.
-    # Before KAMP-861 this was hold ("unranked_match", tier "unranked"; both
-    # retired in KAMP-874).
-    EvidenceControl("E13-album-search-only", 13, "Evidence Album Search", "auto_fix"),
+    # the evidence is about 0.958 (TIER_TWO_EVIDENCE), "confident". KAMP-862
+    # writes it and flags it: matched by the album name alone.
+    EvidenceControl(
+        "E13-album-search-only",
+        13,
+        "Evidence Album Search",
+        "fix_and_flag",
+        ("album_search_only",),
+    ),
     EvidenceControl(
         "E14-withheld", 14, "Evidence Withheld Lookups", "not measured: cache miss"
     ),
+    # KAMP-862: an all-tagged album is looked up by its claimed MBID, one
+    # request and no search, and decided like any other (before, it was
+    # never looked up: "not measured: no candidate path").
     EvidenceControl(
         "E15-already-tagged",
         15,
         "Evidence Already Tagged",
-        "not measured: no candidate path",
+        "auto_fix",
+        claimed=True,
     ),
     # KAMP-861: "Unlisted" titles force tier 2, and the album search lists a
     # ghost first (deleted since indexing: its lookup answers 404). The 404
     # is skipped and the real release ranked, as E13. Before KAMP-861 the
     # 404 quarantined the album (hold, no_match_found, tier none).
     EvidenceControl(
-        "E16-first-lookup-gone", 16, "Evidence First Lookup Gone", "auto_fix"
+        "E16-first-lookup-gone",
+        16,
+        "Evidence First Lookup Gone",
+        "fix_and_flag",
+        ("album_search_only",),
     ),
     # KAMP-866: a track's artist only from its own credit. Every file's album
     # is the release title, so the gate's album comparison can never be why
@@ -265,6 +286,8 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
         file_artists=(_VA,) * 5,
         disk_artists=_COMPILATION,
     ),
+    # Gated before KAMP-862 (track 1's file artist is not the release's);
+    # the evidence writes it, each track taking its own credit.
     EvidenceControl(
         "E17b-compilation-real-artists",
         18,
@@ -273,8 +296,7 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
         release_artist=_VA,
         credits=_COMPILATION,
         file_artists=_SAMPLER_FILES,
-        disk_artists=_SAMPLER_FILES,
-        written=False,
+        disk_artists=_COMPILATION,
     ),
     EvidenceControl(
         "E18-feat-track-two",
@@ -292,7 +314,43 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
         credits=(_FEAT,),
         disk_artists=(_FEAT, _BAND, _BAND, _BAND, _BAND),
     ),
+    # KAMP-862: the lookup outcomes. E19's claimed release answers 503 on
+    # every attempt: MusicBrainz could not be reached, so it holds.
+    EvidenceControl(
+        "E19-lookup-unavailable",
+        21,
+        "Evidence Unreachable Lookup",
+        "hold",
+        ("lookup_failed",),
+        claimed=True,
+        force=503,
+    ),
+    # A tagged EP of three tracks: looked up by MBID, and still weak (three
+    # lengths can't be compared), so written and flagged.
+    EvidenceControl(
+        "E20-tagged-ep",
+        22,
+        "Evidence Tagged Short Play",
+        "fix_and_flag",
+        ("low_confidence_match",),
+        tracks=3,
+        claimed=True,
+    ),
+    # E21's claimed release answers 400: MusicBrainz refused the request.
+    EvidenceControl(
+        "E21-lookup-refused",
+        23,
+        "Evidence Refused Lookup",
+        "hold",
+        ("lookup_refused",),
+        claimed=True,
+        force=400,
+    ),
 )
+
+#: KAMP-862: the controls the product looks up by their claimed MBID, with
+#: exactly one lookup request each (E19's 503 is retried, so it is apart).
+_ONE_MBID_LOOKUP = ("E15-", "E20-", "E21-")
 
 #: The KAMP-866 controls (artists checked on disk and in the evidence).
 _ARTIST_CONTROLS = ("E17-", "E17b-", "E18-", "E18b-")
@@ -452,9 +510,7 @@ def build_evidence_controls(dest: Path) -> list[EvidenceControl]:
                 sale_item_id=(
                     "83911001" if spec.name.startswith("E11-") and i == 3 else ""
                 ),
-                release_mbid=(
-                    _mbid(spec.release) if spec.name.startswith("E15-") else ""
-                ),
+                release_mbid=_mbid(spec.release) if spec.claimed else "",
             )
             drop = ("track_number",) if spec.name.startswith("E3-") else ()
             write_mp3_tags(path, tags, drop=drop)
@@ -464,9 +520,33 @@ def build_evidence_controls(dest: Path) -> list[EvidenceControl]:
 # ---------------------------------------------------------------- classify
 
 
-def classify(record: Mapping[str, Any]) -> str:
+def forced_statuses() -> dict[str, int]:
+    """Lookup path prefix -> status, for the controls that force one."""
+    return {
+        f"/ws/2/release/{_mbid(spec.release)}": spec.force
+        for spec in EVIDENCE_CONTROLS
+        if spec.force
+    }
+
+
+def forced_status(key: str) -> int:
+    """The status the control cache answers *key* with itself (0: none)."""
+    return next(
+        (
+            status
+            for prefix, status in forced_statuses().items()
+            if key.startswith(prefix)
+        ),
+        0,
+    )
+
+
+def classify(record: Mapping[str, Any], *, forced: bool = False) -> str:
     """What one album's record says: an outcome, ``exempt``, or why it was
-    not measured. Never "hold" for a lookup that could not happen."""
+    not measured. Never "hold" for a lookup that could not happen.
+
+    *forced* (KAMP-862): the control forced its HTTP status on purpose, so
+    the miss and upstream rules are skipped and the decision is read."""
     ev: Mapping[str, Any] = record.get("evidence") or {}
     if not ev.get("assessed"):
         return "not measured: no local assessment"
@@ -475,7 +555,7 @@ def classify(record: Mapping[str, Any]) -> str:
     decision = ev["decision"]
     if decision["outcome"] == "exempt":
         return "exempt"
-    codes = ev.get("http_codes", [])
+    codes = [] if forced else ev.get("http_codes", [])
     if CACHE_MISS_STATUS in codes:
         return "not measured: cache miss"
     if any(int(c) >= 500 for c in codes):
@@ -503,7 +583,8 @@ def check_evidence_controls(records: Mapping[str, Mapping[str, Any]]) -> list[Ou
         if record is None:
             out.append(Outcome(spec.name, "FAIL", "never ran"))
             continue
-        status, reasons = classify(record), _reasons(record)
+        status = classify(record, forced=bool(spec.force))
+        reasons = _reasons(record)
         ev = record.get("evidence") or {}
         problems = []
         if status != spec.status:
@@ -552,12 +633,38 @@ def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
             1.0
         ] * 5:
             problems.append(f"completeness {c}, expected 4 known, 1 unknown, all 1.0")
+    if spec.claimed:
+        problems += _claimed_checks(spec, ev)
     if spec.name.startswith("E12-"):
         rel = _file_name(spec, 1)
         written = {(r, f) for r, f, _ in decision.get("mb_values", [])}
         kept = {tuple(k) for k in decision.get("kept_user_fields", [])}
         if (rel, "title") in written or (rel, "title") not in kept:
             problems.append("the user's title is not kept out of MusicBrainz's values")
+    return problems
+
+
+def _claimed_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
+    """E15/E19/E20/E21 (KAMP-862): looked up by the claimed MBID, no search,
+    decided by the product itself."""
+    problems = []
+    calls = list(ev.get("mb_calls") or [])
+    if not ev.get("lookup_called"):
+        problems.append("never looked up")
+    if any(c != "get_release_by_id" for c in calls):
+        problems.append(f"calls {calls}, expected release lookups only")
+    if spec.name.startswith(_ONE_MBID_LOOKUP) and len(calls) != 1:
+        problems.append(f"{len(calls)} release lookups, expected exactly 1")
+    if ev.get("decided_by") != "product":
+        problems.append("the pipeline made no decision of its own")
+    match = ev.get("match") or {}
+    if not spec.force and match.get("source") != "mbid":
+        problems.append(f"source {match.get('source')!r}, expected 'mbid'")
+    codes = list(ev.get("http_codes") or [])
+    if codes != ([spec.force] if spec.force else []):
+        problems.append(
+            f"http_codes {codes}, expected {[spec.force] if spec.force else []}"
+        )
     return problems
 
 
@@ -1194,6 +1301,9 @@ def run_controls(
                 user_agent=CONTROL_USER_AGENT,
                 min_interval=0.0,
                 withhold=withheld,
+                # KAMP-862: E19's and E21's lookups, the same online and
+                # offline (the cache answers them itself).
+                force=forced_status,
             )
         )
         server = stack.enter_context(CacheServer(cache))

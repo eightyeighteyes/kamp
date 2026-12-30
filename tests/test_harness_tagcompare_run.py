@@ -148,7 +148,12 @@ def test_online_then_offline_runs_agree_and_controls_pass(
     assert summary["reference"]["unmatched_albums"] == [
         {"album": "003 - Untitled Rips", "reason": "no album tag"}
     ]
-    assert summary["kamp_outcomes"]["tagged"] == 2
+    # KAMP-862: a written match is "tagged" (auto-fix) or
+    # "fixed-and-flagged"; both real albums are written.
+    outcomes = summary["kamp_outcomes"]
+    assert (
+        outcomes.get("tagged", 0) + outcomes.get("fixed-and-flagged", 0) == 2
+    ), outcomes
     # KAMP-836: every real album went through the local repair (the clean
     # album's missing totals become the file count, before MusicBrainz).
     repair = _run_info(tmp_path, "run1")["kamp_local_repair"]

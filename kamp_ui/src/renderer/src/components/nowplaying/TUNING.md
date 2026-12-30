@@ -767,3 +767,54 @@ What the numbers say:
 - **Art shown and art hidden cost the same.** The cost is per frame, not per grain.
 - **Shipped at `scale: 0.75`, 20 fps: 19.9% GPU busy**, about 17 points over None and inside the ~20% target, close to Sparks and Wintermute. 20 fps alone was still about 8 points over. Three-quarter resolution (0.56× the pixels) was predicted to land at about 14 points over None and measured about 17. The linear model is a good guide, not exact.
 - **A full-pane gradient rebuilt every frame is expensive.** The breathing plate first drew a new full-pane `createRadialGradient` each frame. It cost about 6 GPU points, CPU cores active rose from 76% to 99%, and package power rose about 10 W. It is now painted on a 64 px-wide canvas and stretched over the pane with `drawImage`. That brought GPU busy back to 20.49% ± 1.53. Cores active still read 99%, which looked like a CPU cost. But `__kampGL.tune({ plate })` then measured solid 20.89% ± 1.82, static 19.39% ± 0.99 and live 20.04% ± 1.00 GPU busy, all within noise. Solid read _higher_ CPU (81% cores active) than live (65%). The 99% was other system activity. `powermetrics` reports CPU for the whole system, not the process, so as with package power (KAMP-776), read GPU busy. **The breathing gradient is effectively free, and it ships.**
+
+---
+
+# Lazerface (KAMP-867)
+
+A laser-portrait photo backdrop: two fans of crisp beams from the bottom corners, a slowly turning grid, a starburst of fine rays and five geometric shards, on a dark field. Every element's colour cycles slowly through the album palette. It is a WebGL shader on the shared base (`webgl/README.md`). The model (layout, motion, re-seed morph, colour cycle and the per-frame uniforms) lives in `src/shared/lazerfaceModel.ts` and is covered by `npm test`. The shader in `lazerface/lazerfaceSpec.ts` only forwards what the model returns.
+
+A track change re-seeds the layout: every position and angle eases from what is on screen to the new layout over `MORPH_S`. A skip mid-morph eases from the current blend. A change while the pane is hidden or paused lands directly. Colours are not re-seeded: a new album's palette arrives through the base's 1 s crossfade, and the cycle carries on over it.
+
+## Model — `lazerfaceModel.ts`
+
+| Knob                                  | Default                  | Effect                                                                                                                                                          |
+| ------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FANS` / `BEAMS_PER_FAN`              | 2 / 7                    | Beam count. Each beam costs per pixel near it, so more beams cost more only where they are.                                                                     |
+| `PERIOD_RANGE_S`                      | 60–150 s                 | Every sweep, drift and turn period is drawn from here. Lower for livelier motion; a test holds natural motion under `CALM_ANGLE_RATE` (0.05 rad/s).             |
+| beam `sweep` amplitude (`makeLayout`) | 0.08–0.16 rad            | How far each beam swings. There is no fan-wide sway: two sinusoids of similar period and opposite phase cancel, and a beam would barely move.                   |
+| fan `centre` / `spread`               | 0.28π–0.42π / 0.2π–0.34π | Where a fan points and how wide it opens. The ranges keep every beam above the horizon; a test asserts it.                                                      |
+| `BURST_RAYS`                          | 18                       | Starburst rays. Must be a whole number, or the angular repeat shows a seam where atan wraps.                                                                    |
+| `SHARD_SIDES`                         | 3, 4, 5, 3, 4            | Fixed per slot, not seeded, because a side count can't be eased. The shader computes the same as `3 + mod(i, 3)`.                                               |
+| `COLOUR_CYCLE_S`                      | 40 s                     | One full trip through the five palette slots (0.125 slots/s, constant). A test holds it at or below 0.2 slots/s.                                                |
+| `COLOUR_PHASES`                       | 9 offsets                | Where each element starts in the cycle, so they are never all one colour. Fixed, so a re-seed never makes a colour jump.                                        |
+| `MORPH_S`                             | 3 s                      | Re-seed length (smoothstep). Shorter moves elements faster; the morph bound `MAX_ANGLE_RATE` (1.2 rad/s) and `MAX_POS_RATE` (0.6 uv/s) are tested across seeds. |
+| strips (`src/shared/sideStrips.ts`)   | 0.04–0.22, 0.78–0.96     | Where the shards and the starburst sit while the art is shown. Shared with Borealis's flicker. With the art hidden they spread over 0.1–0.9 of the width.       |
+
+## Look — `lazerfaceSpec.ts`
+
+The GLSL constants are at the top of `FRAG`:
+
+- `BEAM_W` (0.0022 pane heights) and `BEAM_SPREAD`: the core width at the origin and how much it widens with distance. Every width is floored at one backing pixel and every edge at 1.5 backing pixels, so a swept line doesn't stair or crawl at half resolution.
+- `BEAM_A` (0.6), `BEAM_HALO_A` (0.16) and `BEAM_GLOW` (0.012): core and halo opacity, and the halo radius. The core is lifted toward white on dark themes (the hot centre of a laser).
+- `BEAM_FADE` (1.4 pane heights): how far a beam reaches before it fades.
+- `BEAM_COL_STEP` (0.18 slots): the colour step between neighbouring beams, so a fan reads as a gradient.
+- `GRID_A` (0.16) and `GRID_W`: the grid's opacity, fading toward the top like a floor, and its line width.
+- `BURST_A` (0.38), `BURST_R` (0.45) and `BURST_CORE` (0.35): ray opacity, reach (alternate rays reach half as far) and the centre glow.
+- `SHARD_EDGE_A` (0.75), `SHARD_FILL_A` (0.16) and `SHARD_EDGE_W`: the bright edge, the faint faceted fill, and the edge width.
+- `TITLE_QUIET` (0.8): how far everything is pulled back to `--bg` behind the title text.
+
+Every layer is mixed toward a tint, never added. On a light `--bg` the tint is a deeper tone at 75% opacity, as Borealis does.
+
+## Cost
+
+`resScale` is 0.5 and the frame cap is 30 fps, a starting point: crisp lines need more than the ¼-resolution default. Pixels behind the art are skipped (`GLSL_ART_SKIP`). Per pixel it evaluates the grid, the starburst, 14 beam distance tests (the full beam only within three halo radii) and five shard bounding checks (the polygon only inside one).
+
+Not measured yet. Measure it as described above, against None and Borealis in the same session:
+
+1. None
+2. Lazerface, art shown
+3. Lazerface, art hidden
+4. `__kampGL.tune({ scale: 0.4 })` and `__kampGL.tune({ fps: 20 })`, if art hidden is over the ~20% target
+
+If it is over, try `fps` first (on a dGPU only the frame cap helps, KAMP-778), then `scale`. A lower scale makes every hairline wider in CSS pixels, so check by eye that swept lines don't shimmer.

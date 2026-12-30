@@ -5,7 +5,7 @@ edits docs. The job is a *required* check, so it cannot simply not run: a
 check that never reports leaves the PR pending forever. Instead ci.yml runs
 this script in a cheap `changes` job and gives `sandbox-macos` an `if:` on the
 result; a job skipped by `if:` reports `skipped`, which satisfies a required
-check.
+check. A push to main skips it too (KAMP-871): the PR run already covered it.
 
 The list below is therefore the risk, not the mechanism. It is an *inverse*
 list: only paths that provably cannot be read by the macOS job's tests may be
@@ -82,8 +82,13 @@ def changed_paths(repo: Path) -> list[str]:
 
 def decide(event: str, repo: Path) -> tuple[bool, str]:
     """(run the macOS job?, why it was a fail-open decision, or "")."""
+    if event == "push":
+        # ci.yml triggers `push` for main only (KAMP-871). The PR run already
+        # tested the merge ref, so a post-merge run only doubles the demand for
+        # a scarce runner. This used to be the backstop for what a PR skipped,
+        # but the skip list is docs-only, which cannot break macOS.
+        return False, ""
     if event != "pull_request":
-        # Pushes to main are the backstop for everything a PR skipped.
         return True, f"event {event!r} always runs the macOS job"
     try:
         return needs_macos(changed_paths(repo)), ""

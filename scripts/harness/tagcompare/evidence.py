@@ -695,9 +695,11 @@ def check_direct_calls(results: Mapping[str, Mapping[str, Any]]) -> list[Outcome
             if not any(line.endswith(" via=mbid") for line in r.get("log", [])):
                 problems.append("no ' via=mbid' scoring line")
         else:
-            if r.get("error_type") != "TaggingError":
+            # KAMP-874 typed the failure: still a TaggingError, never the
+            # ReleaseNotFoundError a hydrate that kept the 404 raises.
+            if r.get("error_type") != "NoReleaseFoundError":
                 problems.append(
-                    f"raised {r.get('error_type')!r}, expected TaggingError"
+                    f"raised {r.get('error_type')!r}, expected NoReleaseFoundError"
                 )
             if "none of the files' release MBIDs resolved" not in r.get("error", ""):
                 problems.append(f"error {r.get('error')!r}")

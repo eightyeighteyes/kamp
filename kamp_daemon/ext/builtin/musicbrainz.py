@@ -7,13 +7,20 @@ Writing tags to audio files stays with the pipeline host (pipeline_impl.py)
 AcoustID fingerprinting (tagger.py tier-0) is skipped because it requires
 reading audio file data, which extensions do not have access to.  Tier-1
 (per-track recording search) and tier-2 (album-level search) are used instead
-via the public lookup_release_from_tracks() function.
+via ``tagger.choose_release``.
+
+KAMP-874: :meth:`KampMusicBrainzTagger.resolve` is the one lookup seam. It
+returns the choice (with its ranking and source), each file's place on the
+release and the enriched tracks, so a caller that decides by evidence
+(KAMP-862) sees what the pipeline wrote from. ``tag_release`` is its
+``enriched``. Tests stub it through ``tests/mb_stubs.py``.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
 from kamp_daemon.ext.abc import BaseTagger
@@ -24,9 +31,24 @@ if TYPE_CHECKING:
     # Only imported for type-checking; at runtime we use lazy imports inside
     # methods so the extension probe does not fire on musicbrainzngs side-effects.
     from kamp_core.release_scoring import ObservedTrack
-    from kamp_daemon.tagger import ReleaseInfo, TrackInfo
+    from kamp_daemon.tagger import ReleaseChoice, ReleaseInfo, TrackInfo
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """One release lookup, start to finish (KAMP-874).
+
+    *choice* is the lookup's own ``ReleaseChoice`` (never re-wrapped, so
+    its ranking and source survive), *matches* each track's place on the
+    release (``match_release_tracks``), and *enriched* the tracks with the
+    release applied: exactly what ``tag_release`` returns.
+    """
+
+    choice: ReleaseChoice
+    matches: list[TrackInfo | None]
+    enriched: list[TrackMetadata]
 
 
 class KampMusicBrainzTagger(BaseTagger):
@@ -69,14 +91,30 @@ class KampMusicBrainzTagger(BaseTagger):
             populated from MusicBrainz.  Raises TaggingError on lookup failure
             (propagated to host).
         """
-        # Lazy imports: probe runs at module import time; keep module-level clean.
-        from kamp_daemon.tagger import lookup_release_from_tracks
+        return self.resolve(tracks, copy_keys).enriched
+
+    def resolve(
+        self,
+        tracks: list[TrackMetadata],
+        copy_keys: Sequence[str] | None = None,
+    ) -> Resolution:
+        """Choose a release for *tracks*, pair them with it, and apply it.
+
+        Same arguments, requests and errors as :meth:`tag_release`, which is
+        this call's ``enriched``. ``choose_release`` is read through the
+        module at call time, so the tag-compare evidence child's spy on it
+        (and ``tests/mb_stubs.stub_choose``) fire.
+        """
+        # Lazy import: probe runs at module import time; keep module-level clean.
+        from kamp_daemon import tagger
 
         # Let TaggingError propagate — the host (pipeline_impl.py) is responsible
         # for deciding whether to quarantine on lookup failure.
-        release = lookup_release_from_tracks(observed_tracks(tracks))
+        choice = tagger.choose_release(observed_tracks(tracks))
+        release = choice.release
         matches = match_release_tracks(tracks, release, copy_keys)
-        return [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
+        enriched = [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
+        return Resolution(choice, matches, enriched)
 
 
 def observed_tracks(tracks: Sequence[TrackMetadata]) -> list["ObservedTrack"]:

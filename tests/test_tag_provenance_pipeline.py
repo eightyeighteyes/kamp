@@ -6,8 +6,8 @@ the library scan that follows records them. Each test runs the real
 pipeline against a scratch DB and then scans the library, twice where the
 second scan matters (the KAMP-759 lesson).
 
-Network: MusicBrainz is stubbed at ``KampMusicBrainzTagger.tag_release``,
-and ``tagger._mb_call`` raises (the ``offline`` fixture), as is artwork.
+Network: MusicBrainz is stubbed at ``KampMusicBrainzTagger.resolve``
+(``tests/mb_stubs.py``; ``tag_release`` on the Bandcamp path), and ``tagger._mb_call`` raises (the ``offline`` fixture), as is artwork.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from kamp_core.tag_provenance import user_edits
 from kamp_daemon import mover
 from kamp_daemon.config import Config
 from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
+from tests.mb_stubs import stub_resolve
 from kamp_daemon.pipeline_impl import run
 from tests.test_pipeline_local_repair import (  # noqa: F401 (fixtures)
     TITLES,
@@ -83,7 +84,7 @@ def test_local_repairs_are_recorded_as_heuristic(config: Config, db: Path) -> No
     # the repair writes: track 3's number, track 2's year, 4 and 5's album,
     # and every file's total (which is not a recorded field).
     _damaged_album(_item(config))
-    with patch.object(KampMusicBrainzTagger, "tag_release") as mb:
+    with stub_resolve() as mb:
         run(_item(config), config, index_path=db)
     mb.assert_not_called()
     got = {t: _not_import(s) for t, s in _scan(config, db).items()}
@@ -102,7 +103,7 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
 ) -> None:
     _damaged_album(_item(config), mbid="")
     enriched = _enriched(5, artist="The Band", album="Real Album")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_item(config), config, index_path=db)
     first = _scan(config, db)
     # No "artist" (KAMP-866): MusicBrainz's artist equals the file's "The
@@ -135,7 +136,7 @@ def test_a_credit_that_changes_the_artist_is_recorded_as_mb(
     _damaged_album(_item(config), mbid="")
     enriched = _enriched(5, artist="The Band", album="Real Album")
     enriched[1] = dataclasses.replace(enriched[1], artist="The Band feat. Guest")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_item(config), config, index_path=db)
     sources = _scan(config, db)
     assert sources["Bravo"]["artist"] == "mb"
@@ -145,7 +146,7 @@ def test_a_credit_that_changes_the_artist_is_recorded_as_mb(
 def test_a_conflicting_match_records_only_the_repair(config: Config, db: Path) -> None:
     _damaged_album(_item(config), mbid="")
     conflicting = _enriched(5, artist="Someone Else", album="Other Album")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=conflicting):
+    with stub_resolve(enriched=conflicting):
         run(_item(config), config, index_path=db)
     sources = _scan(config, db)
     assert "mb" not in {s for t in sources.values() for s in t.values()}
@@ -159,7 +160,7 @@ def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
     # the re-drop never reaches this path.
     enriched = _enriched(5, artist="The Band", album="Real Album")
     _damaged_album(_item(config), mbid="")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_item(config), config, index_path=db)
     _scan(config, db)
     assert config.paths.library is not None
@@ -173,7 +174,7 @@ def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
     idx.close()
 
     _damaged_album(_item(config), mbid="")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_item(config), config, index_path=db)
     assert _scan(config, db)["Alpha"]["artist"] == "user"
     idx = LibraryIndex(db)
@@ -237,7 +238,7 @@ def test_a_failed_move_leaves_no_rows_for_the_files_that_stayed(
         return real_move(src, dest)
 
     with (
-        patch.object(KampMusicBrainzTagger, "tag_release"),
+        stub_resolve(),
         patch.object(mover.shutil, "move", flaky),
     ):
         run(_item(config), config, index_path=db)
@@ -265,7 +266,7 @@ def test_a_failed_move_leaves_no_rows_for_the_files_that_stayed(
 def test_a_provenance_failure_never_fails_the_import(config: Config, db: Path) -> None:
     _damaged_album(_item(config))
     with (
-        patch.object(KampMusicBrainzTagger, "tag_release"),
+        stub_resolve(),
         patch.object(
             LibraryIndex, "add_pending_tag_sources", side_effect=RuntimeError("db")
         ),
@@ -280,7 +281,7 @@ def test_without_an_index_the_pipeline_records_nothing(config: Config) -> None:
     # Unit-test and bare-drop runs have no DB: the steps still note sources,
     # and the move simply has nowhere to leave them.
     _damaged_album(_item(config))
-    with patch.object(KampMusicBrainzTagger, "tag_release"):
+    with stub_resolve():
         run(_item(config), config)
     assert config.paths.library is not None
     assert len(list(config.paths.library.rglob("*.mp3"))) == 5

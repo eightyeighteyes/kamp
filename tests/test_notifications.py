@@ -19,7 +19,7 @@ from kamp_daemon.config import (
     MusicBrainzConfig,
     PathsConfig,
 )
-from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
+from tests.mb_stubs import stub_resolve
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline import (
     _NOTIFY_SENTINEL,
@@ -215,11 +215,7 @@ class TestPipelineImplNotifications:
                         with patch(
                             "kamp_daemon.pipeline_impl.is_tagged", return_value=False
                         ):
-                            with patch.object(
-                                KampMusicBrainzTagger,
-                                "tag_release",
-                                side_effect=TaggingError("no match"),
-                            ):
+                            with stub_resolve(raises=TaggingError("no match")):
                                 run_in_subprocess(
                                     path,
                                     config,
@@ -247,10 +243,8 @@ class TestPipelineImplNotifications:
                         with patch(
                             "kamp_daemon.pipeline_impl.is_tagged", return_value=False
                         ):
-                            with patch.object(
-                                KampMusicBrainzTagger,
-                                "tag_release",
-                                return_value=_MOCK_TRACKS,
+                            with stub_resolve(
+                                enriched=_MOCK_TRACKS,
                             ):
                                 with patch(
                                     "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension",
@@ -288,10 +282,8 @@ class TestPipelineImplNotifications:
                         with patch(
                             "kamp_daemon.pipeline_impl.is_tagged", return_value=False
                         ):
-                            with patch.object(
-                                KampMusicBrainzTagger,
-                                "tag_release",
-                                return_value=_MOCK_TRACKS,
+                            with stub_resolve(
+                                enriched=_MOCK_TRACKS,
                             ):
                                 with patch(
                                     "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
@@ -325,10 +317,8 @@ class TestPipelineImplNotifications:
                         with patch(
                             "kamp_daemon.pipeline_impl.is_tagged", return_value=False
                         ):
-                            with patch.object(
-                                KampMusicBrainzTagger,
-                                "tag_release",
-                                return_value=_MOCK_TRACKS,
+                            with stub_resolve(
+                                enriched=_MOCK_TRACKS,
                             ):
                                 with patch(
                                     "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"

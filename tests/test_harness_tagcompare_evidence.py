@@ -495,7 +495,7 @@ def _direct(**m2: Any) -> dict[str, Any]:
         "log": [f"Release scoring: chose {ev._mbid(84051)} ... candidates=1 via=mbid"],
     }
     gone = {
-        "error_type": "TaggingError",
+        "error_type": "NoReleaseFoundError",
         "error": "none of the files' release MBIDs resolved",
         "mb_calls": ["get_release_by_id"],
         "http_codes": [404],
@@ -512,6 +512,13 @@ def test_a_404_escaping_as_release_not_found_fails_m2() -> None:
     # Positive control (d)'s shape: ReleaseNotFoundError is a TaggingError,
     # so only the exact type name can catch it.
     outcomes = ev.check_direct_calls(_direct(error_type="ReleaseNotFoundError"))
+    assert [o.passed for o in outcomes] == [True, False]
+    assert "expected NoReleaseFoundError" in outcomes[1].detail
+
+
+def test_a_bare_tagging_error_fails_m2() -> None:
+    # KAMP-874: the untyped error a tree before the typed errors raises.
+    outcomes = ev.check_direct_calls(_direct(error_type="TaggingError"))
     assert [o.passed for o in outcomes] == [True, False]
 
 

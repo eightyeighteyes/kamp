@@ -34,6 +34,7 @@ from kamp_daemon.tagger import (
 )
 from scripts.harness.tagcompare.reader import write_silent_mp3
 from scripts.harness.tagcompare.standin import Catalogue
+from tests.mb_stubs import stub_choose
 
 TITLES = ["Alpha", "Bravo Charlie", "Delta", "Echo Foxtrot", "Golf"]
 LENGTHS_S = [201, 187, 240, 305, 222]
@@ -97,7 +98,8 @@ class FakeMusicBrainz:
         self.search_override: Callable[[str], dict[str, Any]] | None = None
         #: A merged MBID answers as its target, as MusicBrainz redirects.
         self.aliases: dict[str, str] = {}
-        #: Ids answered as _mb_call answers a 400 (TaggingError, no retry).
+        #: Ids answered as _mb_call answers a 400 (LookupRefusedError, no
+        #: retry).
         self.refused: set[str] = set()
 
     def __call__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -118,7 +120,9 @@ class FakeMusicBrainz:
             mbid = str(args[0])
             self.calls.append(("get", mbid))
             if mbid in self.refused:
-                raise TaggingError("MusicBrainz refused the request (HTTP 400)")
+                raise tagger.LookupRefusedError(
+                    "MusicBrainz refused the request (HTTP 400)"
+                )
             xml = self.catalogue.release_xml(self.aliases.get(mbid, mbid))
             if xml is None:
                 raise tagger.ReleaseNotFoundError(mbid)
@@ -242,7 +246,7 @@ class TestDurationHint:
             return release
 
         ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
-        with patch("kamp_daemon.tagger.lookup_release_from_tracks", lookup):
+        with stub_choose(side_effect=lookup):
             KampMusicBrainzTagger(ctx).tag_release(hints)
         assert seen[0] == [
             ObservedTrack(
@@ -612,14 +616,14 @@ class TestRankByMbid:
         assert choice.release.mbid == _mbid(2)
         assert fake.gets == [_mbid(1), _mbid(2)]
 
-    def test_when_nothing_resolves_it_is_a_plain_tagging_error(
+    def test_when_nothing_resolves_it_is_no_release_found(
         self, fake_mb: Callable[..., FakeMusicBrainz]
     ) -> None:
         fake_mb([])
         with pytest.raises(TaggingError) as raised:
             tagger.rank_by_mbid(_observed(), [_mbid(1)])
-        # Exactly TaggingError: ReleaseNotFoundError is a subclass.
-        assert type(raised.value) is TaggingError
+        # Exactly NoReleaseFoundError, never ReleaseNotFoundError (KAMP-874).
+        assert type(raised.value) is tagger.NoReleaseFoundError
         assert "none of the files' release MBIDs resolved" in str(raised.value)
 
     def test_a_refused_request_propagates(

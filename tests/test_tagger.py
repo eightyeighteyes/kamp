@@ -1029,9 +1029,10 @@ class TestAlbumSearchStopsAtFirstUsableRelease:
         gone = musicbrainzngs.ResponseError(cause=_http_error(404))
         with pytest.raises(TaggingError) as raised:
             self._run(rows, {"r1": gone, "r2": gone})
-        # Exactly TaggingError: before KAMP-861 the first 404 escaped as
-        # ReleaseNotFoundError (a subclass), which isinstance can't tell.
-        assert type(raised.value) is TaggingError
+        # Exactly NoReleaseFoundError: before KAMP-861 the first 404 escaped
+        # as ReleaseNotFoundError (a sibling subclass), which a broad
+        # isinstance can't tell apart (KAMP-874 named the type).
+        assert type(raised.value) is tagger.NoReleaseFoundError
         assert "No parseable MusicBrainz release" in str(raised.value)
 
     def test_a_400_on_the_first_candidate_still_raises_at_once(self) -> None:
@@ -1092,6 +1093,63 @@ class TestAlbumSearchStopsAtFirstUsableRelease:
             assert gets == old_gets[: old_gets.index(release.mbid) + 1]
 
 
+class TestLookupErrorTypes:
+    """KAMP-874: each lookup failure has its own TaggingError subclass, so
+    KAMP-862 can tell "no release" from "MusicBrainz said no" from "could
+    not reach it" without parsing messages. Every one is still a
+    TaggingError, so every existing handler catches the same failures."""
+
+    def test_the_new_types_are_tagging_errors_but_not_release_not_found(
+        self,
+    ) -> None:
+        for cls in (
+            tagger.NoReleaseFoundError,
+            tagger.LookupRefusedError,
+            tagger.LookupUnavailableError,
+        ):
+            assert issubclass(cls, TaggingError)
+            # _hydrate swallows ReleaseNotFoundError; a refusal it swallowed
+            # would change which release is chosen.
+            assert not issubclass(cls, ReleaseNotFoundError)
+            assert not issubclass(ReleaseNotFoundError, cls)
+
+    def test_rank_by_mbid_with_nothing_resolved_is_no_release_found(self) -> None:
+        def gone(*args: Any, **kwargs: Any) -> Any:
+            raise musicbrainzngs.ResponseError(cause=_http_error(404))
+
+        with patch("musicbrainzngs.get_release_by_id", side_effect=gone):
+            with pytest.raises(TaggingError) as raised:
+                tagger.rank_by_mbid([("A", "T", "B")], ["m1"])
+        assert type(raised.value) is tagger.NoReleaseFoundError
+        assert str(raised.value) == "none of the files' release MBIDs resolved"
+
+    def test_messages_are_unchanged(self) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise musicbrainzngs.ResponseError(cause=_http_error(400))
+
+        with pytest.raises(tagger.LookupRefusedError) as raised:
+            tagger._mb_call(refuse)
+        assert str(raised.value).startswith(
+            "MusicBrainz refused the request (HTTP 400): "
+        )
+
+        def busy(*args: Any, **kwargs: Any) -> None:
+            raise musicbrainzngs.NetworkError(cause=_http_error(503))
+
+        with patch("kamp_daemon.tagger.time.sleep"):
+            with pytest.raises(tagger.LookupUnavailableError) as raised2:
+                tagger._mb_call(busy)
+        assert str(raised2.value).startswith(
+            "MusicBrainz request failed after 3 retries: "
+        )
+
+    def test_no_tracks_stays_a_plain_tagging_error(self) -> None:
+        # Unreachable from the pipeline; left untyped (KAMP-862 decides).
+        with pytest.raises(TaggingError) as raised:
+            tagger.choose_release([])
+        assert type(raised.value) is TaggingError
+
+
 def rows_ids(rows: dict[str, Any]) -> list[str]:
     return [r["id"] for r in rows["release-list"]]
 
@@ -1120,14 +1178,14 @@ class TestNoRetryOnDeterministicRefusal:
         assert calls == 1 and sleeps == []  # main made 4 calls, 7 s of back-off
         # Not ReleaseNotFoundError: _hydrate would swallow that and change
         # which release is chosen.
-        assert type(raised) is TaggingError
+        assert type(raised) is tagger.LookupRefusedError
         assert "after 3 retries" not in str(raised) and "400" in str(raised)
 
     def test_a_401_is_not_retried(self) -> None:
         calls, _, raised = self._call(
             musicbrainzngs.AuthenticationError(cause=_http_error(401))
         )
-        assert calls == 1 and type(raised) is TaggingError
+        assert calls == 1 and type(raised) is tagger.LookupRefusedError
 
     def test_a_503_is_still_retried_with_backoff(self) -> None:
         calls, sleeps, raised = self._call(
@@ -1135,6 +1193,7 @@ class TestNoRetryOnDeterministicRefusal:
         )
         assert calls == 4 and sleeps == [1.0, 2.0, 4.0]
         assert "after 3 retries" in str(raised)
+        assert type(raised) is tagger.LookupUnavailableError
 
     def test_a_429_rate_limit_is_still_retried(self) -> None:
         calls, _, _ = self._call(musicbrainzngs.NetworkError(cause=_http_error(429)))

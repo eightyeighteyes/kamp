@@ -46,6 +46,7 @@ from tests.test_pipeline_local_repair import (  # noqa: F401 (fixture)
     config,
 )
 from tests.test_tag_provenance_pipeline import _scan
+from tests.mb_stubs import stub_choose
 
 #: What a pipeline lookup asks for since KAMP-866 (written out, not read
 #: from the product, so a product that drops the include fails here).
@@ -162,7 +163,7 @@ def _hints(rel: dict[str, Any], artists: list[str]) -> list[TrackMetadata]:
 
 def _tag(hints: list[TrackMetadata], release: ReleaseInfo) -> list[TrackMetadata]:
     ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         return KampMusicBrainzTagger(ctx).tag_release(hints)
 
 

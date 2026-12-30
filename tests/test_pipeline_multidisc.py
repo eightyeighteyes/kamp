@@ -1,7 +1,8 @@
 """KAMP-837: multi-disc albums through the live import pipeline.
 
-MusicBrainz is stubbed one level down, at ``lookup_release_from_tracks``,
-so the real builtin tagger, matcher, writer and mover all run. Artwork is
+MusicBrainz is stubbed one level down, at ``tagger.choose_release``
+(``tests/mb_stubs.stub_choose``, KAMP-874), so the real builtin tagger,
+matcher, writer and mover all run. Artwork is
 stubbed (the autouse ``offline`` fixture from the KAMP-836 tests also
 fails any test that reaches MusicBrainz).
 """
@@ -19,10 +20,10 @@ import pytest
 from kamp_core.album_tags import TrackTags
 from kamp_core.tag_reader import read_track_tags
 from kamp_daemon.config import Config
-from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline_impl import run
 from kamp_daemon.tagger import ReleaseInfo, TrackInfo
+from tests.mb_stubs import stub_choose, stub_resolve
 from tests.test_pipeline_local_repair import _mp3, config, offline  # noqa: F401
 
 DISC_TITLES = (("One A", "One B", "One C"), ("Two A", "Two B", "Two C"))
@@ -62,9 +63,7 @@ def _release(
 
 @pytest.fixture
 def mb() -> Iterator[Any]:
-    with patch(
-        "kamp_daemon.tagger.lookup_release_from_tracks", return_value=_release()
-    ) as lookup:
+    with stub_choose(_release()) as lookup:
         yield lookup
 
 
@@ -166,7 +165,7 @@ def test_an_applied_musicbrainz_release_sets_the_disc_count_over_the_folders(
     item = config.paths.watch_folder / "Two Disc Set"
     _two_disc_item(item, tpos=False)
     release = _release(DISC_TITLES + (("Bonus A",),))
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         run(item, config)
     tracks = _library(config)
     assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 3)] * 3 + [
@@ -184,7 +183,7 @@ def test_a_release_the_gate_skips_leaves_the_folder_disc_count(
     item = config.paths.watch_folder / "Two Disc Set"
     _two_disc_item(item, tpos=False)
     release = _release(DISC_TITLES + (("Bonus A",),), artist="Someone Else")
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         run(item, config)
     tracks = _library(config)
     assert len(tracks) == 6
@@ -296,7 +295,7 @@ def test_an_unmatched_unnumbered_track_gets_no_zero_track_number(
         _mp3(item / f"{t}.mp3", album="Loose", artist="Band", title=t)
     # Same names as the files, so the conflict gate lets the write through.
     release = _release((("Morning", "Noon", "Night"),), artist="Band", title="Loose")
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         run(item, config)
     moved = list(config.paths.library.rglob("*.mp3"))
     assert len(moved) == 3
@@ -319,7 +318,7 @@ def test_a_full_file_date_survives_a_year_only_release_date(
         tags.add(id3.TDRC(encoding=3, text=["2001-10-22"]))
         tags.save(str(p))
     release = _release(date="2001")
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         run(item, config)
     assert {t.date for t in _library(config)} == {"2001-10-22"}
 
@@ -345,7 +344,7 @@ def test_a_tagger_returning_old_shape_metadata_keeps_the_files_disc(
         TrackMetadata(f"T{n}", "Band", "Late Disc", "Band", "2001", n, f"r{n}")
         for n in (1, 2)
     ]
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=old_shape):
+    with stub_resolve(enriched=old_shape):
         run(item, config)
     tracks = _library(config)
     assert [(t.disc_number, t.disc_total) for t in tracks] == [(2, 2), (2, 2)]

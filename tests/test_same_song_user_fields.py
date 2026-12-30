@@ -56,7 +56,7 @@ from tests.mb_stubs import stub_resolve
 from kamp_daemon.pipeline_impl import run
 from tests.test_pipeline_local_repair import (  # noqa: F401 (fixtures)
     _damaged_album,
-    _enriched,
+    _release,
     config,
     offline,
 )
@@ -393,8 +393,8 @@ def _mb_album(config: Config) -> Path:
 def test_unedited_fields_take_the_import_and_the_release_id_lands(
     config: Config, db: Path, client: TestClient
 ) -> None:
-    enriched = _enriched(2, artist="The Band", album="Real Album")
-    with stub_resolve(enriched=enriched):
+    release = _release(2, artist="The Band", album="Real Album")
+    with stub_resolve(release=release):
         run(_mb_album(config), config, index_path=db)
     _scan(config, db)
     assert _edit_artist(client, _id(db, "Alpha"), "My Name").status_code == 200
@@ -405,7 +405,7 @@ def test_unedited_fields_take_the_import_and_the_release_id_lands(
         json={"mb_release_id": "rel-X", "label": "My Label"},
     )
     assert resp.status_code == 200, resp.text
-    with stub_resolve(enriched=enriched):
+    with stub_resolve(release=release):
         run(_mb_album(config), config, index_path=db)
     _scan_twice(config, db)
     tracks = _tracks(db)
@@ -417,7 +417,9 @@ def test_unedited_fields_take_the_import_and_the_release_id_lands(
         assert (t["mb_release_id"], t["sources"]["mb_release_id"]) == ("rel-mb", "mb")
         # ... and the user's label stays.
         assert (t["label"], t["sources"]["label"]) == ("My Label", "user")
-        assert t["sources"]["title"] == "mb"
+        # KAMP-862: the files already carried the recording titles, so the
+        # read-back notes no title change.
+        assert t["sources"]["title"] == "import"
 
 
 # --------------------------------------------------------- the sibling set

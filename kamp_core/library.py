@@ -429,6 +429,10 @@ class ReviewConflict(ValueError):
 #: left by a failed write can mislabel the next change to that file.
 PENDING_TAG_SOURCE_TTL = 3600.0
 
+#: Deterministic failures (a ValueError from save_review) a pending review
+#: may have before it is dropped (KAMP-862). Transient errors don't count.
+PENDING_REVIEW_MAX_ATTEMPTS = 3
+
 #: Settings key holding the time of the last *complete* wishlist walk
 #: (KAMP-666). Owned here rather than by the daemon so clear_wishlist() can
 #: drop the rows and the freshness marker together — see its docstring.
@@ -943,6 +947,31 @@ CREATE TABLE IF NOT EXISTS pending_tag_sources (
     source     TEXT NOT NULL,
     created_at REAL NOT NULL,
     PRIMARY KEY (uri, field)
+) WITHOUT ROWID;
+
+-- Review handoff for an album the import flagged or held (KAMP-862). The
+-- pipeline writes it before the move, keyed by each member's destination
+-- uri, because the tracks have no id until a scan indexes them. The scan
+-- that finds every readable member indexed saves the review
+-- (apply_pending_reviews) and deletes the row in the same transaction. A
+-- row past PENDING_TAG_SOURCE_TTL is saved with the members that resolved,
+-- or deleted. attempts counts deterministic failures only (a ValueError
+-- from save_review); at three the row is deleted. No schema version: both
+-- tables are created on every open, and an older build ignores them.
+CREATE TABLE IF NOT EXISTS pending_curation_reviews (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload_json TEXT    NOT NULL,
+    created_at   REAL    NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pending_curation_review_members (
+    pending_id INTEGER NOT NULL
+               REFERENCES pending_curation_reviews(id) ON DELETE CASCADE,
+    uri        TEXT    NOT NULL,
+    readable   INTEGER NOT NULL,
+    PRIMARY KEY (pending_id, uri)
 ) WITHOUT ROWID;
 
 -- User-defined playlists (KAMP-441). Local-only; Bandcamp playlist sync is future work.
@@ -4658,6 +4687,40 @@ class LibraryIndex:
         (review F11).
         """
         self._require_store()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            rid = self._save_review_locked(
+                track_ids,
+                decision=decision,
+                evidence=evidence,
+                candidate_mbid=candidate_mbid,
+                changes=changes,
+                replaces=replaces,
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            self._drop_review_notice()
+            raise
+        self._review_changed()
+        self._flush_review_notice()
+        return rid
+
+    def _save_review_locked(
+        self,
+        track_ids: "Iterable[int]",
+        *,
+        decision: Any,
+        evidence: Any = None,
+        candidate_mbid: str = "",
+        changes: "Iterable[cr.ReviewChange | Mapping[str, Any]]" = (),
+        replaces: "Iterable[int] | int | None" = None,
+    ) -> int:
+        """:meth:`save_review` inside the caller's BEGIN IMMEDIATE; no commit.
+
+        Shared with :meth:`apply_pending_reviews` (KAMP-862), whose claim
+        deletes the pending row in the same transaction.
+        """
         ids = list(dict.fromkeys(int(t) for t in track_ids))
         if not ids:
             raise ValueError("a review needs at least one track")
@@ -4685,101 +4748,336 @@ class LibraryIndex:
             },
             sort_keys=True,
         )
-        try:
-            self._conn.execute("BEGIN IMMEDIATE")
-            values = self._tag_values(ids)
-            missing = [t for t in ids if t not in values]
-            if missing:
-                raise ValueError(f"no such tracks: {missing}")
-            others = {m["review_id"] for m in self._active_memberships(ids)} - replaced
-            if others:
-                raise ReviewConflict(
-                    f"tracks already belong to active review(s) {sorted(others)}"
-                )
-            replaced = {
-                rid
-                for rid in replaced
-                if (row := self._review_row(rid)) is not None
-                and row["status"] != cr.RESOLVED
-            }
-            merged = self._carry_forward(wanted, replaced, set(ids))
-            per_track = {
-                tid: cr.track_state_hash(dict(zip(TAG_FIELDS, v)))
-                for tid, v in values.items()
-            }
-            first = dict(zip(TAG_FIELDS, values[ids[0]]))
-            now = _time.time()
-            album_ids = set(self._album_ids_of(ids).values())
-            album_size = (
-                int(
-                    self._conn.execute(
-                        "SELECT COUNT(*) FROM tracks WHERE album_id IN ("
-                        + ",".join("?" * len(album_ids))
-                        + ")",
-                        sorted(album_ids),
-                    ).fetchone()[0]
-                )
-                if album_ids
-                else 0
+        values = self._tag_values(ids)
+        missing = [t for t in ids if t not in values]
+        if missing:
+            raise ValueError(f"no such tracks: {missing}")
+        others = {m["review_id"] for m in self._active_memberships(ids)} - replaced
+        if others:
+            raise ReviewConflict(
+                f"tracks already belong to active review(s) {sorted(others)}"
             )
-            cur = self._conn.execute(
-                "INSERT INTO curation_reviews (status, outcome, reasons_json,"
-                " evidence_json, evidence_version, candidate_mbid, state_hash,"
-                " track_count, album_track_count, album_artist_label, album_label,"
-                " created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    cr.OPEN,
-                    str(decision_json.get("outcome", "")),
-                    json.dumps([str(r) for r in decision_json.get("reasons", [])]),
-                    evidence_json,
-                    cr.EVIDENCE_VERSION,
-                    candidate_mbid,
-                    cr.album_state_hash(per_track),
-                    len(ids),
-                    album_size,
-                    str(first["album_artist"] or ""),
-                    str(first["album"] or ""),
-                    now,
-                    now,
-                ),
-            )
-            rid = int(cur.lastrowid or 0)
-            if replaced:
-                ph = ",".join("?" * len(replaced))
+        replaced = {
+            rid
+            for rid in replaced
+            if (row := self._review_row(rid)) is not None
+            and row["status"] != cr.RESOLVED
+        }
+        merged = self._carry_forward(wanted, replaced, set(ids))
+        per_track = {
+            tid: cr.track_state_hash(dict(zip(TAG_FIELDS, v)))
+            for tid, v in values.items()
+        }
+        first = dict(zip(TAG_FIELDS, values[ids[0]]))
+        now = _time.time()
+        album_ids = set(self._album_ids_of(ids).values())
+        album_size = (
+            int(
                 self._conn.execute(
-                    f"UPDATE curation_reviews SET status = ?, resolution = ?,"
-                    f" updated_at = ? WHERE id IN ({ph})",
-                    (cr.RESOLVED, cr.SUPERSEDED, now, *sorted(replaced)),
-                )
-            self._conn.executemany(
-                "INSERT INTO curation_review_tracks (review_id, track_id, state_hash)"
-                " VALUES (?, ?, ?)",
-                [(rid, tid, per_track[tid]) for tid in ids],
+                    "SELECT COUNT(*) FROM tracks WHERE album_id IN ("
+                    + ",".join("?" * len(album_ids))
+                    + ")",
+                    sorted(album_ids),
+                ).fetchone()[0]
             )
+            if album_ids
+            else 0
+        )
+        cur = self._conn.execute(
+            "INSERT INTO curation_reviews (status, outcome, reasons_json,"
+            " evidence_json, evidence_version, candidate_mbid, state_hash,"
+            " track_count, album_track_count, album_artist_label, album_label,"
+            " created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                cr.OPEN,
+                str(decision_json.get("outcome", "")),
+                json.dumps([str(r) for r in decision_json.get("reasons", [])]),
+                evidence_json,
+                cr.EVIDENCE_VERSION,
+                candidate_mbid,
+                cr.album_state_hash(per_track),
+                len(ids),
+                album_size,
+                str(first["album_artist"] or ""),
+                str(first["album"] or ""),
+                now,
+                now,
+            ),
+        )
+        rid = int(cur.lastrowid or 0)
+        if replaced:
+            ph = ",".join("?" * len(replaced))
+            self._conn.execute(
+                f"UPDATE curation_reviews SET status = ?, resolution = ?,"
+                f" updated_at = ? WHERE id IN ({ph})",
+                (cr.RESOLVED, cr.SUPERSEDED, now, *sorted(replaced)),
+            )
+        self._conn.executemany(
+            "INSERT INTO curation_review_tracks (review_id, track_id, state_hash)"
+            " VALUES (?, ?, ?)",
+            [(rid, tid, per_track[tid]) for tid in ids],
+        )
+        self._conn.executemany(
+            "INSERT INTO curation_review_changes (review_id, track_id, field,"
+            " previous_json, new_json, previous_source) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    rid,
+                    ch.track_id,
+                    ch.field,
+                    json.dumps(cr.to_jsonable(ch.previous)),
+                    json.dumps(cr.to_jsonable(ch.new)),
+                    ch.previous_source,
+                )
+                for ch in merged
+            ],
+        )
+        return rid
+
+    # ---- pending reviews (KAMP-862): the import's handoff to the scan
+
+    def add_pending_review(
+        self,
+        payload: Mapping[str, Any],
+        members: "Iterable[tuple[Path | str, bool]]",
+        changes: "Iterable[tuple[Path | str, str, Any, Any]]" = (),
+    ) -> int:
+        """Leave a flagged or held album's review for the scan. Commits.
+
+        *members* are (destination, readable); *changes* (destination,
+        field, previous, new) with DB-form values. Both are keyed by the
+        NFC uri, like pending tag sources, and resolved to track ids by the
+        scan that indexes them (:meth:`apply_pending_reviews`). Call BEFORE
+        the move. Returns the pending row's id.
+        """
+        body = dict(payload)
+        body["changes"] = [
+            [_pending_uri_key(uri), str(name), cr.to_jsonable(old), cr.to_jsonable(new)]
+            for uri, name, old, new in changes
+        ]
+        rows = {_pending_uri_key(uri): bool(ok) for uri, ok in members}
+        try:
+            cur = self._conn.execute(
+                "INSERT INTO pending_curation_reviews (payload_json, created_at)"
+                " VALUES (?, ?)",
+                (json.dumps(body, sort_keys=True), _time.time()),
+            )
+            pid = int(cur.lastrowid or 0)
             self._conn.executemany(
-                "INSERT INTO curation_review_changes (review_id, track_id, field,"
-                " previous_json, new_json, previous_source) VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        rid,
-                        ch.track_id,
-                        ch.field,
-                        json.dumps(cr.to_jsonable(ch.previous)),
-                        json.dumps(cr.to_jsonable(ch.new)),
-                        ch.previous_source,
-                    )
-                    for ch in merged
-                ],
+                "INSERT OR REPLACE INTO pending_curation_review_members"
+                " (pending_id, uri, readable) VALUES (?, ?, ?)",
+                [(pid, uri, int(ok)) for uri, ok in rows.items()],
             )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
-            self._drop_review_notice()
             raise
+        return pid
+
+    def discard_pending_review_members(
+        self, pending_id: int, uris: "Iterable[Path | str]"
+    ) -> None:
+        """Drop members whose file never moved; a row left empty goes too. Commits."""
+        keys = [(pending_id, _pending_uri_key(u)) for u in uris]
+        try:
+            self._conn.executemany(
+                "DELETE FROM pending_curation_review_members"
+                " WHERE pending_id = ? AND uri = ?",
+                keys,
+            )
+            self._conn.execute(
+                "DELETE FROM pending_curation_reviews WHERE id = ? AND NOT EXISTS"
+                " (SELECT 1 FROM pending_curation_review_members"
+                " WHERE pending_id = ?)",
+                (pending_id, pending_id),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def pending_review_ids(self) -> list[int]:
+        """The pending review rows still waiting, oldest first."""
+        return [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT id FROM pending_curation_reviews ORDER BY id"
+            )
+        ]
+
+    def apply_pending_reviews(self) -> int:
+        """Save every pending review whose members are indexed; the number saved.
+
+        Called at the end of every :meth:`LibraryScanner.scan`. Never
+        raises: a review must not break a scan. Per row:
+
+        - **The gate.** A readable member whose uri no track source has
+          yet leaves the row for a later scan, while the row is younger
+          than ``PENDING_TAG_SOURCE_TTL``. For a first drop that is exact:
+          the uris are new until the scan that reads the moved files.
+        - **Aged rows**, judged here, after a scan has run: saved with the
+          members that resolved when at least one readable one did,
+          otherwise deleted with a warning.
+        - **The claim**: one BEGIN IMMEDIATE re-reads the row (a peer scan
+          may have taken it), deletes it and saves the review, so two
+          overlapping scans save one review.
+        - **Failures**: ``ReviewConflict`` (the album already has an active
+          review, e.g. a re-drop) deletes the row at once and keeps the
+          existing review. Any other ``ValueError`` is deterministic and
+          counts an attempt; the third deletes the row. Anything else (a
+          locked database) is transient: the row waits, uncounted.
+        """
+        try:
+            if not self._curation_tables_present():
+                return 0
+            pending = self.pending_review_ids()
+        except Exception:  # pragma: no cover - a scan must never fail here
+            logger.warning("Reading pending reviews failed", exc_info=True)
+            return 0
+        saved = 0
+        for pid in pending:
+            try:
+                saved += self._apply_pending_review(pid)
+            except Exception:
+                logger.warning("Saving pending review %d failed", pid, exc_info=True)
+        return saved
+
+    def _pending_member_ids(self, uris: "Sequence[str]") -> dict[str, int]:
+        """NFC uri -> track id, for the uris some track source already has.
+
+        A source stores the on-disk spelling, so both normal forms are asked.
+        """
+        import unicodedata
+
+        out: dict[str, int] = {}
+        for key in uris:
+            spellings = list(dict.fromkeys([key, unicodedata.normalize("NFD", key)]))
+            ph = ",".join("?" * len(spellings))
+            row = self._conn.execute(
+                f"SELECT track_id FROM track_sources WHERE uri IN ({ph})"
+                " ORDER BY id LIMIT 1",
+                spellings,
+            ).fetchone()
+            if row is not None:
+                out[key] = int(row[0])
+        return out
+
+    def _apply_pending_review(self, pid: int) -> int:
+        """One row of :meth:`apply_pending_reviews`: 1 when it was saved."""
+        row = self._conn.execute(
+            "SELECT payload_json, created_at, attempts FROM pending_curation_reviews"
+            " WHERE id = ?",
+            (pid,),
+        ).fetchone()
+        if row is None:
+            return 0
+        members = [
+            (str(r[0]), bool(r[1]))
+            for r in self._conn.execute(
+                "SELECT uri, readable FROM pending_curation_review_members"
+                " WHERE pending_id = ? ORDER BY uri",
+                (pid,),
+            )
+        ]
+        resolved = self._pending_member_ids([uri for uri, _ in members])
+        waiting = [uri for uri, ok in members if ok and uri not in resolved]
+        aged = _time.time() - float(row["created_at"]) > PENDING_TAG_SOURCE_TTL
+        if waiting and not aged:
+            return 0
+        if not any(ok and uri in resolved for uri, ok in members):
+            self._delete_pending_review(pid)
+            logger.warning(
+                "Pending review %d: none of its tracks were indexed in time; dropped",
+                pid,
+            )
+            return 0
+        payload = json.loads(row["payload_json"])
+        ids = [resolved[uri] for uri, _ in members if uri in resolved]
+        changes = [
+            {"track_id": resolved[uri], "field": name, "previous": old, "new": new}
+            for uri, name, old, new in payload.get("changes", [])
+            if uri in resolved
+        ]
+        evidence = {
+            "album": payload.get("evidence"),
+            "not_undoable": list(payload.get("not_undoable", [])),
+        }
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM pending_curation_reviews WHERE id = ?", (pid,)
+                ).fetchone()
+                is None
+            ):
+                # Another scan claimed it first.
+                self._conn.commit()
+                return 0
+            self._delete_pending_rows(pid)
+            self._save_review_locked(
+                ids,
+                decision=payload["decision"],
+                evidence=evidence,
+                candidate_mbid=str(payload.get("candidate_mbid", "")),
+                changes=changes,
+            )
+            self._conn.commit()
+        except ReviewConflict:
+            self._conn.rollback()
+            self._drop_review_notice()
+            self._delete_pending_review(pid)
+            logger.info(
+                "Pending review %d: album already under review;"
+                " the existing review is kept",
+                pid,
+            )
+            return 0
+        except ValueError as exc:
+            self._conn.rollback()
+            self._drop_review_notice()
+            attempts = int(row["attempts"]) + 1
+            if attempts >= PENDING_REVIEW_MAX_ATTEMPTS:
+                self._delete_pending_review(pid)
+                logger.error(
+                    "Pending review %d could not be saved after %d attempts; dropped: %s",
+                    pid,
+                    attempts,
+                    exc,
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE pending_curation_reviews SET attempts = ?, last_error = ?"
+                    " WHERE id = ?",
+                    (attempts, str(exc), pid),
+                )
+                self._conn.commit()
+            return 0
+        except Exception:
+            # Transient (a locked database, a peer's migration): the row
+            # waits for the next scan and no attempt is counted.
+            self._conn.rollback()
+            self._drop_review_notice()
+            logger.warning("Pending review %d: will retry", pid, exc_info=True)
+            return 0
         self._review_changed()
         self._flush_review_notice()
-        return rid
+        return 1
+
+    def _delete_pending_rows(self, pid: int) -> None:
+        """Delete a pending row and its members, in the caller's transaction.
+
+        The members go explicitly: a connection opened with foreign keys
+        off would not cascade.
+        """
+        self._conn.execute(
+            "DELETE FROM pending_curation_review_members WHERE pending_id = ?", (pid,)
+        )
+        self._conn.execute("DELETE FROM pending_curation_reviews WHERE id = ?", (pid,))
+
+    def _delete_pending_review(self, pid: int) -> None:
+        self._delete_pending_rows(pid)
+        self._conn.commit()
 
     def _carry_forward(
         self,
@@ -14582,6 +14880,10 @@ class LibraryScanner:
                 logger.info("Pruned %d empty album(s) after scan removals", pruned)
 
         unchanged = len(on_disk & in_index) - len(to_update)
+
+        # KAMP-862: an imported album's review waits for the scan that
+        # indexes its tracks. Every scan tries, and the gate decides.
+        self._index.apply_pending_reviews()
 
         return ScanResult(
             added=added,

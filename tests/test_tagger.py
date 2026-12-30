@@ -31,7 +31,6 @@ from kamp_daemon.tagger import (
     _write_m4a_tags,
     _write_ogg_tags,
     _write_tags,
-    is_tagged,
     lookup_release_by_mbid,
     read_release_mbids,
     read_track_metadata_from_file,
@@ -1143,6 +1142,28 @@ class TestLookupErrorTypes:
             "MusicBrainz request failed after 3 retries: "
         )
 
+    def test_a_transport_value_error_escapes_hydrate(self) -> None:
+        # KAMP-862: a broker ValueError (a programming error) used to be
+        # swallowed as an unparseable candidate, so rank_by_mbid read "no
+        # release found". It reaches the pipeline's mapping now.
+        def broken(fn: Any, args: Any, kwargs: Any) -> Any:
+            raise ValueError("the broker refused 'get_release_by_id'")
+
+        previous = tagger.set_mb_transport(broken)
+        try:
+            with pytest.raises(ValueError, match="broker refused"):
+                tagger.rank_by_mbid([("A", "T", "B")], ["m1"])
+        finally:
+            tagger.set_mb_transport(previous)
+
+    def test_a_malformed_body_is_still_skipped(self) -> None:
+        def body(*args: Any, **kwargs: Any) -> Any:
+            return {"no-release": {}}
+
+        with patch("musicbrainzngs.get_release_by_id", side_effect=body):
+            with pytest.raises(tagger.NoReleaseFoundError):
+                tagger.rank_by_mbid([("A", "T", "B")], ["m1"])
+
     def test_no_tracks_stays_a_plain_tagging_error(self) -> None:
         # Unreachable from the pipeline; left untyped (KAMP-862 decides).
         with pytest.raises(TaggingError) as raised:
@@ -1304,76 +1325,6 @@ class TestWriteTagsEdgeCases:
         assert str(tags["TALB"]) == "Album"
 
 
-class TestIsTagged:
-    def test_mp3_with_mbid_returns_true(self, tmp_path: Path) -> None:
-        """is_tagged returns True when the MP3 has a MusicBrainz Release Id frame."""
-        mp3 = tmp_path / "01.mp3"
-        mp3.write_bytes(b"\xff\xfb" * 64)
-        tags = id3.ID3()
-        tags["TXXX:MusicBrainz Release Id"] = id3.TXXX(
-            encoding=3, desc="MusicBrainz Release Id", text="abc-123"
-        )
-        tags.save(str(mp3))
-
-        assert is_tagged(mp3) is True
-
-    def test_mp3_without_mbid_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the MP3 has no MusicBrainz Release Id."""
-        mp3 = tmp_path / "01.mp3"
-        mp3.write_bytes(b"\xff\xfb" * 64)
-        id3.ID3().save(str(mp3))
-
-        assert is_tagged(mp3) is False
-
-    def test_m4a_with_mbid_returns_true(self, tmp_path: Path) -> None:
-        """is_tagged returns True when the M4A has a MusicBrainz Release Id tag."""
-        m4a = tmp_path / "01.m4a"
-        m4a.write_bytes(b"\x00" * 32)
-
-        mock_mp4 = MagicMock()
-        mock_mp4.tags = {"----:com.apple.iTunes:MusicBrainz Release Id": [b"abc-123"]}
-
-        with patch("kamp_daemon.tagger.mutagen.mp4.MP4", return_value=mock_mp4):
-            assert is_tagged(m4a) is True
-
-    def test_m4a_without_mbid_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the M4A has no MusicBrainz Release Id tag."""
-        m4a = tmp_path / "01.m4a"
-        m4a.write_bytes(b"\x00" * 32)
-
-        mock_mp4 = MagicMock()
-        mock_mp4.tags = {}
-
-        with patch("kamp_daemon.tagger.mutagen.mp4.MP4", return_value=mock_mp4):
-            assert is_tagged(m4a) is False
-
-    def test_m4a_with_none_tags_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when M4A tags object is None."""
-        m4a = tmp_path / "01.m4a"
-        m4a.write_bytes(b"\x00" * 32)
-
-        mock_mp4 = MagicMock()
-        mock_mp4.tags = None
-
-        with patch("kamp_daemon.tagger.mutagen.mp4.MP4", return_value=mock_mp4):
-            assert is_tagged(m4a) is False
-
-    def test_unsupported_format_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False for unsupported file formats."""
-        flac = tmp_path / "track.flac"
-        flac.write_bytes(b"fLaC")
-
-        assert is_tagged(flac) is False
-
-    def test_read_error_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when reading the file raises an exception."""
-        mp3 = tmp_path / "01.mp3"
-        mp3.write_bytes(b"\xff\xfb" * 64)
-
-        with patch("kamp_daemon.tagger.id3.ID3", side_effect=Exception("corrupt")):
-            assert is_tagged(mp3) is False
-
-
 class TestReadReleaseMbids:
     def test_mp3_returns_correct_mbids(self, tmp_path: Path) -> None:
         """read_release_mbids extracts both release and release-group IDs from MP3."""
@@ -1446,41 +1397,6 @@ class TestReadReleaseMbids:
 
         assert rel == "rel-flac"
         assert rg == "rg-flac"
-
-
-class TestIsTaggedFlac:
-    def test_flac_with_mbid_returns_true(self, tmp_path: Path) -> None:
-        """is_tagged returns True when the FLAC has a MUSICBRAINZ_ALBUMID tag."""
-        flac = tmp_path / "01.flac"
-        flac.write_bytes(b"fLaC")
-
-        mock_flac = MagicMock()
-        mock_flac.tags = {"MUSICBRAINZ_ALBUMID": ["rel-123"]}
-
-        with patch("kamp_daemon.tagger.mutagen.flac.FLAC", return_value=mock_flac):
-            assert is_tagged(flac) is True
-
-    def test_flac_without_mbid_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the FLAC has no MUSICBRAINZ_ALBUMID tag."""
-        flac = tmp_path / "01.flac"
-        flac.write_bytes(b"fLaC")
-
-        mock_flac = MagicMock()
-        mock_flac.tags = {}
-
-        with patch("kamp_daemon.tagger.mutagen.flac.FLAC", return_value=mock_flac):
-            assert is_tagged(flac) is False
-
-    def test_flac_with_none_tags_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the FLAC tags object is None."""
-        flac = tmp_path / "01.flac"
-        flac.write_bytes(b"fLaC")
-
-        mock_flac = MagicMock()
-        mock_flac.tags = None
-
-        with patch("kamp_daemon.tagger.mutagen.flac.FLAC", return_value=mock_flac):
-            assert is_tagged(flac) is False
 
 
 class TestTagDirectoryFlac:
@@ -1653,47 +1569,6 @@ class TestTagDirectoryFlac:
         assert tags["TOTALDISCS"] == ["1"]
         assert "TOTALTRACKS" not in tags  # total_tracks=0 → omitted
         assert "MUSICBRAINZ_TRACKID" not in tags
-
-
-class TestIsTaggedOgg:
-    def test_ogg_with_mbid_returns_true(self, tmp_path: Path) -> None:
-        """is_tagged returns True when the OGG has a MUSICBRAINZ_ALBUMID tag."""
-        ogg = tmp_path / "01.ogg"
-        ogg.write_bytes(b"OggS")
-
-        mock_ogg = MagicMock()
-        mock_ogg.tags = {"MUSICBRAINZ_ALBUMID": ["rel-123"]}
-
-        with patch(
-            "kamp_daemon.tagger.mutagen.oggvorbis.OggVorbis", return_value=mock_ogg
-        ):
-            assert is_tagged(ogg) is True
-
-    def test_ogg_without_mbid_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the OGG has no MUSICBRAINZ_ALBUMID tag."""
-        ogg = tmp_path / "01.ogg"
-        ogg.write_bytes(b"OggS")
-
-        mock_ogg = MagicMock()
-        mock_ogg.tags = {}
-
-        with patch(
-            "kamp_daemon.tagger.mutagen.oggvorbis.OggVorbis", return_value=mock_ogg
-        ):
-            assert is_tagged(ogg) is False
-
-    def test_ogg_with_none_tags_returns_false(self, tmp_path: Path) -> None:
-        """is_tagged returns False when the OGG tags object is None."""
-        ogg = tmp_path / "01.ogg"
-        ogg.write_bytes(b"OggS")
-
-        mock_ogg = MagicMock()
-        mock_ogg.tags = None
-
-        with patch(
-            "kamp_daemon.tagger.mutagen.oggvorbis.OggVorbis", return_value=mock_ogg
-        ):
-            assert is_tagged(ogg) is False
 
 
 class TestReadReleaseMbidsOgg:

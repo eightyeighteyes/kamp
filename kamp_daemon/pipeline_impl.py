@@ -12,35 +12,48 @@ import dataclasses
 import json
 import logging
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from kamp_core.library import DownloadOverrides, LibraryIndex, PendingIngest
+    from kamp_core.album_evidence import (
+        AlbumDecision,
+        AlbumEvidence,
+        LookupOutcome,
+        MatchSource,
+    )
+    from kamp_core.album_tags import TrackTags
+    from kamp_core.library import (
+        DownloadOverrides,
+        LibraryIndex,
+        PendingIngest,
+        Track,
+    )
 
-from kamp_core.album_normalizer import (
-    assess_album,
-    copy_key,
-    effective_release_date,
-    patches_for_import,
-)
-from kamp_core.tag_provenance import TagSource, from_patch_field
+# Imported as modules and read at call time, so the tag-compare evidence
+# child's spies on decide/build_album_evidence fire (KAMP-862).
+from kamp_core import album_evidence
+from kamp_core.album_normalizer import copy_key, effective_release_date
+from kamp_core.tag_provenance import TAG_FIELDS, TagSource, from_patch_field
 from kamp_core.tag_reader import read_album_tags
 from kamp_core.tag_writer import apply_patches_to_files
 
 from .artwork import ArtworkError, _detect_mime, _embed, find_local_artwork
 from .config import Config
 from .ext.builtin.coverart import KampCoverArtArchive
-from .ext.builtin.musicbrainz import KampMusicBrainzTagger
+from .ext.builtin.musicbrainz import KampMusicBrainzTagger, Resolution
 from .ext.context import KampGround, PlaybackSnapshot
 from .ext.types import ArtworkQuery, ArtworkResult, TrackMetadata
 from .extractor import ExtractionError, extract, find_audio_files
 from .mover import MoveError, move_to_library
 from .tagger import (
+    LookupRefusedError,
+    LookupUnavailableError,
+    NoReleaseFoundError,
     TaggingError,
-    is_tagged,
     read_release_mbids,
     read_track_metadata_from_file,
     write_sale_item_id,
@@ -77,39 +90,30 @@ def _note(sources: TagSources | None, path: Path, fields: dict[str, TagSource]) 
         sources.setdefault(path, {}).update(fields)
 
 
-def _mb_asserted(track: TrackMetadata, hint: TrackMetadata) -> dict[str, TagSource]:
-    """The fields an approved MusicBrainz overwrite writes into a file.
+def read_indexable_track(path: Path) -> "Track | None":
+    """The scanner's own read of *path* (``library.read_indexable_track``).
 
-    Mirrors ``write_tags_from_track_metadata``: the names, a date, number
-    or id only when MusicBrainz knows it (a 0 or "" leaves the file's own
-    value, which is then not MusicBrainz's).
-
-    KAMP-866: ``artist`` is ``mb`` only when a credit changed the file's
-    value (*hint* is the track as dropped). ``mb`` means MusicBrainz changed
-    the value; a credit equal to the file's artist, or no credit (the file's
-    artist kept), leaves the value as the file delivered it, ``import``,
-    like KAMP-840's rule that a no-op edit records nothing. The title note
-    stays unconditional, as before: that over-claims on an unmatched track,
-    which KAMP-862 fixes by deriving the notes from the written values.
+    Imported at call time, like LibraryIndex below: the pipeline module
+    stays importable without the library module (KAMP-862).
     """
-    out: dict[str, TagSource] = {
-        "title": "mb",
-        "album": "mb",
-        "album_artist": "mb",
-    }
-    if track.artist != hint.artist:
-        out["artist"] = "mb"
-    if track.release_date:
-        out["release_date"] = "mb"
-    if track.track_number:
-        out["track_number"] = "mb"
-    if track.disc_number:
-        out["disc_number"] = "mb"
-    if track.release_mbid:
-        out["mb_release_id"] = "mb"
-    if track.mbid:
-        out["mb_recording_id"] = "mb"
-    return out
+    from kamp_core.library import read_indexable_track as read  # noqa: PLC0415
+
+    return read(path)
+
+
+def _changed_fields(
+    before: "Track | None", after: "Track | None", fields: Sequence[str]
+) -> list[str]:
+    """The *fields* whose DB-form value differs between two reads of a file.
+
+    KAMP-862: provenance notes and review changes both come from reading
+    the file back (``read_indexable_track``, the scanner's own read), never
+    from what a writer meant to write, so a no-op write records nothing.
+    An unreadable read on either side compares as no change.
+    """
+    if before is None or after is None:
+        return []
+    return [f for f in fields if getattr(before, f) != getattr(after, f)]
 
 
 def _leave_tag_sources(
@@ -276,63 +280,44 @@ def run(
         sources: TagSources = {}
 
         # --- 2. Tag -----------------------------------------------------------
-        # Skip the MusicBrainz lookup (and its tag writes) when every file already
-        # has an MBID — the most expensive operation in the pipeline.  If even one
-        # file is untagged, run the full pass for the whole directory to stay
-        # consistent. KAMP-836: neither the skip nor a conflict skips the local
-        # repair, which runs first on every non-Bandcamp import.
+        # KAMP-862: every non-Bandcamp import is decided by evidence: fix,
+        # fix and flag, or hold. A lookup that fails holds the album (it is
+        # imported as dropped, plus the local repair), never quarantines it.
         emit("Tagging")
+        decided: _Decided | None = None
         if provenance is not None:
             # KAMP-523: we already own this release's identity and metadata.
             # Keep the file's Bandcamp tags, overlay the user's display edits,
             # stamp the provenance tag, and record an MBID best-effort — never
             # let MusicBrainz rewrite the names (that divergence is the bug).
-            # This branch wins over the is_tagged skip below by design, and the
-            # local repair never runs on it.
+            # The evidence decision and the local repair never run on it.
             mbid, rg_mbid, title = _tag_known_bandcamp(
                 audio_files, provenance, overrides, ctx, sources=sources
             )
         else:
             try:
-                # Before any write, so `kamp test-notify --type tagging`
-                # quarantines the item exactly as dropped.
+                # Before any write, and outside the lookup's own except, so
+                # `kamp test-notify --type tagging` still quarantines the
+                # item exactly as dropped and notifies "Tagging failed".
                 if _TEST_INJECT["tagging"] in directory.name:
                     raise TaggingError("Injected by test-notify --type tagging")
-                all_tagged = all(is_tagged(f) for f in audio_files)
-                # MusicBrainz gets the hints as dropped, read BEFORE the local
-                # repair: its queries (and so release choice, the rate-limit
-                # footprint and the harness's offline cache) stay exactly as
-                # they were. Changing what MB is asked is KAMP-76's decision.
-                tracks = (
-                    []
-                    if all_tagged
-                    else [read_track_metadata_from_file(f) for f in audio_files]
-                )
-                _repair_locally(directory, audio_files, sources=sources)
-                if not all_tagged:
-                    # KAMP-837: place each file on the release by the disc
-                    # and track numbers the repair just wrote (a disc from
-                    # its "Disc 2" folder, a number from its file name).
-                    # MB is never queried by these, so the queries above
-                    # are unchanged.
-                    tracks = _with_repaired_positions(tracks, audio_files)
-                if all_tagged:
-                    logger.info(
-                        "All files already tagged — skipping MusicBrainz lookup"
-                    )
-                    mbid, rg_mbid = read_release_mbids(audio_files[0])
-                    title = "(already tagged)"
-                else:
-                    mbid, rg_mbid, title = _tag_with_musicbrainz(
-                        ctx, audio_files, tracks, directory, sources=sources
-                    )
             except TaggingError as exc:
-                # Local repairs already written stay on the quarantined files
-                # (KAMP-836 open question 3); the quarantine itself is unchanged.
                 logger.error("Tagging failed: %s", exc)
                 _notify(notify_callback, "Tagging failed", path.name)
                 _quarantine(directory, watch_folder)
                 return
+            decided = _tag_by_evidence(
+                ctx,
+                directory,
+                audio_files,
+                sources=sources,
+                # test-notify's artwork and move items carry a fake MBID: they
+                # never reach MusicBrainz, so they hold with no_match_found.
+                skip_lookup=any(
+                    _TEST_INJECT[k] in directory.name for k in ("artwork", "move")
+                ),
+            )
+            mbid, rg_mbid, title = decided.mbid, decided.rg_mbid, decided.title
 
         # --- 3. Artwork -------------------------------------------------------
         # Always run: even if art is already embedded, a higher-quality image may
@@ -340,6 +325,17 @@ def run(
         # original files shipped with).
         emit("Updating artwork")
         cover_art_result: tuple[bytes, str] | None = None
+        # KAMP-862: a held (or exempt) album keeps the artwork it came with;
+        # only a written match may fetch from the Cover Art Archive.
+        held = decided is not None and not decided.decision.writes_musicbrainz
+        skip_log = None
+        if decided is not None and held:
+            skip_log = (
+                "Held album: skipping the Cover Art Archive"
+                if decided.decision.outcome == "hold"
+                else "Album written by no lookup: skipping the Cover Art Archive"
+            )
+        art_from: list[str] = []
         try:
             if _TEST_INJECT["artwork"] in directory.name:
                 raise ArtworkError("Injected by test-notify --type artwork")
@@ -359,12 +355,16 @@ def run(
                     # KAMP-523: for a Bandcamp download, prefer the artwork we
                     # already have (the cover bundled in the ZIP) and don't reach
                     # out to the MusicBrainz Cover Art Archive.
-                    skip_network=provenance is not None,
+                    skip_network=provenance is not None or held,
+                    skip_log=skip_log,
+                    art_from=art_from,
                 )
         except ArtworkError as exc:
             # Artwork failure is non-fatal: log and continue.
             logger.warning("Artwork step failed: %s", exc)
             _notify(notify_callback, "Artwork warning", str(exc)[:120])
+        if decided is not None and "caa" in art_from:
+            decided.not_undoable.insert(0, "artwork")
 
         # --- 4. Move ----------------------------------------------------------
         emit("Moving")
@@ -383,8 +383,13 @@ def run(
 
             user_fields = partial(replacement.user_fields_at, index)
 
+        # KAMP-862: the pending review row of a flagged or held album, so the
+        # move's stayed members can be discarded on a MoveError.
+        pending_review: list[int] = []
+
         def _on_planned(pairs: list[tuple[Path, Path]]) -> None:
             planned.extend(pairs)
+            kept: dict[Path, dict[str, TagSource]] = {}
             if user_fields is not None and index is not None:
                 # Nothing has moved yet, so an existing destination is a
                 # same-song replacement (the mover never plans over anything
@@ -399,6 +404,13 @@ def run(
                     )
                     for src, fields in kept.items():
                         _note(sources, src, fields)
+            # After the overlay, so the review records the files as they
+            # will land; before the move, so the scan the move triggers
+            # finds it (it waits for its members to be indexed).
+            if decided is not None and index is not None:
+                pid = _pending_review(index, decided, pairs, kept)
+                if pid is not None:
+                    pending_review.append(pid)
             left.extend(_leave_tag_sources(index, sources, pairs))
 
         try:
@@ -425,6 +437,16 @@ def run(
                     )
                 except Exception:
                     logger.warning("Dropping tag sources failed", exc_info=True)
+                # KAMP-862: a member that stayed in the watch folder is not
+                # part of the review (the quarantine keeps it out of the
+                # library); a row left with no member is deleted.
+                for pid in pending_review:
+                    try:
+                        index.discard_pending_review_members(pid, stayed)
+                    except Exception:
+                        logger.warning(
+                            "Dropping a pending review failed", exc_info=True
+                        )
             logger.error("Move failed: %s", exc)
             _notify(notify_callback, "Move failed", path.name)
             _quarantine(directory, watch_folder)
@@ -463,15 +485,25 @@ def run(
 
 
 def _repair_locally(
-    directory: Path, audio_files: list[Path], *, sources: TagSources | None = None
+    directory: Path,
+    audio_files: list[Path],
+    *,
+    tags: "Sequence[TrackTags] | None" = None,
+    sources: TagSources | None = None,
 ) -> None:
     """Make one watch item's album-level tags agree, in the files (KAMP-836).
 
     Runs KAMP-835's normaliser over the item and writes its patches field by
-    field, before MusicBrainz, so the repair lands even when the lookup is
-    skipped (every file carries a release MBID), conflicts, or finds nothing.
-    Never raises: a repair that fails must not stop the import, and the
-    files are then imported as dropped, as before KAMP-836.
+    field, before MusicBrainz, so the repair lands whatever the decision
+    (a fix, a flag or a hold). Never raises: a repair that fails must not
+    stop the import, and the files are then imported as dropped, as before
+    KAMP-836.
+
+    KAMP-862: the patches are the ones the evidence decision allows
+    (``album_evidence.writable_local_patches``), from *tags*, the snapshot
+    read before any write. A watch-folder file has no provenance, so that is
+    every import patch today; the filter is what keeps a user field out
+    once one can reach here.
 
     Loop guard: the normaliser is a fixed point and the writer never rewrites
     a satisfied field, so a second pass over the output writes nothing.
@@ -481,11 +513,15 @@ def _repair_locally(
     satisfied field is not claimed.
     """
     try:
-        result = assess_album(read_album_tags(directory, audio_files))
+        snapshot = (
+            list(tags) if tags is not None else read_album_tags(directory, audio_files)
+        )
+        evidence = album_evidence.build_album_evidence(snapshot, None)
+        result = evidence.normalization
         if result.exempt:
             logger.info("Local repair: skipped (%s)", result.exempt)
             return
-        patches = patches_for_import(result, file_count=len(audio_files))
+        patches = album_evidence.writable_local_patches(evidence)
         report = apply_patches_to_files(directory, patches)
     except Exception:
         logger.warning("Local repair failed (non-fatal)", exc_info=True)
@@ -523,66 +559,310 @@ def _with_repaired_positions(
     return out
 
 
-def _tag_with_musicbrainz(
+#: What an import can write that undo never restores (KAMP-862), in the
+#: order the review's wording lists them. ``artwork`` is the Cover Art
+#: Archive's image, embedded or written as a cover file.
+NOT_UNDOABLE: tuple[str, ...] = (
+    "artwork",
+    "release_group_mbid",
+    "totals",
+    "original_date",
+)
+
+#: Evidence fields (decision values, local patches) -> their NOT_UNDOABLE name.
+_NOT_UNDOABLE_FIELD: dict[str, str] = {
+    "release_group_mbid": "release_group_mbid",
+    "track_total": "totals",
+    "disc_total": "totals",
+    "original_date": "original_date",
+}
+
+
+@dataclass
+class _Decided:
+    """One import's evidence decision, and what its review row needs."""
+
+    decision: "AlbumDecision"
+    evidence: "AlbumEvidence"
+    #: Each file as the scanner would have indexed it before any write.
+    baseline: dict[Path, "Track | None"]
+    mbid: str
+    rg_mbid: str
+    title: str
+    #: What this import wrote that undo can't restore (NOT_UNDOABLE names);
+    #: the artwork step adds ``artwork`` when the Cover Art Archive's was used.
+    not_undoable: list[str] = field(default_factory=list)
+
+
+def _lookup_outcome(exc: BaseException) -> "LookupOutcome":
+    """How a failed lookup ended, logged at its level (KAMP-862).
+
+    The one mapping from what ``resolve`` raised to the hold's reason. A
+    broker ``ValueError`` is a programming error (only allowlisted functions
+    cross the process boundary), so it logs ERROR with its traceback; a
+    ``RuntimeError`` is an unexpected broker reply. Both hold the album as
+    ``lookup_failed``: MusicBrainz did not answer this import.
+    """
+    if isinstance(exc, NoReleaseFoundError):
+        logger.info("MusicBrainz lookup found no release: %s", exc)
+        return "none"
+    if isinstance(exc, LookupRefusedError):
+        logger.warning("MusicBrainz refused the lookup: %s", exc)
+        return "refused"
+    if isinstance(exc, LookupUnavailableError):
+        logger.warning("MusicBrainz could not be reached: %s", exc)
+        return "failed"
+    if isinstance(exc, ValueError):
+        logger.error("MusicBrainz lookup failed in the broker: %s", exc, exc_info=exc)
+        return "failed"
+    if isinstance(exc, RuntimeError):
+        logger.warning("MusicBrainz lookup failed in the broker: %s", exc)
+        return "failed"
+    logger.error("MusicBrainz lookup failed: %s", exc)
+    return "failed"
+
+
+def _claimed_mbids(
+    audio_files: list[Path], baseline: dict[Path, "Track | None"]
+) -> list[str] | None:
+    """The release MBIDs to rank, when every readable file claims one.
+
+    ``None`` (search instead) when any readable file carries none, or when
+    no file is readable at all.
+    """
+    readable = [f for f in audio_files if baseline.get(f) is not None]
+    mbids = [read_release_mbids(f)[0] for f in readable]
+    if not mbids or not all(mbids):
+        return None
+    return mbids
+
+
+def _tag_by_evidence(
     ctx: KampGround,
-    audio_files: list[Path],
-    tracks: list[TrackMetadata],
     directory: Path,
+    audio_files: list[Path],
     *,
     sources: TagSources | None = None,
-) -> tuple[str, str, str]:
-    """Look the release up and write it unless it conflicts.
+    skip_lookup: bool = False,
+) -> _Decided:
+    """Snapshot, repair, look up, decide and write one watch item (KAMP-862).
 
-    KAMP-840: an approved overwrite notes its fields as ``mb`` in
-    *sources*; a conflict writes nothing, so it notes nothing.
+    1. **Snapshot**, once, before any write: the evidence reader's tags, the
+       lookup's hints, and the scanner's DB-form read (the review's
+       baseline).
+    2. **Repair** locally with the patches the decision allows.
+    3. **Resolve**: by the files' release MBIDs when every readable file
+       claims one (``rank_by_mbid``), else the search; nothing for
+       *skip_lookup* (test-notify's fake items). The hints are as dropped,
+       with the repaired positions (KAMP-837), so the queries and the
+       offline harness cache are unchanged.
+    4. **Decide** with ``album_evidence.decide`` (read through the module,
+       so the tag-compare spies fire), and log it.
+    5. **Write** exactly the decided MusicBrainz values (none on a hold).
 
-    The conflict gate and "no conflict -> overwrite" are unchanged
-    (KAMP-836; MusicBrainz precedence is the user's policy). KAMP-837
-    changes only what an approved overwrite writes: each file's own disc,
-    its medium's track total and the original date, and nothing for a
-    number it doesn't know. Raises ``TaggingError`` (a subclass since
-    KAMP-874) when no release is found or MusicBrainz fails. Returns (release MBID, release-group MBID, title for the log).
+    Never raises for a lookup failure: that is a hold (``_lookup_outcome``).
     """
-    tagger = KampMusicBrainzTagger(ctx)
-    # KAMP-874: the resolve seam, identical in effect to tag_release; KAMP-862
-    # decides from its choice and matches.
-    enriched = tagger.resolve(
-        tracks,
-        copy_keys=[copy_key(f.relative_to(directory).as_posix()) for f in audio_files],
-    ).enriched
-    if _mb_tags_conflict(tracks, enriched):
-        # MB returned different artist/album than the existing file
-        # tags — likely a mis-match for a release not yet in the DB.
-        # Keep the existing ID3 tags but still use the MB MBID for
-        # artwork: the MBID is valid even if the name strings differ.
-        # KAMP-589 removed the trust-MB override, so this is always
-        # the conflict path.
-        first = tracks[0] if tracks else None
-        logger.warning(
-            "MusicBrainz tags conflict with existing file tags "
-            "(existing: %r / %r, MB: %r / %r) — skipping ID3 write",
-            first.artist if first else "",
-            first.album if first else "",
-            # The gate's comparand: the release artist (KAMP-866).
-            enriched[0].album_artist if enriched else "",
-            enriched[0].album if enriched else "",
+    snapshot = read_album_tags(directory, audio_files)
+    hints = [read_track_metadata_from_file(f) for f in audio_files]
+    baseline = {f: read_indexable_track(f) for f in audio_files}
+    claimed = _claimed_mbids(audio_files, baseline)
+
+    _repair_locally(directory, audio_files, tags=snapshot, sources=sources)
+    hints = _with_repaired_positions(hints, audio_files)
+
+    resolution: Resolution | None = None
+    lookup: LookupOutcome = "none"
+    if not skip_lookup:
+        try:
+            resolution = KampMusicBrainzTagger(ctx).resolve(
+                hints,
+                copy_keys=[
+                    copy_key(f.relative_to(directory).as_posix()) for f in audio_files
+                ],
+                claimed_mbids=claimed,
+            )
+        except (TaggingError, ValueError, RuntimeError) as exc:
+            lookup = _lookup_outcome(exc)
+
+    rels = [f.relative_to(directory).as_posix() for f in audio_files]
+    ranking = resolution.choice.ranking if resolution is not None else None
+    raw = resolution.choice.best_raw if resolution is not None else None
+    if resolution is not None and (ranking is None or raw is None):
+        # A choice with no ranking is not evidence (only a hand-built one
+        # lacks it since KAMP-861): nothing to weigh, so hold.
+        logger.warning("MusicBrainz returned a release with no ranking; holding")
+        ranking = None
+    pairing = (
+        {
+            rel: (m.disc, m.number)
+            for rel, m in zip(rels, resolution.matches)
+            if m is not None
+        }
+        if resolution is not None and ranking is not None
+        else None
+    )
+    evidence = album_evidence.build_album_evidence(
+        snapshot,
+        ranking,
+        release=(
+            album_evidence.release_values(raw)
+            if ranking is not None and raw is not None
+            else None
+        ),
+        source=(
+            cast("MatchSource", resolution.choice.source)
+            if resolution is not None and ranking is not None
+            else ""
+        ),
+        lookup=lookup,
+        pairing=pairing,
+    )
+    decision = album_evidence.decide(evidence)
+    # Read by the harnesses (tag-compare's child, the KAMP-862 daemon
+    # harness); keep the wording or update them with it.
+    logger.info(
+        "Evidence decision: outcome=%s reasons=%s source=%s",
+        decision.outcome,
+        ",".join(r.value for r in decision.reasons) or "none",
+        evidence.match.source or "none",
+    )
+
+    not_undoable = sorted(
+        {
+            _NOT_UNDOABLE_FIELD[name]
+            for name in [f for _, f in decision.mb_values]
+            + [p.field for p in decision.local_patches]
+            if name in _NOT_UNDOABLE_FIELD
+        },
+        key=NOT_UNDOABLE.index,
+    )
+    mbid = rg_mbid = ""
+    title = directory.name
+    if decision.writes_musicbrainz and resolution is not None:
+        _write_decision(directory, audio_files, decision, sources=sources)
+        release = resolution.choice.release
+        mbid, rg_mbid, title = release.mbid, release.release_group_mbid, release.title
+    return _Decided(
+        decision=decision,
+        evidence=evidence,
+        baseline=baseline,
+        mbid=mbid,
+        rg_mbid=rg_mbid,
+        title=title or directory.name,
+        not_undoable=list(not_undoable),
+    )
+
+
+def _write_decision(
+    directory: Path,
+    audio_files: list[Path],
+    decision: "AlbumDecision",
+    *,
+    sources: TagSources | None = None,
+) -> None:
+    """Write exactly the decided MusicBrainz values into each file (KAMP-862).
+
+    written = writable ∩ decided: ``write_tags_from_track_metadata`` takes
+    the names, dates, numbers, totals and ids, and the label goes through
+    ``write_meta_tags_to_file``; ``compilation`` has no writer and is not
+    written. A field the decision leaves out keeps the file's current value
+    (the writer rewrites it unchanged, and a 0 or "" writes nothing).
+
+    KAMP-840's ``mb`` notes come from reading the file back, so only a
+    value MusicBrainz actually changed is claimed (the title over-claim
+    KAMP-866 left is gone).
+    """
+    by_rel: dict[str, dict[str, Any]] = {}
+    for (rel, name), value in decision.mb_values.items():
+        by_rel.setdefault(rel, {})[name] = value
+    for path in audio_files:
+        values = by_rel.get(path.relative_to(directory).as_posix())
+        if not values:
+            continue
+        before = read_indexable_track(path)
+        current = read_track_metadata_from_file(path)
+        track = dataclasses.replace(
+            current,
+            title=str(values.get("title", current.title)),
+            artist=str(values.get("artist", current.artist)),
+            album=str(values.get("album", current.album)),
+            album_artist=str(values.get("album_artist", current.album_artist)),
+            release_date=str(values.get("date", "")) or current.release_date,
+            original_date=str(values.get("original_date", "")),
+            release_mbid=str(values.get("release_mbid", "")),
+            release_group_mbid=str(values.get("release_group_mbid", "")),
+            mbid=str(values.get("recording_mbid", "")),
+            track_number=int(values.get("track_number", current.track_number)),
+            disc_number=int(values.get("disc_number", current.disc_number)),
+            total_tracks=int(values.get("track_total", 0)),
+            total_discs=int(values.get("disc_total", 0)),
         )
-        mbid = enriched[0].release_mbid if enriched else ""
-        rg_mbid = enriched[0].release_group_mbid if enriched else ""
-        return mbid, rg_mbid, first.album if first else directory.name
-    # The file count is a track total only for a single-disc drop, and only
-    # where neither the release nor the file knows one (an unmatched track).
-    multi_disc = any(t.disc_number > 1 for t in enriched)
-    fallback = 0 if multi_disc else len(audio_files)
-    for audio_file, track, hint in zip(audio_files, enriched, tracks):
-        write_tags_from_track_metadata(
-            audio_file, track, fallback_total_tracks=fallback
+        try:
+            write_tags_from_track_metadata(path, track)
+            if "label" in values:
+                from kamp_core.library import write_meta_tags_to_file  # noqa: PLC0415
+
+                write_meta_tags_to_file(path, label=str(values["label"]))
+        except Exception:
+            # A write that fails leaves the file as the repair left it; the
+            # read-back below records only what actually changed.
+            logger.warning("Writing MusicBrainz tags to %s failed", path, exc_info=True)
+        after = read_indexable_track(path)
+        _note(
+            sources,
+            path,
+            {name: "mb" for name in _changed_fields(before, after, TAG_FIELDS)},
         )
-        _note(sources, audio_file, _mb_asserted(track, hint))
-    # Use the first enriched track to carry release-level IDs forward.
-    mbid = enriched[0].release_mbid if enriched else ""
-    rg_mbid = enriched[0].release_group_mbid if enriched else ""
-    return mbid, rg_mbid, enriched[0].album if enriched else directory.name
+
+
+def _pending_review(
+    index: "LibraryIndex",
+    decided: _Decided,
+    pairs: list[tuple[Path, Path]],
+    kept: Mapping[Path, Mapping[str, TagSource]],
+) -> int | None:
+    """Leave the review of a flagged or held album for the scan (KAMP-862).
+
+    Written in ``_on_planned``, after KAMP-868's overlay and before the
+    move. Each member is the destination uri, with ``readable`` from the
+    final file (after the repair, the MusicBrainz write and the overlay):
+    an unreadable file is never indexed, so the claim must not wait for it.
+    The changes are ``diff(baseline, final)`` over ``UNDOABLE_FIELDS``
+    only, minus the fields KAMP-868 kept (the user's, not this import's).
+    What the import wrote outside them is listed as ``not_undoable``.
+
+    Never raises: a review is bookkeeping, and the import must not fail
+    over it. Returns the pending row's id, or None (auto-fix, exempt, or a
+    failed write).
+    """
+    if decided.decision.outcome not in ("fix_and_flag", "hold"):
+        return None
+    try:
+        from kamp_core import curation_review as cr  # noqa: PLC0415
+
+        members: list[tuple[Path, bool]] = []
+        changes: list[tuple[Path, str, Any, Any]] = []
+        for src, dest in pairs:
+            final = read_indexable_track(src)
+            members.append((dest, final is not None))
+            before = decided.baseline.get(src)
+            for name in _changed_fields(before, final, cr.UNDOABLE_FIELDS):
+                if kept.get(src, {}).get(name) == "user":
+                    # KAMP-868 kept the user's value: not this import's.
+                    continue
+                changes.append(
+                    (dest, name, getattr(before, name), getattr(final, name))
+                )
+        payload = {
+            "decision": decided.decision.to_json(),
+            "evidence": cr.to_jsonable(decided.evidence),
+            "not_undoable": list(decided.not_undoable),
+            "candidate_mbid": decided.mbid,
+        }
+        return index.add_pending_review(payload, members, changes)
+    except Exception:
+        logger.warning("Recording the album's review failed (non-fatal)", exc_info=True)
+        return None
 
 
 def _effective_release_date(file_date: str, known_date: str) -> str:
@@ -707,6 +987,8 @@ def _fetch_and_embed_via_extension(
     max_bytes: int,
     save_format: str = "embedded",
     skip_network: bool = False,
+    skip_log: str | None = None,
+    art_from: list[str] | None = None,
 ) -> tuple[bytes, str] | None:
     """Fetch cover art via KampCoverArtArchive extension and embed in audio files.
 
@@ -723,7 +1005,11 @@ def _fetch_and_embed_via_extension(
     When *skip_network* is True (Bandcamp downloads, KAMP-523), only the bundled
     local image is used — the MusicBrainz Cover Art Archive is never queried, so
     we keep the artwork we already own rather than fetching a possibly-different
-    one.
+    one. KAMP-862: a held album skips it too, logging *skip_log* instead.
+
+    *art_from*, when given, gets ``"caa"`` appended when the image used
+    came from the Cover Art Archive (embedded or returned for a cover file):
+    the review records that undo can't remove it (KAMP-862).
     """
     from .artwork import _load_local_artwork, has_embedded_art
 
@@ -740,7 +1026,8 @@ def _fetch_and_embed_via_extension(
 
     if image_bytes is None and skip_network:
         logger.info(
-            "Bandcamp download: no bundled art found — skipping Cover Art Archive"
+            skip_log
+            or "Bandcamp download: no bundled art found — skipping Cover Art Archive"
         )
         return None
 
@@ -768,6 +1055,8 @@ def _fetch_and_embed_via_extension(
         if result is not None:
             image_bytes = result.image_bytes
             mime_type = result.mime_type
+            if art_from is not None:
+                art_from.append("caa")
 
     if image_bytes is None:
         logger.warning(
@@ -794,41 +1083,6 @@ def _fetch_and_embed_via_extension(
     for audio_file in audio_files:
         _embed(audio_file, image_bytes)
     return None
-
-
-def _mb_tags_conflict(
-    original: list[TrackMetadata],
-    enriched: list[TrackMetadata],
-) -> bool:
-    """Return True if MB's release artist or album differs from track 1's tags.
-
-    Only flags a conflict when the file already has non-empty artist/album tags
-    — files with no tags at all can't conflict, only be filled in.
-    Comparison is case-insensitive and whitespace-normalised.
-    """
-    if not original or not enriched:
-        return False
-    orig = original[0]
-    enr = enriched[0]
-
-    def _norm(s: str) -> str:
-        return s.strip().lower()
-
-    # KAMP-866: the comparand is the release artist (_parse_release sets
-    # album_artist = artist, and _apply_release writes the release's album
-    # artist on every track). Before KAMP-866 the enriched track artist *was*
-    # the release artist, so every decision is unchanged; comparing the
-    # track's own credit instead would newly gate a "feat." on track 1 and
-    # drop the whole release, titles and MBIDs included.
-    if (
-        orig.artist
-        and enr.album_artist
-        and _norm(orig.artist) != _norm(enr.album_artist)
-    ):
-        return True
-    if orig.album and enr.album and _norm(orig.album) != _norm(enr.album):
-        return True
-    return False
 
 
 def _quarantine(item: Path, watch_root: Path) -> None:

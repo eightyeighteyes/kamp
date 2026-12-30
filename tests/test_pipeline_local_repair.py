@@ -38,8 +38,10 @@ from kamp_daemon.config import (
 from kamp_daemon.ext.abc import BaseTagger
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline_impl import run
-from kamp_daemon.tagger import TaggingError
-from tests.mb_stubs import stub_resolve
+from kamp_daemon.tagger import ReleaseNotFoundError, TaggingError
+from kamp_core import album_evidence
+from kamp_daemon.tagger import NoReleaseFoundError
+from tests.mb_stubs import raw_release, resolution_for, stub_resolve
 
 TITLES = ("Alpha", "Bravo", "Charlie", "Delta", "Echo")
 
@@ -60,18 +62,29 @@ def config(tmp_path: Path) -> Config:
     return cfg
 
 
+#: Every request a test's import sent to the (blocked) MusicBrainz.
+MB_REQUESTS: list[tuple[str, tuple[object, ...]]] = []
+
+
 @pytest.fixture(autouse=True)
-def offline() -> Iterator[None]:
+def offline() -> Iterator[list[tuple[str, tuple[object, ...]]]]:
     # The Cover Art Archive is a network call; artwork is not under test. And
-    # a test that forgets to stub MusicBrainz fails loudly instead of trying.
-    def no_network(*_a: object, **_k: object) -> None:
-        raise AssertionError("a test reached MusicBrainz")
+    # nothing reaches MusicBrainz: since KAMP-862 an album whose files all
+    # carry a release MBID is looked up by it, so a blocked lookup answers
+    # as MusicBrainz does for a release it doesn't have (404). The album is
+    # then held, which imports it as dropped, as the old "already tagged"
+    # skip did. Each request is recorded, so a test can say how many.
+    MB_REQUESTS.clear()
+
+    def unknown(fn: object, *args: object, **_k: object) -> None:
+        MB_REQUESTS.append((getattr(fn, "__name__", str(fn)), args))
+        raise ReleaseNotFoundError("blocked in tests: MusicBrainz is offline")
 
     with (
         patch.object(pipeline_impl, "_fetch_and_embed_via_extension"),
-        patch("kamp_daemon.tagger._mb_call", no_network),
+        patch("kamp_daemon.tagger._mb_call", unknown),
     ):
-        yield
+        yield MB_REQUESTS
 
 
 def _mp3(
@@ -154,6 +167,30 @@ def _assert_repaired(tracks: list[TrackTags], n: int = 5) -> None:
     assert {t.album for t in tracks} == {"Real Album"}
 
 
+def _release(
+    n: int, *, artist: str, album: str, credits: list[str] | None = None
+) -> dict[str, Any]:
+    """The release ``_enriched`` describes, as a hydrated dict (KAMP-862's
+    evidence step needs the release itself, not the tracks it enriches)."""
+    return raw_release(
+        "rel-mb",
+        title=album,
+        artist=artist,
+        date="2001",
+        rg_mbid="rg-mb",
+        media=[
+            [
+                {
+                    "title": TITLES[i - 1],
+                    "recording": f"rec-{i}",
+                    "artist": credits[i - 1] if credits else "",
+                }
+                for i in range(1, n + 1)
+            ]
+        ],
+    )
+
+
 def _enriched(n: int, *, artist: str, album: str) -> list[TrackMetadata]:
     return [
         TrackMetadata(
@@ -174,60 +211,66 @@ def _enriched(n: int, *, artist: str, album: str) -> list[TrackMetadata]:
 # ---------------------------------------------------------------- every branch
 
 
-def test_an_album_whose_files_all_carry_mbids_is_repaired_before_the_skip(
-    config: Config, caplog: pytest.LogCaptureFixture
+def test_an_album_whose_files_all_carry_mbids_is_repaired_then_looked_up(
+    config: Config,
+    caplog: pytest.LogCaptureFixture,
+    offline: list[tuple[str, tuple[object, ...]]],
 ) -> None:
-    # Red on main: the is_tagged skip wrote nothing at all.
+    # KAMP-836 repaired before the is_tagged skip; KAMP-862 removed the
+    # skip: the claimed release is looked up by MBID, once, with no search.
     assert config.paths.watch_folder is not None
     item = config.paths.watch_folder / "Real Album"
     _damaged_album(item)
-    with (
-        stub_resolve() as mb,
-        caplog.at_level(logging.INFO, logger="kamp_daemon.pipeline_impl"),
-    ):
+    with caplog.at_level(logging.INFO, logger="kamp_daemon.pipeline_impl"):
         run(item, config)
-    mb.assert_not_called()
-    assert "All files already tagged" in caplog.text
+    assert offline == [("get_release_by_id", ("rel-1",))]
+    # The offline stand-in doesn't know rel-1: a hold, imported as repaired.
+    assert "Evidence decision: outcome=hold" in caplog.text
+    assert "no_match_found" in caplog.text
     # 1 number, 5 totals, 1 year, 2 albums.
     assert "Local repair: 9 change(s) to 5 file(s)" in caplog.text
     _assert_repaired(_library_tags(config))
 
 
-def test_a_conflicting_match_keeps_names_but_local_repairs_apply(
-    config: Config,
+def test_a_differently_named_match_is_written_and_flagged_after_the_repair(
+    config: Config, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Red on main: a conflict skipped every write, so the damage stayed.
+    # KAMP-862 removed the conflict gate (which kept every tag when track
+    # 1's artist or album differed). The same titles under other names score
+    # weak, not rejected (KAMP-839), so the release is written and flagged.
     assert config.paths.watch_folder is not None
     item = config.paths.watch_folder / "Real Album"
     _damaged_album(item, mbid="")
-    conflicting = _enriched(5, artist="Someone Else", album="Other Album")
     with (
-        stub_resolve(enriched=conflicting),
-        patch.object(pipeline_impl, "write_tags_from_track_metadata") as mb_write,
+        stub_resolve(release=_release(5, artist="Someone Else", album="Other Album")),
+        caplog.at_level(logging.INFO, logger="kamp_daemon.pipeline_impl"),
     ):
         run(item, config)
-    mb_write.assert_not_called()
+    assert "Evidence decision: outcome=fix_and_flag" in caplog.text
+    assert "low_confidence_match" in caplog.text
     tracks = _library_tags(config)
-    _assert_repaired(tracks)
-    assert {t.artist for t in tracks} == {"The Band"}
+    assert {t.album for t in tracks} == {"Other Album"}
+    assert {t.album_artist for t in tracks} == {"Someone Else"}
+    # The repair still landed first: track 3's number and the totals.
+    assert [t.track_number for t in tracks] == [1, 2, 3, 4, 5]
+    assert {t.track_total for t in tracks} == {5}
 
 
-def test_no_release_found_quarantines_with_local_repairs_applied(
+def test_no_release_found_holds_the_album_with_local_repairs_applied(
     config: Config,
 ) -> None:
-    # Red on main: the quarantined files were left as dropped. Open question
-    # 3 of the plan: local repairs always apply; the quarantine is unchanged.
+    # KAMP-862: no release is a hold, not a quarantine. The album is
+    # imported with the local repairs (KAMP-836 open question 3) and no
+    # MusicBrainz value.
     assert config.paths.watch_folder is not None
     item = config.paths.watch_folder / "Real Album"
     _damaged_album(item, mbid="")
-    with stub_resolve(raises=TaggingError("no match")):
+    with stub_resolve(raises=NoReleaseFoundError("no match")):
         run(item, config)
-    quarantined = config.paths.watch_folder / "errors" / "Real Album"
-    tracks = sorted(
-        (read_track_tags(p, p.name) for p in quarantined.glob("*.mp3")),
-        key=lambda t: t.title,
-    )
+    assert not (config.paths.watch_folder / "errors").exists()
+    tracks = _library_tags(config)
     _assert_repaired(tracks)
+    assert {t.release_mbid for t in tracks} == {""}
 
 
 def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
@@ -242,12 +285,15 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
     _damaged_album(item, mbid="")
     seen: list[list[TrackMetadata]] = []
 
-    def resolve(
-        _self: Any, tracks: list[TrackMetadata], _copy_keys: Any
-    ) -> list[TrackMetadata]:
+    def resolve(_self: Any, tracks: list[TrackMetadata], copy_keys: Any) -> Any:
         # A snapshot at call time: the pipeline repairs the files after.
         seen.append([dataclasses.replace(t) for t in tracks])
-        return _enriched(5, artist="The Band", album="Real Album")
+        return resolution_for(
+            _release(5, artist="The Band", album="Real Album"),
+            tracks,
+            copy_keys,
+            source="recordings",
+        )
 
     with stub_resolve(side_effect=resolve):
         run(item, config)
@@ -264,8 +310,9 @@ def test_musicbrainz_gets_the_original_hints_and_still_overwrites_a_match(
     assert [h.track_number for h in hints] == [1, 2, 3, 4, 5]
     tracks = _library_tags(config)
     assert {t.release_mbid for t in tracks} == {"rel-mb"}
-    # KAMP-837: no disc is forced to 1; unknown stays unwritten.
-    assert {t.disc_number for t in tracks} == {None}
+    # The release's own disc (KAMP-837: never forced; here a real
+    # one-disc release pairs every file with disc 1 of 1).
+    assert {t.disc_number for t in tracks} == {1}
 
 
 def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
@@ -293,11 +340,13 @@ def test_a_patch_written_compilation_flag_survives_the_musicbrainz_overwrite(
             trck=f"{i}/3",
             date="2010",
         )
-    enriched = [
-        dataclasses.replace(t, artist=f"Artist {n}", album_artist="Various Artists")
-        for n, t in enumerate(_enriched(3, artist="Artist 1", album="Mix"), start=1)
-    ]
-    with stub_resolve(enriched=enriched):
+    release = _release(
+        3,
+        artist="Various Artists",
+        album="Mix",
+        credits=["Artist 1", "Artist 2", "Artist 3"],
+    )
+    with stub_resolve(release=release):
         run(item, config)
     tracks = _library_tags(config)
     assert len(tracks) == 3
@@ -325,7 +374,7 @@ def test_a_bandcamp_provenance_download_never_reaches_the_normaliser(
     idx.add_pending_ingest(str(item), "S1", "T1")
     idx.close()
     with (
-        patch.object(pipeline_impl, "assess_album") as spy,
+        patch.object(album_evidence, "build_album_evidence") as spy,
         stub_resolve(raises=Exception("offline")),
     ):
         run(item, config, index_path=db)
@@ -462,10 +511,9 @@ def test_unreadable_files_are_never_written_and_the_rest_are_repaired(
         os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 1_000_000_000))
         old[f.name] = (f.read_bytes(), f.stat().st_mtime_ns)
 
-    # The unreadable files carry no MBID, so the lookup runs; a conflicting
-    # answer keeps MusicBrainz from writing anything itself.
-    conflicting = _enriched(5, artist="Someone Else", album="Other Album")
-    with stub_resolve(enriched=conflicting):
+    # The unreadable files carry no MBID, so the lookup runs; unreadable
+    # files hold the album (KAMP-862), so MusicBrainz writes nothing itself.
+    with stub_resolve(release=_release(5, artist="The Band", album="Real Album")):
         run(item, config)
 
     moved = {p.name: p for p in config.paths.library.rglob("*.mp3")}

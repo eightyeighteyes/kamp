@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 from typing import Any, Sequence, cast
+from unittest.mock import call, patch
 
 import pytest
 
@@ -20,7 +21,6 @@ from kamp_daemon.ext.builtin.musicbrainz import (
 )
 from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
 from kamp_daemon.ext.types import TrackMetadata
-from kamp_daemon.pipeline_impl import _mb_tags_conflict
 from kamp_daemon.tagger import ReleaseChoice, ReleaseInfo, TrackInfo
 from tests.mb_stubs import resolution_for, stub_choose
 
@@ -194,7 +194,7 @@ def test_copy_keys_must_line_up_with_the_tracks() -> None:
         match_release_tracks([_hint(1)], ONE_DISC, copy_keys=["a", "b"])
 
 
-# ---------------------------------------------------------------- the gate
+# ---------------------------------------------------------------- album names
 
 
 def _old_apply_release(original: TrackMetadata, release: ReleaseInfo) -> TrackMetadata:
@@ -219,22 +219,6 @@ def _old_apply_release(original: TrackMetadata, release: ReleaseInfo) -> TrackMe
     )
 
 
-def _old_gate(original: list[TrackMetadata], enriched: list[TrackMetadata]) -> bool:
-    """The pre-837 ``_mb_tags_conflict``, frozen."""
-    if not original or not enriched:
-        return False
-    orig, enr = original[0], enriched[0]
-
-    def _norm(s: str) -> str:
-        return s.strip().lower()
-
-    if orig.artist and enr.artist and _norm(orig.artist) != _norm(enr.artist):
-        return True
-    if orig.album and enr.album and _norm(orig.album) != _norm(enr.album):
-        return True
-    return False
-
-
 VA = _release([["A", "B", "C"]], artist="Various Artists", title="Mix")
 GATE_CASES = {
     "single artist, same names": ([_hint(1, 1), _hint(1, 2)], TWO_DISCS),
@@ -254,20 +238,14 @@ GATE_CASES = {
 
 
 @pytest.mark.parametrize("name", sorted(GATE_CASES))
-def test_the_conflict_gate_decides_exactly_as_before(name: str) -> None:
-    # Guard: MusicBrainz precedence is the user's policy (KAMP-836). Old
-    # matcher + old gate against new matcher + today's gate, end to end.
+def test_the_album_level_names_are_the_releases_as_before(name: str) -> None:
+    # KAMP-862 removed the conflict gate (the evidence decision replaced
+    # it), but the enriched album-level names are still the pre-837 ones.
+    # KAMP-866 changed the enriched *artist* (the track's credit, else the
+    # file's; these releases carry no credits), asserted on its own.
     hints, release = GATE_CASES[name]
     old_enriched = [_old_apply_release(t, release) for t in hints]
     new_enriched = _tag(hints, release)
-    old = _old_gate(hints, old_enriched)
-    new = _mb_tags_conflict(hints, new_enriched)
-    assert new == old
-    # KAMP-866 changed one input of this comparison: the enriched *artist*
-    # (now the track's credit, else the file's; these releases carry no
-    # credits), not the gate's comparand, which reads the release artist
-    # through album_artist. So the album-level names are still the old ones,
-    # and the artist is asserted on its own.
     for o, n, h in zip(old_enriched, new_enriched, hints):
         assert (n.album, n.album_artist) == (o.album, o.album_artist)
         assert o.artist == release.artist
@@ -311,6 +289,38 @@ def test_resolve_is_the_lookup_the_pipeline_always_made(name: str) -> None:
     assert got.enriched == frozen == delegated
     # The lookup is asked the same question: the observed tracks, once each.
     assert [c.args[0] for c in chosen.call_args_list] == [observed_tracks(hints)] * 3
+
+
+def test_resolve_ranks_the_claimed_mbids_through_the_module() -> None:
+    # KAMP-862: files that all claim a release are looked up by MBID, with
+    # no search. Read through the module, so the evidence child's spy fires.
+    hints = [_hint(1), _hint(2)]
+    x = ReleaseChoice(ONE_DISC, None, "mbid", {"id": ONE_DISC.mbid})
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with (
+        patch("kamp_daemon.tagger.rank_by_mbid", return_value=x) as ranked,
+        stub_choose(ONE_DISC) as chosen,
+    ):
+        got = KampMusicBrainzTagger(ctx).resolve(hints, claimed_mbids=["m1", "m1"])
+    assert got.choice is x
+    assert ranked.call_args_list == [call(observed_tracks(hints), ["m1", "m1"])]
+    chosen.assert_not_called()
+    assert got.enriched == [
+        _apply_release(t, ONE_DISC, m)
+        for t, m in zip(hints, match_release_tracks(hints, ONE_DISC))
+    ]
+
+
+def test_resolve_without_a_claim_searches_as_before() -> None:
+    hints = [_hint(1)]
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with (
+        patch("kamp_daemon.tagger.rank_by_mbid") as ranked,
+        stub_choose(ONE_DISC) as chosen,
+    ):
+        KampMusicBrainzTagger(ctx).resolve(hints, claimed_mbids=None)
+    ranked.assert_not_called()
+    assert chosen.call_count == 1
 
 
 def test_resolution_for_is_what_resolve_returns_for_that_release() -> None:

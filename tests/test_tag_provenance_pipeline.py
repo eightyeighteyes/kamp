@@ -35,6 +35,7 @@ from tests.test_pipeline_local_repair import (  # noqa: F401 (fixtures)
     TITLES,
     _damaged_album,
     _enriched,
+    _release,
     _mp3,
     config,
     offline,
@@ -80,13 +81,12 @@ def _item(config: Config) -> Path:
 
 
 def test_local_repairs_are_recorded_as_heuristic(config: Config, db: Path) -> None:
-    # Every file carries a release MBID, so MusicBrainz is skipped and only
-    # the repair writes: track 3's number, track 2's year, 4 and 5's album,
-    # and every file's total (which is not a recorded field).
+    # Every file carries a release MBID the offline lookup doesn't know, so
+    # the album is held (KAMP-862) and only the repair writes: track 3's
+    # number, track 2's year, 4 and 5's album, and every file's total
+    # (which is not a recorded field).
     _damaged_album(_item(config))
-    with stub_resolve() as mb:
-        run(_item(config), config, index_path=db)
-    mb.assert_not_called()
+    run(_item(config), config, index_path=db)
     got = {t: _not_import(s) for t, s in _scan(config, db).items()}
     assert got == {
         "Alpha": {},
@@ -102,29 +102,31 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
     config: Config, db: Path
 ) -> None:
     _damaged_album(_item(config), mbid="")
-    enriched = _enriched(5, artist="The Band", album="Real Album")
-    with stub_resolve(enriched=enriched):
+    # A finer date than every file's year: MusicBrainz changes it, over
+    # track 2's repaired year too.
+    release = _release(5, artist="The Band", album="Real Album")
+    release["date"] = "2001-05-06"
+    with stub_resolve(release=release):
         run(_item(config), config, index_path=db)
     first = _scan(config, db)
-    # No "artist" (KAMP-866): MusicBrainz's artist equals the file's "The
-    # Band", so the value is the file's and stays import. A credit that
-    # changes it is mb (the next test).
+    # KAMP-862: a note is the read-back's, so only a value MusicBrainz
+    # changed is mb. The titles, album artist and artist ("The Band") were
+    # already MusicBrainz's, so they stay as the file (or the repair) left
+    # them; KAMP-866's artist rule and the old title over-claim are gone.
+    # Disc 1 is no change either: the scanner reads a file with no disc as 1.
     mb = {
-        "title",
-        "album",
-        "album_artist",
-        "release_date",
-        "track_number",
-        "mb_release_id",
-        # The writer's UFID is a frame the scanner reads (KAMP-860), so the
-        # recording id now holds a value and takes the writer's source.
-        "mb_recording_id",
+        "release_date": "mb",
+        "mb_release_id": "mb",
+        # The writer's UFID is a frame the scanner reads (KAMP-860).
+        "mb_recording_id": "mb",
     }
-    for title, sources in first.items():
-        # Track 4's album was the repair's, then MusicBrainz's: the later
-        # writer wins. No disc is known, so disc_number stays import.
-        assert set(_not_import(sources)) == mb, title
-        assert set(_not_import(sources).values()) == {"mb"}, title
+    assert {t: _not_import(s) for t, s in first.items()} == {
+        "Alpha": mb,
+        "Bravo": mb,
+        "Charlie": {**mb, "track_number": "heuristic"},
+        "Delta": {**mb, "album": "heuristic"},
+        "Echo": {**mb, "album": "heuristic"},
+    }
     # A second scan (the files are untouched) changes nothing.
     assert _scan(config, db) == first
 
@@ -134,23 +136,29 @@ def test_a_credit_that_changes_the_artist_is_recorded_as_mb(
 ) -> None:
     # KAMP-866: only a credit that changed the file's value is MusicBrainz's.
     _damaged_album(_item(config), mbid="")
-    enriched = _enriched(5, artist="The Band", album="Real Album")
-    enriched[1] = dataclasses.replace(enriched[1], artist="The Band feat. Guest")
-    with stub_resolve(enriched=enriched):
+    release = _release(
+        5,
+        artist="The Band",
+        album="Real Album",
+        credits=["", "The Band feat. Guest", "", "", ""],
+    )
+    with stub_resolve(release=release):
         run(_item(config), config, index_path=db)
     sources = _scan(config, db)
     assert sources["Bravo"]["artist"] == "mb"
     assert {sources[t]["artist"] for t in TITLES if t != "Bravo"} == {"import"}
 
 
-def test_a_conflicting_match_records_only_the_repair(config: Config, db: Path) -> None:
+def test_a_differently_named_match_is_recorded_as_mb(config: Config, db: Path) -> None:
+    # KAMP-862 removed the conflict gate: the match is written (flagged),
+    # and its names are MusicBrainz's, over track 4's repaired album too.
     _damaged_album(_item(config), mbid="")
-    conflicting = _enriched(5, artist="Someone Else", album="Other Album")
-    with stub_resolve(enriched=conflicting):
+    release = _release(5, artist="Someone Else", album="Other Album")
+    with stub_resolve(release=release):
         run(_item(config), config, index_path=db)
     sources = _scan(config, db)
-    assert "mb" not in {s for t in sources.values() for s in t.values()}
-    assert _not_import(sources["Delta"]) == {"album": "heuristic"}
+    assert sources["Delta"]["album"] == "mb"
+    assert {sources[t]["album_artist"] for t in TITLES} == {"mb"}
 
 
 def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
@@ -158,9 +166,9 @@ def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
     # but the user's artist is written into it first and stays `user`. The
     # album case is KAMP-869's: a real album edit renames the folder, so
     # the re-drop never reaches this path.
-    enriched = _enriched(5, artist="The Band", album="Real Album")
+    release = _release(5, artist="The Band", album="Real Album")
     _damaged_album(_item(config), mbid="")
-    with stub_resolve(enriched=enriched):
+    with stub_resolve(release=release):
         run(_item(config), config, index_path=db)
     _scan(config, db)
     assert config.paths.library is not None
@@ -174,7 +182,7 @@ def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
     idx.close()
 
     _damaged_album(_item(config), mbid="")
-    with stub_resolve(enriched=enriched):
+    with stub_resolve(release=release):
         run(_item(config), config, index_path=db)
     assert _scan(config, db)["Alpha"]["artist"] == "user"
     idx = LibraryIndex(db)

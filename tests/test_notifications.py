@@ -199,7 +199,10 @@ class TestPipelineImplNotifications:
         assert len(received) == 1
         assert received[0][1] == "Extraction failed"
 
-    def test_tagging_error_emits_notify(self, tmp_path: Path) -> None:
+    def test_a_lookup_failure_holds_without_a_notice(self, tmp_path: Path) -> None:
+        # KAMP-862: a failed lookup holds the album (it is imported); only
+        # test-notify's injected tagging error still sends "Tagging failed"
+        # (tests/test_pipeline_evidence.py).
         from kamp_daemon.tagger import TaggingError
 
         path, config = self._run(tmp_path)
@@ -213,7 +216,8 @@ class TestPipelineImplNotifications:
                         return_value=[path / "track.mp3"],
                     ):
                         with patch(
-                            "kamp_daemon.pipeline_impl.is_tagged", return_value=False
+                            "kamp_daemon.pipeline_impl.read_release_mbids",
+                            return_value=("", ""),
                         ):
                             with stub_resolve(raises=TaggingError("no match")):
                                 run_in_subprocess(
@@ -224,8 +228,7 @@ class TestPipelineImplNotifications:
                                     ),
                                 )
 
-        assert len(received) == 1
-        assert received[0][1] == "Tagging failed"
+        assert received == []
 
     def test_artwork_error_emits_notify(self, tmp_path: Path) -> None:
         from kamp_daemon.artwork import ArtworkError
@@ -241,7 +244,8 @@ class TestPipelineImplNotifications:
                         return_value=[path / "track.mp3"],
                     ):
                         with patch(
-                            "kamp_daemon.pipeline_impl.is_tagged", return_value=False
+                            "kamp_daemon.pipeline_impl.read_release_mbids",
+                            return_value=("", ""),
                         ):
                             with stub_resolve(
                                 enriched=_MOCK_TRACKS,
@@ -280,7 +284,8 @@ class TestPipelineImplNotifications:
                         return_value=[path / "track.mp3"],
                     ):
                         with patch(
-                            "kamp_daemon.pipeline_impl.is_tagged", return_value=False
+                            "kamp_daemon.pipeline_impl.read_release_mbids",
+                            return_value=("", ""),
                         ):
                             with stub_resolve(
                                 enriched=_MOCK_TRACKS,
@@ -315,7 +320,8 @@ class TestPipelineImplNotifications:
                         return_value=[path / "track.mp3"],
                     ):
                         with patch(
-                            "kamp_daemon.pipeline_impl.is_tagged", return_value=False
+                            "kamp_daemon.pipeline_impl.read_release_mbids",
+                            return_value=("", ""),
                         ):
                             with stub_resolve(
                                 enriched=_MOCK_TRACKS,

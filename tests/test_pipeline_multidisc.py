@@ -1,8 +1,9 @@
 """KAMP-837: multi-disc albums through the live import pipeline.
 
 MusicBrainz is stubbed one level down, at ``tagger.choose_release``
-(``tests/mb_stubs.stub_choose``, KAMP-874), so the real builtin tagger,
-matcher, writer and mover all run. Artwork is
+(``tests/mb_stubs.stub_choose``, KAMP-874), with a hydrated release dict
+ranked against the files (KAMP-862's evidence decision weighs it), so the
+real builtin tagger, matcher, evidence decision, writer and mover all run. Artwork is
 stubbed (the autouse ``offline`` fixture from the KAMP-836 tests also
 fails any test that reaches MusicBrainz).
 """
@@ -22,8 +23,7 @@ from kamp_core.tag_reader import read_track_tags
 from kamp_daemon.config import Config
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline_impl import run
-from kamp_daemon.tagger import ReleaseInfo, TrackInfo
-from tests.mb_stubs import stub_choose, stub_resolve
+from tests.mb_stubs import raw_release, stub_choose, stub_resolve
 from tests.test_pipeline_local_repair import _mp3, config, offline  # noqa: F401
 
 DISC_TITLES = (("One A", "One B", "One C"), ("Two A", "Two B", "Two C"))
@@ -36,34 +36,24 @@ def _release(
     original: str = "1999-04-01",
     artist: str = "Duo Example",
     title: str = "Two Disc Set",
-) -> ReleaseInfo:
-    tracks = {
-        f"{d}-{n}": TrackInfo(
-            number=n,
-            disc=d,
-            title=t,
-            recording_mbid=f"rec-{d}-{n}",
-            total_tracks=len(titles),
-        )
-        for d, titles in enumerate(media, start=1)
-        for n, t in enumerate(titles, start=1)
-    }
-    return ReleaseInfo(
-        mbid="rel-2cd",
-        release_group_mbid="rg-2cd",
+) -> dict[str, Any]:
+    return raw_release(
+        "rel-2cd",
         title=title,
         artist=artist,
-        album_artist=artist,
-        release_date=date,
-        tracks=tracks,
+        date=date,
+        rg_mbid="rg-2cd",
         original_date=original,
-        total_discs=len(media),
+        media=[
+            [{"title": t, "recording": f"rec-{d}-{n}"} for n, t in enumerate(titles, 1)]
+            for d, titles in enumerate(media, start=1)
+        ],
     )
 
 
 @pytest.fixture
 def mb() -> Iterator[Any]:
-    with stub_choose(_release()) as lookup:
+    with stub_choose(raw=_release()) as lookup:
         yield lookup
 
 
@@ -165,7 +155,7 @@ def test_an_applied_musicbrainz_release_sets_the_disc_count_over_the_folders(
     item = config.paths.watch_folder / "Two Disc Set"
     _two_disc_item(item, tpos=False)
     release = _release(DISC_TITLES + (("Bonus A",),))
-    with stub_choose(release):
+    with stub_choose(raw=release):
         run(item, config)
     tracks = _library(config)
     assert [(t.disc_number, t.disc_total) for t in tracks] == [(1, 3)] * 3 + [
@@ -173,17 +163,17 @@ def test_an_applied_musicbrainz_release_sets_the_disc_count_over_the_folders(
     ] * 3
 
 
-def test_a_release_the_gate_skips_leaves_the_folder_disc_count(
+def test_a_held_release_leaves_the_folder_disc_count(
     config: Config,  # noqa: F811
 ) -> None:
-    # The other half: a release the conflict gate refuses is not applied,
-    # so the folder count (2) stands, not the release's 3. Guard: the gate
-    # is unchanged by KAMP-837.
+    # The other half: a release that is not applied (KAMP-862: the
+    # evidence holds this one, with another artist and none of the files'
+    # titles) leaves the folder count (2), not the release's 3.
     assert config.paths.watch_folder is not None
     item = config.paths.watch_folder / "Two Disc Set"
     _two_disc_item(item, tpos=False)
     release = _release(DISC_TITLES + (("Bonus A",),), artist="Someone Else")
-    with stub_choose(release):
+    with stub_choose(raw=release):
         run(item, config)
     tracks = _library(config)
     assert len(tracks) == 6
@@ -293,15 +283,14 @@ def test_an_unmatched_unnumbered_track_gets_no_zero_track_number(
     item = config.paths.watch_folder / "Loose"
     for t in ("Morning", "Noon", "Night"):
         _mp3(item / f"{t}.mp3", album="Loose", artist="Band", title=t)
-    # Same names as the files, so the conflict gate lets the write through.
+    # Same names as the files. KAMP-862: with no number anywhere the album
+    # is held, so nothing from the release is written at all.
     release = _release((("Morning", "Noon", "Night"),), artist="Band", title="Loose")
-    with stub_choose(release):
+    with stub_choose(raw=release):
         run(item, config)
     moved = list(config.paths.library.rglob("*.mp3"))
     assert len(moved) == 3
-    assert {str(id3.ID3(str(p))["TXXX:MusicBrainz Album Id"]) for p in moved} == {
-        "rel-2cd"
-    }
+    assert not any("TXXX:MusicBrainz Album Id" in id3.ID3(str(p)) for p in moved)
     assert not any("TRCK" in id3.ID3(str(p)) for p in moved)
     assert not any("TPOS" in id3.ID3(str(p)) for p in moved)
 
@@ -318,7 +307,7 @@ def test_a_full_file_date_survives_a_year_only_release_date(
         tags.add(id3.TDRC(encoding=3, text=["2001-10-22"]))
         tags.save(str(p))
     release = _release(date="2001")
-    with stub_choose(release):
+    with stub_choose(raw=release):
         run(item, config)
     assert {t.date for t in _library(config)} == {"2001-10-22"}
 

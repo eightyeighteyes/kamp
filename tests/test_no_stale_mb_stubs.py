@@ -46,6 +46,7 @@ BANDCAMP_STUBS = frozenset(
             "test_same_song_user_fields.py",
             "test_a_bandcamp_download_over_a_plain_rip_behaves_as_before",
         ),
+        ("test_pipeline_evidence.py", "test_a_bandcamp_download_is_not_decided"),
     }
 )
 

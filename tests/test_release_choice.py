@@ -649,12 +649,12 @@ class TestRankByMbid:
         with pytest.raises(TaggingError):
             tagger.rank_by_mbid(_observed(), ["", ""])
 
-    def test_the_all_tagged_import_still_makes_no_musicbrainz_call(
+    def test_the_all_tagged_import_is_one_lookup_by_its_mbid(
         self, fake_mb: Callable[..., FakeMusicBrainz], tmp_path: Path
     ) -> None:
-        # Decision 2: rank_by_mbid is not wired into the pipeline here
-        # (KAMP-862 does that), so an all-MBID import costs no request.
+        # KAMP-862 wires rank_by_mbid into the pipeline: an all-MBID import
+        # costs exactly one request (the claimed release), and no search.
         fake = fake_mb([_release(1, "CD")])
         watch = _import(tmp_path, TITLES, mbid=_mbid(1))
-        assert fake.calls == []
+        assert fake.calls == [("get", _mbid(1))]
         assert not (watch / "errors").exists()

@@ -27,6 +27,7 @@ import { BorealisCanvas } from './borealis/BorealisCanvas'
 import { CastaliaCanvas } from './castalia/CastaliaCanvas'
 import { ChapelCanvas } from './ChapelCanvas'
 import { HalationCanvas } from './halation/HalationCanvas'
+import { LazerfaceCanvas } from './lazerface/LazerfaceCanvas'
 import { SparksCanvas } from './sparks/SparksCanvas'
 import { TannhauserCanvas } from './tannhauser/TannhauserCanvas'
 import { FlatReference } from './webgl/reference/FlatReference'
@@ -57,7 +58,8 @@ export const NOW_PLAYING_ANIMATIONS = {
   tannhauser: { label: 'tannhäuser', Engine: TannhauserCanvas },
   sparks: { label: 'sparks', Engine: SparksCanvas },
   wintermute: { label: 'wintermute', Engine: WintermuteCanvas },
-  castalia: { label: 'castalia', Engine: CastaliaCanvas }
+  castalia: { label: 'castalia', Engine: CastaliaCanvas },
+  lazerface: { label: 'lazerface', Engine: LazerfaceCanvas }
 } satisfies Record<NowPlayingAnimationId, NowPlayingAnimation>
 
 // KAMP-780: diagnostics-only backgrounds, selected via window.__kampGL and shown

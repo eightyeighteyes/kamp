@@ -8,6 +8,17 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's older run (KAMP-871). macOS runners are
+# scarce and sandbox-macos is required, so a superseded run would otherwise
+# hold a queue slot or a runner for a result nobody reads. Cancelling is safe
+# for a required check: the new push starts its own run under the same job id.
+# Pushes to main key on the sha instead, so every merge keeps its own run: with
+# cancel-in-progress off, a shared group would still let a newer pending run
+# replace an older pending one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 

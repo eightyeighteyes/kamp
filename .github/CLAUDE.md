@@ -23,6 +23,13 @@ After 2026-08-10, squash merges were titled `KAMP-NNN: …` instead of `feat(KAM
 - **Rollback.** The throwaway-PR proof (base is not main) shows the skip, not that the ruleset accepts a skipped required check; only the first docs-only PR to main shows that. If its merge stays blocked on `sandbox-macos`, revert the `if:` (one commit), or keep the job always starting and make its steps conditional.
 - Still open on KAMP-855: a fail-fast timeout/retry for an unacquired runner, the `test_harness_process` PermissionError flake (`scripts/harness/process.py:159`), and choosing another runner label.
 
+## Fewer macOS jobs: cancel superseded PR runs — KAMP-871
+`ci.yml` has a workflow-level `concurrency` group, `${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}`, with `cancel-in-progress` only for `pull_request` events. Measured before it (10 `sandbox-macos` jobs, 2026-12-24 to 12-30): 6 started within 5 s, 3 waited about 5 min, 2 never got a runner. A superseded push held a queue slot the whole time.
+- **Key main pushes on the sha, not the ref.** With `cancel-in-progress` off, GitHub still replaces an older *pending* run with a newer one in the same group, so two quick merges would lose the first merge's run.
+- **A cancelled job from a superseded push is not a failed required check.** The new push starts its own `sandbox-macos` under the same job id. Only the latest commit's check gates the PR.
+- **PyYAML is not a dependency**, so `tests/test_ci_concurrency.py` reads the block as text. It checks the shape (per-PR group, sha fallback, cancel for PRs only). Whether GitHub cancels is only provable on a real PR: push twice and look for a `cancelled` run.
+- **The queue-time numbers come from `gh api repos/<repo>/actions/runs/<id>/jobs`**: `started_at - created_at` for the job. A job with `runner_id` 0 and no steps never got a runner.
+
 ## Bundling binaries in the .app
 **Never copy the Homebrew node binary into the app bundle.** Homebrew node links against Homebrew-specific dylibs (`libnode.dylib`, `llhttp`, `libuv`, `ada-url`, `simdjson`, `brotli`, `c-ares`) that are absent on clean machines. Always download from nodejs.org — the official tarball's `bin/node` only links against macOS system libraries (`CoreFoundation`, `libSystem`, `libc++`). Same caution applies to any Homebrew binary: run `otool -L <binary>` and verify all deps are under `/usr/lib/` or `/System/`.
 

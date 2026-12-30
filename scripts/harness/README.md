@@ -222,6 +222,34 @@ run). origin/main runs first as B6's reference and must fail B1-B4; a FIFO
 priority mutant must fail B3, and a no-restart mutant B4.
 `tests/test_harness_example_861.py` pins the mutants and the pure checks.
 
+### 6. KAMP-862 the pipeline decides by evidence (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp862_pipeline_decides --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp862_pipeline_decides --controls
+```
+
+The same daemon, stand-in and guard hooks as examples 4 and 5, plus two:
+the cache forces H7's lookup to 503 and H7b's to 400 (`MusicBrainzCache(
+force=)`), and `KAMP_HARNESS_MB_INNER_RETRIES=1` makes musicbrainzngs try
+once per broker call, so a forced 503 costs 4 requests and about 7 s, not
+32 requests and minutes. The knob rewrites `BrokerConfig.__init__`'s
+default (a frozen dataclass binds it at class creation, so the class
+attribute does nothing) and writes `markers/broker-config.<pid>` with the
+value a fresh `BrokerConfig()` reads; KNOB fails unless the daemon and a
+child read 1. Thirteen first-drop albums in three batches (written; holds
+alone, so a Cover Art Archive attempt is theirs; the forced lookups, H7
+last and timed) cover every outcome and lookup reason, Picard-style
+all-tagged albums, compilations and a Bandcamp download. Cycle checks:
+H2's undo (in process, since no endpoint runs undo yet), a rescan, 30 s of
+quiet and the `test-notify` pipeline items in a guarded child.
+`--controls` runs fifteen HEAD mutants, the branch without the knob,
+origin/main and the sprint-1 tree b4ff4e8b, each with its expected
+failures written down before the first run. Two mutants are triggered by
+a sentinel the harness makes just before its phase (`arm-loop`,
+`arm-rescan`), so a loop or a re-staling shows in exactly one check.
+`tests/test_harness_example_862.py` pins the mutant edits and fixtures.
+
 ### 5. KAMP-868 a same-song re-import keeps the user's edits (committed, daemon level)
 
 ```bash
@@ -669,36 +697,42 @@ Picard reference's `LOOKUP_INCLUDES`).
 
 This mode runs Kamp's real import pipeline on working copies of the fixture,
 in a guarded child (`evidence_child.py`). It records what
-`kamp_core/album_evidence.py` would decide for every album: auto-fix,
-fix-and-flag or hold, with the reasons. The pipeline itself still writes
-what it always did, because nothing is wired in yet (KAMP-842). The child
-spies on the product's own seams (`read_album_tags`, `assess_album`,
-`choose_release`, `rank_releases`, `_mb_call`, `match_release_tracks`). The
-queries, the ranking and the file-to-track pairing are therefore the
-pipeline's own. It reuses `child.py`'s guard, MusicBrainz setup and per-item
-run.
+`kamp_core/album_evidence.py` decides for every album: auto-fix,
+fix-and-flag or hold, with the reasons. Since KAMP-862 the pipeline decides
+with it, and the child records the product's own decision (spies on
+`build_album_evidence` and `decide`, `decided_by: product`); for a tree
+that never calls `decide` it rebuilds the decision itself (`child`), and
+so it does for E12, whose synthetic provenance the pipeline can't see. The
+child also spies on `read_album_tags`, `assess_album` (older trees),
+`choose_release`, `rank_by_mbid`, `rank_releases`, `_mb_call` and
+`match_release_tracks`, so the queries, the ranking and the pairing are
+the pipeline's own. It reuses `child.py`'s guard, MusicBrainz setup and
+per-item run.
 
 Two passes, each behind its own cache:
 
-1. **Controls.** Twenty synthetic albums go against the loopback stand-in
-   and a scratch control cache, never the user's cache. Each must come out
-   exactly as listed below, or the run fails (exit 1). Two direct
-   `tagger.rank_by_mbid` calls (M1, M2) run in the same child, because no
-   pipeline path calls it yet (KAMP-862 will).
+1. **Controls.** Twenty-three synthetic albums go against the loopback
+   stand-in and a scratch control cache, never the user's cache. Each must
+   come out exactly as listed below, or the run fails (exit 1). Two direct
+   `tagger.rank_by_mbid` calls (M1, M2) run in the same child, unspied.
+   The control cache answers E19's and E21's lookups itself (`force=`), the
+   same online and offline.
 2. **The fixture** goes against `--cache`. A KAMP-834 reference release is
    looked up through the same cache, so the report can show agreement per
    outcome. Albums with no reference are counted as `no_reference`.
 
 **Not measured is not hold.** An offline miss answers 400, and the product
-turns it into a `LookupRefusedError` (a `TaggingError`, KAMP-874), which the
-pipeline quarantines exactly like "no match found". The child records
-every HTTP status a MusicBrainz call failed with, and the parent reports:
+turns it into a `LookupRefusedError`, which KAMP-862 holds as
+`lookup_refused` (a 5xx: `lookup_failed`). The child records every HTTP
+status a MusicBrainz call failed with, and the parent reports these,
+except for a control that forces its status on purpose (E19, E21:
+`classify(record, forced=True)` reads the decision):
 
 | status | when |
 |---|---|
 | `not measured: cache miss` | any call answered 400 |
 | `not measured: upstream failure` | any call answered 5xx |
-| `not measured: no candidate path` | never looked up: every file carries a release MBID (`is_tagged`) |
+| `not measured: no candidate path` | never looked up (an older tree's `is_tagged` skip; since KAMP-862 an all-tagged album is looked up by its MBID) |
 | `not measured: no local assessment` | the item never reached the local repair (no audio, extraction failed) |
 | `exempt` | Bandcamp provenance |
 | `error: evidence` | building the evidence or the decision raised |
@@ -722,14 +756,17 @@ measured and n not measured, with the cause. A tree without
 | E10 unreadable file | one 0-byte file of five | hold: unknown_tracks_present, completeness unchanged |
 | E11 bandcamp | one `KAMP_SALE_ITEM_ID` | exempt |
 | E12 user title | track 1 retitled, provenance `user` | fix_and_flag: user_edit_kept, the title kept out |
-| E13 album search only | titles not in the catalogue | auto_fix (KAMP-861: tier 2 ranked as one candidate, evidence ~0.958, exactly 1 lookup) |
+| E13 album search only | titles not in the catalogue | fix_and_flag: album_search_only (KAMP-862; tier 2 ranked as one candidate, evidence ~0.958, exactly 1 lookup) |
 | E14 withheld | every lookup answered 400 | not measured: cache miss |
-| E15 already tagged | every file carries the release MBID | not measured: no candidate path |
-| E16 first lookup gone | the album search lists a ghost first; its lookup 404s | auto_fix (KAMP-861: the 404 is skipped; exactly 2 lookups, http_codes [404]) |
+| E15 already tagged | every file carries the release MBID | auto_fix (KAMP-862: looked up by MBID, exactly 1 lookup, no search, source mbid) |
+| E16 first lookup gone | the album search lists a ghost first; its lookup 404s | fix_and_flag: album_search_only (the 404 is skipped; exactly 2 lookups, http_codes [404]) |
 | E17 compilation, files say VA | a Various Artists release, five track credits; every file's artist "Various Artists" | auto_fix; on disk each track's credit, album artist VA, the release written (KAMP-866) |
-| E17b compilation, real artists | the same shape; files carry real artists, one spelled "Yy" | auto_fix; gated on both trees, so on disk the files' own artists and no release id (KAMP-866) |
+| E17b compilation, real artists | the same shape; files carry real artists, one spelled "Yy" | auto_fix; written since KAMP-862 removed the gate: on disk each track's credit |
 | E18 "feat." on track 2 | track 2 credited "Band feat. Guest"; every file the band | auto_fix; on disk track 2 "Band feat. Guest", the rest the band (KAMP-866) |
 | E18b "feat." on track 1 | track 1 credited "Band feat. Guest"; every file the band | auto_fix; the gate passes, on disk track 1 "Band feat. Guest", titles and MBIDs written (KAMP-866) |
+| E19 lookup unavailable | claimed MBID; its lookup forced to 503 | hold: lookup_failed (KAMP-862; release lookups only) |
+| E20 tagged EP | claimed MBID, three tracks | fix_and_flag: low_confidence_match (looked up by MBID, 1 lookup) |
+| E21 lookup refused | claimed MBID; its lookup forced to 400 | hold: lookup_refused (exactly 1 lookup) |
 | M1 rank_by_mbid | E15's files, their own release | source mbid, 1 candidate, evidence 1.0, 1 lookup, a ` via=mbid` line |
 | M2 rank_by_mbid gone | E15's files, E7's absent release | exactly `NoReleaseFoundError` ("none ... resolved"; KAMP-874), 1 lookup, http_codes [404] |
 
@@ -750,10 +787,11 @@ artists against the served body.
 `python -m scripts.harness.examples.kamp839_evidence --controls` runs the
 controls on the branch, then an offline rerun on the same control cache,
 which must give a byte-identical report and make no stand-in request. Then
-it runs seventeen product mutants, each in a worktree of HEAD, and one
+it runs twenty product mutants, each in a worktree of HEAD, and one
 parent-side mutant (a classifier blind to the 400). Each mutant must fail
-only its own control(s). `origin/main` (before KAMP-874) must fail exactly
-M2 (a bare `TaggingError`). A tree whose release lookups ask for other
+only its own control(s). `origin/main` (KAMP-874 merged, before KAMP-862)
+must fail exactly the controls whose decision the pipeline now makes
+(E13, E15, E16, E17b, E19, E20, E21). A tree whose release lookups ask for other
 includes than the branch (the dropped-include mutant) can't be answered
 from the branch's cache, so it fills its own control cache from the
 stand-in, and its requests are counted apart from the offline runs.

@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -311,6 +312,80 @@ def _install_musicbrainz_hooks() -> None:
         _netguard.record_connects(int(host.rsplit(":", 1)[1]), Path(directory))
 
 
+#: KAMP-862: musicbrainzngs's own tries per broker call (``BrokerConfig.
+#: inner_retries``, production's 8), so a forced 503 costs 4 requests and
+#: about 7 s of ``_mb_call`` back-off instead of 32 requests and minutes.
+MB_INNER_RETRIES_ENV = "KAMP_HARNESS_MB_INNER_RETRIES"
+
+
+def set_init_default(cls: Any, name: str, value: Any) -> None:
+    """Rewrite the default of *name* in ``cls.__init__``, found by name.
+
+    A frozen dataclass binds its field defaults into ``__init__``'s
+    ``__defaults__`` (or ``__kwdefaults__``) when the class is created, so
+    setting the class attribute changes nothing a caller constructs.
+    """
+    init = cls.__init__
+    params = inspect.signature(init).parameters
+    param = params.get(name)
+    if param is None or param.default is inspect.Parameter.empty:
+        raise LookupError(f"{cls.__name__}.__init__ has no defaulted {name!r}")
+    if param.kind is inspect.Parameter.KEYWORD_ONLY:
+        kw = dict(init.__kwdefaults__ or {})
+        kw[name] = value
+        init.__kwdefaults__ = kw
+        return
+    positional = [
+        p.name
+        for p in params.values()
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    defaults = list(init.__defaults__ or ())
+    defaulted = positional[len(positional) - len(defaults) :]
+    defaults[defaulted.index(name)] = value
+    init.__defaults__ = tuple(defaults)
+
+
+def _mb_inner_retries() -> int | None:
+    raw = os.environ.get(MB_INNER_RETRIES_ENV, "")
+    if not raw:
+        return None
+    value = int(raw)
+    if value < 1:
+        # 0 would send nothing; refused rather than silently meaningless.
+        _fatal(f"{MB_INNER_RETRIES_ENV}={raw} is below 1")
+    return value
+
+
+def _patch_broker(module: ModuleType) -> None:
+    """Apply ``KAMP_HARNESS_MB_INNER_RETRIES`` to ``BrokerConfig``, and write
+    ``markers/broker-config.<pid>`` with the effective value, read back from
+    a fresh ``BrokerConfig()`` so a knob that did nothing shows."""
+    value = _mb_inner_retries()
+    cls = getattr(module, "BrokerConfig", None)
+    record: dict[str, Any] = {"pid": os.getpid(), "requested": value}
+    if cls is None:
+        record["inner_retries"] = "unavailable"
+    else:
+        if value is not None:
+            set_init_default(cls, "inner_retries", value)
+        record["inner_retries"] = cls().inner_retries
+    directory = os.environ.get("KAMP_HARNESS_MARKER_DIR")
+    if directory:
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        (Path(directory) / f"broker-config.{os.getpid()}").write_text(
+            json.dumps(record), encoding="utf-8"
+        )
+
+
+def _install_broker_hook() -> bool:
+    if _mb_inner_retries() is None:
+        return False
+    sys.meta_path.insert(0, _ImportHook("kamp_daemon.mb_broker", _patch_broker))
+    return True
+
+
 #: Test-only: skip the requests hook, so the hook's negative control can
 #: show a daemon-side request leaves no record without it. The marker then
 #: lacks ``requests_record``, and IsolatedDaemon refuses such a daemon.
@@ -366,6 +441,8 @@ def activate() -> None:
         guards = ["state_dir", "keychain", "keyring", "network", "playback"]
         if _mb_host():
             guards.append("musicbrainz_host")
+        if _install_broker_hook():
+            guards.append("mb_inner_retries")
         guards.append(
             "requests_record" if _install_requests_hook() else "no_requests_hook"
         )

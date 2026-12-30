@@ -135,12 +135,11 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "            continue\n",
         "        except ZeroDivisionError:\n            continue\n",
     ),
-    # KAMP-866 (written before the first run).
-    "mutant-release-artist": (
-        "kamp_daemon/ext/builtin/musicbrainz.py",
-        "        artist=credited or original.artist,\n",
-        "        artist=release.artist,\n",
-    ),
+    # KAMP-866 (written before the first run). KAMP-862 dropped its
+    # mutant-release-artist: the pipeline writes the decision's values
+    # (release_values, which mutant-evidence-album-artist covers), so the
+    # enriched artist _apply_release builds no longer reaches a file and
+    # that mutant failed nothing (first controls run).
     "mutant-no-artist-credits": (
         "kamp_daemon/tagger.py",
         '    "labels",\n    "artist-credits",\n]\n',
@@ -287,13 +286,6 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     # Its reachable form proposes the album artist on every track.
     # KAMP-862: E17b is written now (no gate), so every artist mutant
     # fails it too.
-    "mutant-release-artist": {
-        "E17-compilation-va",
-        "E17b-compilation-real-artists",
-        "E18-feat-track-two",
-        "E18b-feat-track-one",
-        "run-checks",
-    },
     "mutant-no-artist-credits": {
         "E17-compilation-va",
         "E17b-compilation-real-artists",

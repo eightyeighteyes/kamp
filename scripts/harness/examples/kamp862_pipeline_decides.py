@@ -735,7 +735,14 @@ class TreeRun:
         return dest
 
     def _drop(self, staged: Sequence[Path]) -> None:
-        for item in staged:  # rename: the watcher never sees a half-written album
+        for i, item in enumerate(staged):
+            # One every 1.5 s: eight pipelines opening the DB at once race on
+            # LibraryIndex's view creation ("view tracks_with_stats already
+            # exists"), which drops that import's index (pre-existing; seen
+            # losing H10's provenance in a controls run).
+            if i:
+                time.sleep(1.5)
+            # rename: the watcher never sees a half-written album
             item.rename(self.layout.watch / item.name)
 
     def _gone(self, staged: Sequence[Path]) -> bool:

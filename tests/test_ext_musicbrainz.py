@@ -22,7 +22,7 @@ from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline_impl import _mb_tags_conflict
 from kamp_daemon.tagger import ReleaseChoice, ReleaseInfo, TrackInfo
-from tests.mb_stubs import stub_choose
+from tests.mb_stubs import resolution_for, stub_choose
 
 
 def _release(
@@ -311,3 +311,31 @@ def test_resolve_is_the_lookup_the_pipeline_always_made(name: str) -> None:
     assert got.enriched == frozen == delegated
     # The lookup is asked the same question: the observed tracks, once each.
     assert [c.args[0] for c in chosen.call_args_list] == [observed_tracks(hints)] * 3
+
+
+def test_resolution_for_is_what_resolve_returns_for_that_release() -> None:
+    # tests/mb_stubs.resolution_for, for KAMP-862: a fully real Resolution.
+    raw = {
+        "id": "rel",
+        "title": "Two Disc Set",
+        "date": "2001",
+        "artist-credit": [{"artist": {"name": "Duo Example"}}],
+        "release-group": {"id": "rg"},
+        "medium-list": [
+            {
+                "position": "1",
+                "track-list": [
+                    {"number": "1", "position": "1", "recording": {"title": "A"}},
+                    {"number": "2", "position": "2", "recording": {"title": "B"}},
+                ],
+            }
+        ],
+    }
+    hints = [_hint(1), _hint(2)]
+    made = resolution_for(raw, hints)
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with stub_choose(choice=made.choice):
+        got = KampMusicBrainzTagger(ctx).resolve(hints)
+    assert got == made
+    assert [t.title for t in made.enriched] == ["A", "B"]
+    assert made.choice.best_raw is raw

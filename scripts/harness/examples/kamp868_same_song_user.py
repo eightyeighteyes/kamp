@@ -154,16 +154,20 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
         )
     ],
     # The watcher ignores file-modified events, so a loop must really make
-    # a new watch item: every overlay copies its source into one.
+    # a new watch item: an overlay copies its source into one. Only album B
+    # loops: B is tagged (no lookup), so its loop is fast, and A, C and D
+    # stay calm enough for their own checks. The first version looped every
+    # album, and A's re-drops collided with its loop items.
     "mutant-loop": [
         (
             "kamp_daemon/replacement.py",
             "    for src, wanted in _plan(index, replacements, siblings).items():\n",
             "    for src, wanted in _plan(index, replacements, siblings).items():\n"
             "        import shutil, time as _t\n"
-            '        _loop = src.parent.parent / f"loop-{_t.time_ns()}"\n'
-            "        _loop.mkdir()\n"
-            "        shutil.copy2(src, _loop / src.name)\n",
+            '        if "Bravo" in src.name:\n'
+            '            _loop = src.parent.parent / f"loop-{_t.time_ns()}"\n'
+            "            _loop.mkdir()\n"
+            "            shutil.copy2(src, _loop / src.name)\n",
         )
     ],
 }
@@ -176,6 +180,9 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 #: - no ignore: B's edited artist differs from the drop's, so " (2)" (U2).
 #:   A carries recording MBIDs from the lookup, so U1 and U6 hold.
 #: - no siblings: the bonus track gets the import's genre, label, date (U1).
+#:   Corrected after the first controls run: U6b fails too, because it
+#:   checks all five tracks and the bonus never got the set. The written
+#:   prediction ({U1}) missed that.
 #: - no read-back + a first-genre-only writer: the file holds one genre and
 #:   the record claims user, so the scan stores one genre (U1, U6b).
 #: - release id overlaid: X lands instead of Y (U6a).
@@ -189,7 +196,7 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     MAIN_TREE: {U1, U2, U6B},
     "mutant-no-overlay": {U1, U2, U6B},
     "mutant-no-ignore": {U2},
-    "mutant-no-siblings": {U1},
+    "mutant-no-siblings": {U1, U6B},
     "mutant-no-readback": {U1, U6B},
     "mutant-release-id": {U6A},
     "mutant-no-guard-a": {U3A},
@@ -500,12 +507,19 @@ class TreeRun:
         for item in staged:  # rename: the watcher never sees a half-written album
             item.rename(self.layout.watch / item.name)
 
-    def _await(self, daemon: IsolatedDaemon, mark: int, n: int) -> None:
+    def _await(self, daemon: IsolatedDaemon, staged: Sequence[Path]) -> None:
+        """Until every dropped item has left the watch folder, then a scan.
+
+        The mover removes an item once its files are moved, and a failed one
+        goes to errors/. Counting "Pipeline complete" lines instead let the
+        loop mutant's extra imports stand in for the real ones.
+        """
+        errors = self.layout.watch / "errors"
         _wait(
-            lambda: len(daemon.log.lines_since(mark, "Pipeline complete")) >= n
-            or bool(list((self.layout.watch / "errors").glob("*"))),
+            lambda: not any((self.layout.watch / s.name).exists() for s in staged)
+            or any((errors / s.name).exists() for s in staged),
             300,
-            f"{n} pipeline(s)",
+            f"{[s.name for s in staged]} to import",
         )
         time.sleep(1.0)
         daemon.api.post("/api/v1/library/scan")
@@ -586,7 +600,6 @@ class TreeRun:
             lib = daemon.library_root
 
             # Phase 1: the first imports.
-            mark = log.mark()
             staged = [self._stage(SPEC_A.album)]
             write_lookup_album(staged[0], 4)
             for album in ("Keep Check Bravo", "Keep Check Charlie", "Keep Check Delta"):
@@ -595,7 +608,7 @@ class TreeRun:
                     staged[-1], album, tracks=3 if "Bravo" in album else 2
                 )
             self._drop(staged)
-            self._await(daemon, mark, 4)
+            self._await(daemon, staged)
             a1 = self.tracks(daemon, SPEC_A.album)
             ids_a = {str(t["title"]): int(t["id"]) for t in a1}
 
@@ -630,7 +643,6 @@ class TreeRun:
             )
 
             # Phase 3: the re-drops.
-            mark = log.mark()
             staged = [self._stage(SPEC_A.album)]
             write_lookup_album(staged[0], 5)
             staged.append(self._stage("Keep Check Bravo"))
@@ -649,7 +661,7 @@ class TreeRun:
                 )
             d_linked = self._album_sale(SALE_D)
             self._drop(staged)
-            self._await(daemon, mark, 4)
+            self._await(daemon, staged)
             files = self._files(lib)
             a2 = self.tracks(daemon, SPEC_A.album)
             r[U1] = check_u1(a2, files, ids_a)
@@ -681,11 +693,10 @@ class TreeRun:
                 SPEC_A.album,
                 {"mb_release_id": RELEASE_X},
             )
-            mark = log.mark()
             staged = [self._stage(SPEC_A.album)]
             write_lookup_album(staged[0], 5)
             self._drop(staged)
-            self._await(daemon, mark, 1)
+            self._await(daemon, staged)
             a3 = self.tracks(daemon, SPEC_A.album)
             r[U6A] = check_release(a3)
             r[U6B] = check_kept_after_u6(a3)

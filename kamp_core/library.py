@@ -10521,15 +10521,11 @@ class LibraryIndex:
         (a collapsed download). ``deferred`` is a pending deferred tag op.
         Either keeps the unit untouched, so they are read here, in one query.
         """
-        rows = self._conn.execute("""
+        rows = self._conn.execute(f"""
             SELECT t.id AS track_id, t.album_id, s.uri,
                    COALESCE(a.album_artist, t.album_artist) AS album_artist,
                    COALESCE(a.album, t.album) AS album,
-                   (s.provider != '' OR s.provider_item_id IS NOT NULL
-                    OR a.sale_item_id IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM track_sources s2
-                               WHERE s2.track_id = t.id AND s2.kind = 'stream'))
-                       AS bandcamp,
+                   {_bandcamp_owned_expr("t", "a")} AS bandcamp,
                    EXISTS (SELECT 1 FROM deferred_ops d WHERE d.track_id = t.id)
                        AS deferred
             FROM track_sources s
@@ -10550,6 +10546,20 @@ class LibraryIndex:
             )
             for r in rows
         ]
+
+    def track_is_bandcamp_owned(self, track_id: int) -> bool:
+        """Whether Kamp owns *track_id*'s metadata through Bandcamp (KAMP-868).
+
+        The same predicate as Re-check's ``bandcamp`` (KAMP-838), so a
+        replacement and Re-check can't disagree about which tracks to leave
+        alone. A missing track is not owned.
+        """
+        row = self._conn.execute(
+            f"SELECT {_bandcamp_owned_expr('t', 'a')} AS owned FROM tracks t"
+            " LEFT JOIN albums a ON a.id = t.album_id WHERE t.id = ?",
+            (track_id,),
+        ).fetchone()
+        return bool(row is not None and row["owned"])
 
     def all_pending_deferred_ops(self) -> list[DeferredOp]:
         """Return all pending ops ordered by creation time.
@@ -13696,6 +13706,25 @@ def _pending_uri_key(path: "Path | str") -> str:
     import unicodedata
 
     return unicodedata.normalize("NFC", _canonical_track_uri(path))
+
+
+def _bandcamp_owned_expr(track: str, album: str) -> str:
+    """SQL truth value: is the track aliased *track* Bandcamp's (KAMP-838)?
+
+    Any provenance sign the DB holds: a Bandcamp file source (a provider or
+    an item id), the album's ``sale_item_id`` (which also covers
+    pre-KAMP-523 downloads linked by name), or a stream source on the track
+    (a collapsed download). It never reads the view's ``sale_item_id``,
+    which comes from the read-time-unstable preferred source. *album* is
+    the alias of a LEFT JOINed ``albums`` row. Shared by Re-check and the
+    replacement overlay (KAMP-868).
+    """
+    return (
+        "(EXISTS (SELECT 1 FROM track_sources bs WHERE bs.track_id = "
+        f"{track}.id AND (bs.kind = 'stream' OR (bs.kind = 'file' AND"
+        " (bs.provider != '' OR bs.provider_item_id IS NOT NULL))))"
+        f" OR {album}.sale_item_id IS NOT NULL)"
+    )
 
 
 def _chunks(items: "Sequence[Any]", size: int = 500) -> "list[list[Any]]":

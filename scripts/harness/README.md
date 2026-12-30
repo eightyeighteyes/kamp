@@ -629,7 +629,7 @@ run.
 
 Two passes, each behind its own cache:
 
-1. **Controls.** Sixteen synthetic albums go against the loopback stand-in
+1. **Controls.** Twenty synthetic albums go against the loopback stand-in
    and a scratch control cache, never the user's cache. Each must come out
    exactly as listed below, or the run fails (exit 1). Two direct
    `tagger.rank_by_mbid` calls (M1, M2) run in the same child, because no

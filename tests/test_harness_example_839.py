@@ -47,11 +47,20 @@ def test_every_control_is_some_mutant_s_target_or_a_not_measured_case() -> None:
     }
 
 
-def test_main_fails_exactly_what_kamp_861_changed() -> None:
-    # Positive control (a): the branch's table against the old code.
+def test_main_fails_exactly_what_kamp_866_changed() -> None:
+    # Positive control (a): the branch's table against the old code. KAMP-861
+    # has merged, so main passes E13, E16, M1 and M2 now; it writes the
+    # release artist on every written track, and gates E17b like the branch.
     assert k839.EXPECTED_FAILURES[k839.MAIN_TREE] == {
-        "E13-album-search-only",
-        "E16-first-lookup-gone",
-        *(c.name for c in ev.DIRECT_CALLS),
+        "E17-compilation-va",
+        "E18-feat-track-two",
+        "E18b-feat-track-one",
         "run-checks",
     }
+
+
+def test_trees_with_other_includes_fill_their_own_control_cache() -> None:
+    # KAMP-866: their lookup keys differ from the branch's, so the branch's
+    # cache would answer every lookup as a miss ("not measured").
+    assert k839.ONLINE_TREES == {k839.MAIN_TREE, "mutant-no-artist-credits"}
+    assert k839.ONLINE_TREES <= {*k839.MUTANTS, k839.MAIN_TREE}

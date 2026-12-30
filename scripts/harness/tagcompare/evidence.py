@@ -10,7 +10,7 @@ the evidence model *would* decide.
 
 Two passes, each behind its own MusicBrainz cache:
 
-1. **Controls.** Sixteen synthetic albums (silent MP3s with the stand-in
+1. **Controls.** Twenty synthetic albums (silent MP3s with the stand-in
    catalogue's lengths, no MBIDs unless the control says so) against the
    loopback stand-in and a scratch control cache. Each must come out as
    :data:`EVIDENCE_CONTROLS` says, exactly; a control that does not fails
@@ -94,6 +94,26 @@ OUTCOMES = ("auto_fix", "fix_and_flag", "hold")
 
 _BAND = "Evidence Control Band"
 _DATE = "2010-06-01"
+# KAMP-866's artist controls.
+_VA = "Various Artists"
+_FEAT_JOIN = " feat. "
+_FEAT = f"{_BAND}{_FEAT_JOIN}Evidence Guest Singer"
+_COMPILATION = (
+    "Evidence Act Xavier",
+    "Evidence Act Yolanda",
+    "Evidence Act Zed",
+    "Evidence Act Wanda",
+    "Evidence Act Victor",
+)
+#: E17b's files: real per-track artists, one of them spelled differently
+#: from its credit ("Yy"), so a write would show.
+_SAMPLER_FILES = (
+    "Evidence Act Xavier",
+    "Yy",
+    "Evidence Act Zed",
+    "Evidence Act Wanda",
+    "Evidence Act Victor",
+)
 _LENGTHS_MS = (201000, 187000, 240000, 305000, 222000, 263000, 198000, 251000)
 
 
@@ -113,6 +133,16 @@ class EvidenceControl:
     #: Tracks on the release (and files, unless *files* says fewer).
     tracks: int = 5
     files: int | None = None
+    #: KAMP-866: the release's artist credit, each track's own credit (""
+    #: for none of its own, so MusicBrainz sends the release's), each
+    #: file's artist (default: the release artist), and each file's artist
+    #: on disk after the run (empty: not checked).
+    release_artist: str = _BAND
+    credits: tuple[str, ...] = ()
+    file_artists: tuple[str, ...] = ()
+    disk_artists: tuple[str, ...] = ()
+    #: KAMP-866: whether the run writes the release (the gate passes).
+    written: bool = True
 
     @property
     def key(self) -> str:
@@ -125,6 +155,15 @@ class EvidenceControl:
 
     def title(self, i: int) -> str:
         return f"{self.album} Song {i}"
+
+    def credit(self, i: int) -> str:
+        """Track *i*'s credit as MusicBrainz serves it (its own, else the
+        release's)."""
+        own = self.credits[i - 1] if i <= len(self.credits) else ""
+        return own or self.release_artist
+
+    def file_artist(self, i: int) -> str:
+        return self.file_artists[i - 1] if self.file_artists else self.release_artist
 
 
 #: Written from the code before the first run (the KAMP-839 build report
@@ -210,7 +249,51 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
     EvidenceControl(
         "E16-first-lookup-gone", 16, "Evidence First Lookup Gone", "auto_fix"
     ),
+    # KAMP-866: a track's artist only from its own credit. Every file's album
+    # is the release title, so the gate's album comparison can never be why
+    # one of these fails. Main writes the release artist on every track, so
+    # it fails E17, E18 and E18b, and passes E17b (gated on both trees).
+    EvidenceControl(
+        "E17-compilation-va",
+        17,
+        "Evidence Credit Mix",
+        "auto_fix",
+        release_artist=_VA,
+        credits=_COMPILATION,
+        file_artists=(_VA,) * 5,
+        disk_artists=_COMPILATION,
+    ),
+    EvidenceControl(
+        "E17b-compilation-real-artists",
+        18,
+        "Evidence Credit Sampler",
+        "auto_fix",
+        release_artist=_VA,
+        credits=_COMPILATION,
+        file_artists=_SAMPLER_FILES,
+        disk_artists=_SAMPLER_FILES,
+        written=False,
+    ),
+    EvidenceControl(
+        "E18-feat-track-two",
+        19,
+        "Evidence Guest Two",
+        "auto_fix",
+        credits=("", _FEAT),
+        disk_artists=(_BAND, _FEAT, _BAND, _BAND, _BAND),
+    ),
+    EvidenceControl(
+        "E18b-feat-track-one",
+        20,
+        "Evidence Guest One",
+        "auto_fix",
+        credits=(_FEAT,),
+        disk_artists=(_FEAT, _BAND, _BAND, _BAND, _BAND),
+    ),
 )
+
+#: The KAMP-866 controls (artists checked on disk and in the evidence).
+_ARTIST_CONTROLS = ("E17-", "E17b-", "E18-", "E18b-")
 
 CONTROL_NAMES = tuple(c.name for c in EVIDENCE_CONTROLS)
 _BY_NAME = {c.name: c for c in EVIDENCE_CONTROLS}
@@ -243,13 +326,40 @@ def _file_name(spec: EvidenceControl, i: int) -> str:
     return f"{i:02d} - {spec.title(i)}.mp3"
 
 
+#: Stable artist ids for the KAMP-866 credits (83900 is the band's).
+_ARTIST_IDS = {
+    name: _mbid(83800 + n)
+    for n, name in enumerate((_VA, "Evidence Guest Singer", *_COMPILATION), start=1)
+}
+
+
+def _credit_list(phrase: str) -> list[dict[str, str]]:
+    """The catalogue credit for *phrase* ("A feat. B" is two name-credits)."""
+    names = phrase.split(_FEAT_JOIN)
+    out = []
+    for k, name in enumerate(names):
+        c = {
+            "name": name,
+            "artist_id": _mbid(83900) if name == _BAND else _ARTIST_IDS[name],
+            "sort_name": name,
+        }
+        if k < len(names) - 1:
+            c["joinphrase"] = _FEAT_JOIN
+        out.append(c)
+    return out
+
+
+def _track_credit(spec: EvidenceControl, i: int) -> dict[str, Any]:
+    """A track's own catalogue credit, when the control gives it one."""
+    own = spec.credits[i - 1] if i <= len(spec.credits) else ""
+    return {"artist_credit": _credit_list(own)} if own else {}
+
+
 def _release_obj(spec: EvidenceControl, mbid: int) -> dict[str, Any]:
     return {
         "id": _mbid(mbid),
         "title": spec.album,
-        "artist_credit": [
-            {"name": _BAND, "artist_id": _mbid(83900), "sort_name": _BAND}
-        ],
+        "artist_credit": _credit_list(spec.release_artist),
         "date": _DATE,
         "country": "XW",
         "status": "Official",
@@ -269,6 +379,7 @@ def _release_obj(spec: EvidenceControl, mbid: int) -> dict[str, Any]:
                         "length": _LENGTHS_MS[i - 1],
                         # Shared by the twin: one recording on both editions.
                         "recording_id": _mbid(spec.release * 100 + i),
+                        **_track_credit(spec, i),
                     }
                     for i in range(1, spec.tracks + 1)
                 ],
@@ -330,8 +441,8 @@ def build_evidence_controls(dest: Path) -> list[EvidenceControl]:
             tags = TrackTags(
                 rel_path="",
                 album="" if spec.name.startswith("E8-") else spec.album,
-                album_artist=_BAND,
-                artist=_BAND,
+                album_artist=spec.release_artist,
+                artist=spec.file_artist(i),
                 title=title,
                 track_number=i,
                 track_total=spec.tracks,
@@ -428,6 +539,8 @@ def _extra_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
         problems.append(f"tier {ev.get('tier')!r}, expected 'none'")
     if spec.name.startswith(_UNLISTED):
         problems += _tier_two_checks(spec, ev)
+    if spec.name.startswith(_ARTIST_CONTROLS):
+        problems += _artist_checks(spec, ev)
     if spec.name.startswith("E10-"):
         c = ev.get("completeness") or {}
         shares = [
@@ -474,6 +587,46 @@ def _tier_two_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
     expected_codes = [404] if spec.name.startswith("E16-") else []
     if codes != expected_codes:
         problems.append(f"http_codes {codes}, expected {expected_codes}")
+    return problems
+
+
+def _artist_checks(spec: EvidenceControl, ev: Mapping[str, Any]) -> list[str]:
+    """E17/E17b/E18/E18b (KAMP-866): the artists on disk after the run, the
+    release written or not, and the artists the evidence proposes."""
+    problems = []
+    on_disk = sorted(ev.get("on_disk") or [], key=lambda t: t.get("track_number") or 0)
+    n = spec.files or spec.tracks
+    if len(on_disk) != n:
+        return [f"{len(on_disk)} files on disk, expected {n}"]
+    artists = tuple(t.get("artist", "") for t in on_disk)
+    if artists != spec.disk_artists:
+        problems.append(
+            f"artists on disk {list(artists)}, expected {list(spec.disk_artists)}"
+        )
+    release_ids = {t.get("release_mbid", "") for t in on_disk}
+    want_release = {_mbid(spec.release)} if spec.written else {""}
+    if release_ids != want_release:
+        problems.append(
+            f"release ids on disk {sorted(release_ids)}, expected {sorted(want_release)}"
+        )
+    if spec.written:
+        recordings = [t.get("recording_mbid", "") for t in on_disk]
+        want = [_mbid(spec.release * 100 + i) for i in range(1, n + 1)]
+        if recordings != want:
+            problems.append("recording ids not written")
+        album_artists = {t.get("album_artist", "") for t in on_disk}
+        if album_artists != {spec.release_artist}:
+            problems.append(f"album artists on disk {sorted(album_artists)}")
+        proposed = {
+            rel: value
+            for rel, name, value in (ev.get("decision") or {}).get("mb_values", [])
+            if name == "artist"
+        }
+        want_proposed = {_file_name(spec, i): spec.credit(i) for i in range(1, n + 1)}
+        if proposed != want_proposed:
+            problems.append(
+                f"evidence proposes artists {proposed}, expected {want_proposed}"
+            )
     return problems
 
 

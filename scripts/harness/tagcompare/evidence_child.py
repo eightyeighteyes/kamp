@@ -277,6 +277,28 @@ def run_direct(calls: list[dict[str, Any]], spies: Spies) -> dict[str, Any]:
     return results
 
 
+def on_disk(library: Path, files: list[Path]) -> list[dict[str, Any]]:
+    """KAMP-866: the tags this item's files carry in the library after the
+    run, read with the tree under test's own reader, so a control checks
+    what was written and not only what was decided."""
+    from kamp_core.tag_reader import read_track_tags
+
+    out = []
+    for path in files:
+        tags = read_track_tags(path, path.relative_to(library).as_posix())
+        out.append(
+            {
+                "title": tags.title,
+                "artist": tags.artist,
+                "album_artist": tags.album_artist,
+                "track_number": tags.track_number,
+                "release_mbid": tags.release_mbid,
+                "recording_mbid": tags.recording_mbid,
+            }
+        )
+    return out
+
+
 def main(config_path: str) -> int:
     cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
     _child.start_guarded(cfg)
@@ -293,8 +315,12 @@ def main(config_path: str) -> int:
     with open(out / "outcomes.jsonl", "w", encoding="utf-8") as fh:
         for name in cfg["items"]:
             spies.reset()
+            before = set(library.rglob("*.mp3"))
             record = _child.run_item(name, watch, config)
             record["evidence"] = spies.evidence(provenance.get(name))
+            record["evidence"]["on_disk"] = on_disk(
+                library, sorted(set(library.rglob("*.mp3")) - before)
+            )
             fh.write(json.dumps(record, sort_keys=True) + "\n")
             fh.flush()
     if cfg.get("direct"):

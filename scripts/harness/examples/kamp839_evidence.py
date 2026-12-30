@@ -1,7 +1,7 @@
 """KAMP-839 harness: the evidence model's controls, and mutants that fail them.
 
 Runs the tag-compare evidence mode (``scripts.harness.tagcompare.evidence``)
-with no fixture, so only its sixteen control albums and two direct
+with no fixture, so only its twenty control albums and two direct
 ``rank_by_mbid`` calls run, against the loopback stand-in and a scratch
 control cache. Nothing reaches the network, the user's cache, the
 production state dir or port 47483.
@@ -16,9 +16,12 @@ production state dir or port 47483.
 - one mutant per rule (:data:`MUTANTS`), each in a worktree of HEAD, run
   offline on the branch's control cache: only its own control fails;
 - the parent's cache-miss classifier mutated in this process: only E14;
-- ``origin/main`` (before KAMP-861; KAMP-839 has merged, so it is no longer
-  refused): exactly E13 and E16 (held, not auto-fixed) and the two direct
-  calls (``rank_by_mbid`` missing).
+- ``origin/main`` (before KAMP-866): exactly E17, E18 and E18b (the release
+  artist on every written track), and E17b passes (gated on both trees).
+
+A tree that asks for other release-lookup includes than the branch
+(:data:`ONLINE_TREES`: main, and the dropped-include mutant) can't be
+answered from the branch's cache, so it fills its own from the stand-in.
 """
 
 from __future__ import annotations
@@ -121,10 +124,39 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "            continue\n",
         "        except ZeroDivisionError:\n            continue\n",
     ),
+    # KAMP-866 (written before the first run).
+    "mutant-release-artist": (
+        "kamp_daemon/ext/builtin/musicbrainz.py",
+        "        artist=credited or original.artist,\n",
+        "        artist=release.artist,\n",
+    ),
+    "mutant-no-artist-credits": (
+        "kamp_daemon/tagger.py",
+        '    "labels",\n    "artist-credits",\n]\n',
+        '    "labels",\n]\n',
+    ),
+    "mutant-gate-on-track-artist": (
+        "kamp_daemon/pipeline_impl.py",
+        "        and enr.album_artist\n"
+        "        and _norm(orig.artist) != _norm(enr.album_artist)\n",
+        "        and enr.artist\n        and _norm(orig.artist) != _norm(enr.artist)\n",
+    ),
+    "mutant-evidence-album-artist": (
+        "kamp_core/album_evidence.py",
+        "                    artist=credit_phrase(credit),\n",
+        "                    artist=album_artist,\n",
+    ),
 }
 
-#: The tree before KAMP-861.
+#: The tree before KAMP-866 (KAMP-861 has merged).
 MAIN_TREE = "origin/main"
+
+#: Trees whose release lookups ask for other includes than the branch's, so
+#: every lookup key differs and the branch's control cache cannot answer
+#: them offline (a cache change, the KAMP-76 lesson). Each runs online
+#: against the loopback stand-in with its own control cache; its stand-in
+#: requests are counted apart from the offline runs, which must make none.
+ONLINE_TREES = frozenset({MAIN_TREE, "mutant-no-artist-credits"})
 
 #: The parent-side mutant: a classifier that no longer sees the 400.
 CLASSIFIER_MUTANT = "mutant-miss-as-hold"
@@ -162,11 +194,42 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     "mutant-no-tier-two-404-skip": {"E16-first-lookup-gone", "run-checks"},
     # M2 raises ReleaseNotFoundError, which only the exact type check sees.
     "mutant-hydrate-keeps-404": {"M2-rank-by-mbid-gone", "run-checks"},
+    # KAMP-866 (written before the first run). The plan named only E18b for
+    # the gate mutant; it also gates E17 (files "Various Artists" against a
+    # credit) and lets E17b's credits through (track 1's file artist equals
+    # its credit), so it fails all three. The plan's release_values mutant
+    # ("fall back to the album artist") can fail nothing here: the stand-in
+    # credits every track, so a fallback never runs (the unit test pins it).
+    # Its reachable form proposes the album artist on every track.
+    "mutant-release-artist": {
+        "E17-compilation-va",
+        "E18-feat-track-two",
+        "E18b-feat-track-one",
+        "run-checks",
+    },
+    "mutant-no-artist-credits": {
+        "E17-compilation-va",
+        "E18-feat-track-two",
+        "E18b-feat-track-one",
+        "run-checks",
+    },
+    "mutant-gate-on-track-artist": {
+        "E17-compilation-va",
+        "E17b-compilation-real-artists",
+        "E18b-feat-track-one",
+        "run-checks",
+    },
+    "mutant-evidence-album-artist": {
+        "E17-compilation-va",
+        "E18-feat-track-two",
+        "E18b-feat-track-one",
+        "run-checks",
+    },
+    # main writes the release artist on every track and gates E17b too.
     MAIN_TREE: {
-        "E13-album-search-only",
-        "E16-first-lookup-gone",
-        "M1-rank-by-mbid",
-        "M2-rank-by-mbid-gone",
+        "E17-compilation-va",
+        "E18-feat-track-two",
+        "E18b-feat-track-one",
         "run-checks",
     },
 }
@@ -267,9 +330,31 @@ def main(argv: list[str] | None = None) -> int:
             _identical(scratch / "branch", scratch / "branch-rerun"),
             Outcome("rerun-run-checks", rerun[-1].result, rerun[-1].detail),
         ]
+        online_requests = 0
+
+        def run_online(label: str, tree: Path) -> list[Outcome]:
+            """An ONLINE_TREES run: its own control cache, filled from the
+            stand-in, its requests counted apart."""
+            nonlocal online_requests
+            before = len(upstream.requests)
+            _, outcomes = run_tree(
+                label,
+                tree,
+                scratch / label,
+                production,
+                control_cache=scratch / f"{label}-control-cache",
+                upstream=upstream.url,
+                offline=False,
+            )
+            online_requests += len(upstream.requests) - before
+            return outcomes
+
         if args.controls:
             for label, (path, old, new) in MUTANTS.items():
                 with mutant(path, old, new, scratch / "trees") as tree:
+                    if label in ONLINE_TREES:
+                        results[label] = run_online(label, tree)
+                        continue
                     _, results[label] = run_tree(
                         label,
                         tree,
@@ -294,19 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 ev.CACHE_MISS_STATUS = saved
             with worktree(MAIN_TREE, scratch / "trees") as main_tree:
-                _, results[MAIN_TREE] = run_tree(
-                    "main",
-                    main_tree,
-                    scratch / "main",
-                    production,
-                    control_cache=control_cache,
-                    upstream=upstream.url,
-                    offline=True,
-                )
-        offline_requests = len(upstream.requests) - requests_after_branch
+                results[MAIN_TREE] = run_online("main", main_tree)
+        offline_requests = (
+            len(upstream.requests) - requests_after_branch - online_requests
+        )
     print(
-        f"stand-in requests: {requests_after_branch} (branch), {offline_requests}"
-        " after it (offline runs must make none)",
+        f"stand-in requests: {requests_after_branch} (branch), {online_requests}"
+        f" (online trees), {offline_requests} by offline runs (must be none)",
         flush=True,
     )
     if offline_requests:

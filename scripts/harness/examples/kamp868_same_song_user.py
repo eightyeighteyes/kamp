@@ -173,8 +173,9 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 }
 
 #: Written before the first run.
-#: - origin/main replaces every edit (U1, U6b) and makes a " (2)" for B
-#:   (U2); it passes the guards, the loop and rescan checks and U6a.
+#: - origin/main has KAMP-868 since it merged, so it fails nothing: a
+#:   regression guard now (KAMP-874). Before the merge it replaced every
+#:   edit (U1, U6b) and made a " (2)" for B (U2).
 #: - no overlay: the import's values land (U1, U6b) and B's artist is lost
 #:   though the ignore rule still prevents the duplicate (U2).
 #: - no ignore: B's edited artist differs from the drop's, so " (2)" (U2).
@@ -193,7 +194,7 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 #: - loop: every import starts another (U4).
 EXPECTED_FAILURES: dict[str, set[str]] = {
     "branch": set(),
-    MAIN_TREE: {U1, U2, U6B},
+    MAIN_TREE: set(),
     "mutant-no-overlay": {U1, U2, U6B},
     "mutant-no-ignore": {U2},
     "mutant-no-siblings": {U1, U6B},

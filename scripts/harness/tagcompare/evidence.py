@@ -47,7 +47,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote_plus
 
 from kamp_core.album_tags import TrackTags
@@ -717,6 +717,277 @@ def require_controls(outcomes: Sequence[Outcome]) -> None:
     failed = [f"{o.name}: {o.detail}" for o in outcomes if not o.passed]
     if failed:
         raise HarnessCannotFail("evidence controls failed: " + " | ".join(failed))
+
+
+# ------------------------------------------- record comparison (KAMP-874)
+
+#: The type names KAMP-874 gave the lookup failures. Before it, each was a
+#: bare TaggingError, so comparing a tree before it with one after it
+#: rewrites exactly this leading name, and nothing else, to TaggingError.
+TYPED_LOOKUP_ERRORS = (
+    "NoReleaseFoundError",
+    "LookupRefusedError",
+    "LookupUnavailableError",
+)
+
+#: The only fields the normaliser touches: (records, dotted path).
+#: Module-level so the in-process normaliser mutants can widen it.
+NORMALISED_FIELDS: dict[str, tuple[str, ...]] = {
+    "outcomes": ("evidence.lookup_error",),
+    "direct": ("error_type",),
+}
+
+#: Fields that may hold a traceback; each must be empty in every outcome
+#: record (a crash is a finding, and line numbers differ between trees).
+TRACEBACK_FIELDS = ("error", "evidence.build_error")
+
+#: Timing keys, dropped anywhere in a record before the comparison.
+TIMING_KEYS = frozenset({"seconds", "stages"})
+
+COMPARE_TRACEBACKS = "compare-tracebacks"
+COMPARE_NORMALISATION = "compare-normalisation"
+COMPARE_PREFIX = "compare:"
+
+
+def normalise_type_name(value: Any) -> Any:
+    """``NoReleaseFoundError: ...`` -> ``TaggingError: ...`` (the leading
+    type name only); any other value unchanged."""
+    if not isinstance(value, str):
+        return value
+    for name in TYPED_LOOKUP_ERRORS:
+        if value == name or value.startswith(name + ":"):
+            return "TaggingError" + value[len(name) :]
+    return value
+
+
+#: The normaliser :func:`normalised_records` applies; replaced by the
+#: in-process mutants only.
+NORMALISER: Callable[[Any], Any] = normalise_type_name
+
+
+def expected_rewrites() -> frozenset[tuple[str, str, str]]:
+    """(records, item, field) a tree before KAMP-874 differs in by type name
+    only: E7's tier-2 miss, E14's refused (withheld) lookup, M2's error."""
+    e7, e14 = _BY_NAME["E7-not-in-catalogue"].key, _BY_NAME["E14-withheld"].key
+    return frozenset(
+        {
+            ("outcomes", e7, "evidence.lookup_error"),
+            ("outcomes", e14, "evidence.lookup_error"),
+            ("direct", "M2-rank-by-mbid-gone", "error_type"),
+        }
+    )
+
+
+@dataclass
+class TreeRecords:
+    """One tree's evidence-child records: ``outcomes.jsonl`` by item and
+    ``direct.json`` by call name."""
+
+    outcomes: dict[str, dict[str, Any]]
+    direct: dict[str, dict[str, Any]]
+
+    @classmethod
+    def load(cls, run_scratch: Path) -> "TreeRecords":
+        """The controls child's records under a :func:`run_evidence` scratch."""
+        out = run_scratch / "controls" / "kamp-out"
+        outcomes_path = out / "outcomes.jsonl"
+        outcomes: dict[str, dict[str, Any]] = {}
+        if outcomes_path.exists():
+            for line in outcomes_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    record = json.loads(line)
+                    outcomes[record["item"]] = record
+        direct_path = out / "direct.json"
+        direct = (
+            json.loads(direct_path.read_text(encoding="utf-8"))
+            if direct_path.exists()
+            else {}
+        )
+        return cls(outcomes, direct)
+
+
+def _get(record: Mapping[str, Any], dotted: str) -> Any:
+    node: Any = record
+    for part in dotted.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _set(record: dict[str, Any], dotted: str, value: Any) -> None:
+    *parents, last = dotted.split(".")
+    node = record
+    for part in parents:
+        node = node[part]
+    node[last] = value
+
+
+def _strip_timings(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _strip_timings(v) for k, v in value.items() if k not in TIMING_KEYS}
+    if isinstance(value, list):
+        return [_strip_timings(v) for v in value]
+    return value
+
+
+@dataclass(frozen=True)
+class Rewrite:
+    records: str
+    item: str
+    field: str
+    raw: Any
+    new: Any
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.records, self.item, self.field)
+
+    @property
+    def prefix_only(self) -> bool:
+        """The rewrite changed the leading type name and nothing after it."""
+        if not isinstance(self.raw, str) or not isinstance(self.new, str):
+            return False
+        name = next(
+            (
+                n
+                for n in TYPED_LOOKUP_ERRORS
+                if self.raw == n or self.raw.startswith(n + ":")
+            ),
+            None,
+        )
+        return (
+            name is not None
+            and self.new.startswith("TaggingError")
+            and self.new[len("TaggingError") :] == self.raw[len(name) :]
+        )
+
+
+def normalised_records(tree: TreeRecords) -> tuple[TreeRecords, list[Rewrite]]:
+    """*tree* without timings and with :data:`NORMALISED_FIELDS` passed
+    through :data:`NORMALISER`; and every value the normaliser changed."""
+    rewrites: list[Rewrite] = []
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for kind, records in (("outcomes", tree.outcomes), ("direct", tree.direct)):
+        out[kind] = {}
+        for item, record in records.items():
+            copy: dict[str, Any] = json.loads(json.dumps(_strip_timings(record)))
+            for field in NORMALISED_FIELDS.get(kind, ()):
+                raw = _get(copy, field)
+                if raw is None:
+                    continue
+                new = NORMALISER(raw)
+                if new != raw:
+                    rewrites.append(Rewrite(kind, item, field, raw, new))
+                    _set(copy, field, new)
+            out[kind][item] = copy
+    return TreeRecords(out["outcomes"], out["direct"]), rewrites
+
+
+def _differences(a: Any, b: Any, path: str = "") -> list[str]:
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        diffs = []
+        for k in sorted(set(a) | set(b)):
+            sub = f"{path}.{k}" if path else str(k)
+            if k not in a or k not in b:
+                diffs.append(sub)
+            else:
+                diffs += _differences(a[k], b[k], sub)
+        return diffs
+    return [] if a == b else [path or "(value)"]
+
+
+def compare_names() -> tuple[str, ...]:
+    """Every outcome :func:`compare_records` reports, in order."""
+    return (
+        COMPARE_TRACEBACKS,
+        COMPARE_NORMALISATION,
+        *(COMPARE_PREFIX + n for n in CONTROL_NAMES),
+        *(COMPARE_PREFIX + c.name for c in DIRECT_CALLS),
+    )
+
+
+def compare_records(main: TreeRecords, branch: TreeRecords) -> list[Outcome]:
+    """KAMP-874's proof: the two trees' records are identical once the
+    lookup errors' new type names are read as TaggingError.
+
+    1. Every traceback field is empty in both trees (a FAIL prints it).
+    2. Timings are dropped.
+    3. Only :data:`NORMALISED_FIELDS` are normalised, each rewrite changes
+       only the leading type name, and the rewritten fields are exactly
+       :func:`expected_rewrites`.
+    4. The normalised records are identical, per control and direct call.
+    """
+    out: list[Outcome] = []
+    tracebacks = [
+        f"{label} {item} {field}: {str(_get(r, field)).strip()[-300:]}"
+        for label, tree in (("main", main), ("branch", branch))
+        for item, r in sorted(tree.outcomes.items())
+        for field in TRACEBACK_FIELDS
+        if _get(r, field)
+    ]
+    out.append(
+        Outcome(
+            COMPARE_TRACEBACKS,
+            "FAIL" if tracebacks else "PASS",
+            " | ".join(tracebacks) if tracebacks else "no traceback in any record",
+        )
+    )
+
+    norm_main, rw_main = normalised_records(main)
+    norm_branch, rw_branch = normalised_records(branch)
+    rewrites = rw_main + rw_branch
+    problems = [
+        f"{r.records} {r.item} {r.field}: {r.raw!r} -> {r.new!r} is not the type name only"
+        for r in rewrites
+        if not r.prefix_only
+    ]
+    got = {r.key for r in rewrites}
+    want = expected_rewrites()
+    if got != want:
+        problems.append(
+            f"rewrote {sorted(got - want)} beyond, and missed {sorted(want - got)}"
+        )
+    out.append(
+        Outcome(
+            COMPARE_NORMALISATION,
+            "FAIL" if problems else "PASS",
+            (
+                "; ".join(problems)
+                if problems
+                else f"type name only, on exactly {len(want)} fields"
+            ),
+        )
+    )
+
+    def one(name: str, a: Any, b: Any) -> Outcome:
+        if a is None or b is None:
+            missing = [t for t, r in (("main", a), ("branch", b)) if r is None]
+            return Outcome(COMPARE_PREFIX + name, "FAIL", f"no record in {missing}")
+        diffs = _differences(a, b)
+        return Outcome(
+            COMPARE_PREFIX + name,
+            "FAIL" if diffs else "PASS",
+            f"differs in {diffs[:8]}" if diffs else "identical",
+        )
+
+    for spec in EVIDENCE_CONTROLS:
+        out.append(
+            one(
+                spec.name,
+                norm_main.outcomes.get(spec.key),
+                norm_branch.outcomes.get(spec.key),
+            )
+        )
+    for call in DIRECT_CALLS:
+        out.append(
+            one(
+                call.name,
+                norm_main.direct.get(call.name),
+                norm_branch.direct.get(call.name),
+            )
+        )
+    return out
 
 
 # ---------------------------------------------------------------- the report

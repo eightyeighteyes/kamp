@@ -28,10 +28,12 @@ def test_each_mutant_edit_matches_exactly_once() -> None:
 
 def test_every_control_fails_something_and_the_branch_nothing() -> None:
     assert k868.EXPECTED_FAILURES["branch"] == set()
+    # KAMP-874: main has KAMP-868, so it is a regression guard like the branch.
+    assert k868.EXPECTED_FAILURES[k868.MAIN_TREE] == set()
     assert set(k868.EXPECTED_FAILURES) == {"branch", k868.MAIN_TREE, *k868.MUTANTS}
     for tree, names in k868.EXPECTED_FAILURES.items():
         assert names <= set(k868.CHECKS), tree
-        if tree != "branch":
+        if tree not in ("branch", k868.MAIN_TREE):
             assert names, tree
 
 

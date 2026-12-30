@@ -1035,7 +1035,12 @@ class TreeRun:
         tracks = [dict(t) for t in self.db.rows("SELECT * FROM tracks ORDER BY id")]
         for t in tracks:
             t.pop("file_mtime", None)
-        sources = [tuple(x) for x in self.db.rows("SELECT * FROM track_tag_sources")]
+        # The sprint-1 tree predates track_tag_sources (KAMP-840).
+        sources = (
+            [tuple(x) for x in self.db.rows("SELECT * FROM track_tag_sources")]
+            if self.db.has_table("track_tag_sources")
+            else []
+        )
         reviews = (
             [
                 tuple(x)

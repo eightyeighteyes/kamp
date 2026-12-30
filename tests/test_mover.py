@@ -1,5 +1,7 @@
 """Tests for kamp_daemon.mover."""
 
+import os
+import unicodedata
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +17,7 @@ from kamp_daemon.mover import (
     _destination,
     _same_song,
     move_to_library,
+    real_name,
 )
 
 TEMPLATE = "{album_artist}/{year} - {album}/{track:02d} - {title}.{ext}"
@@ -121,6 +124,105 @@ class TestSameSong:
     ) -> None:
         assert _same_song(_song(**a), _song(**b)) is same
         assert _same_song(_song(**b), _song(**a)) is same
+
+    # KAMP-868: a field the library track records as `user` is the user's
+    # value, not evidence about which song the file is, so it is skipped.
+    @pytest.mark.parametrize(
+        ("existing", "incoming", "same"),
+        [
+            # An edited artist, same title and length: the same song.
+            ({"artist": "My Name", "duration": 100.0}, {"duration": 101.0}, True),
+            # ... but a different title or length still is not.
+            ({"artist": "My Name", "title": "Outro"}, {}, False),
+            ({"artist": "My Name", "duration": 100.0}, {"duration": 103.0}, False),
+        ],
+    )
+    def test_an_ignored_artist_is_not_compared(
+        self, existing: dict[str, object], incoming: dict[str, object], same: bool
+    ) -> None:
+        # Without the rule, the edited artist alone makes it "different".
+        assert not _same_song(_song(**existing), _song(**incoming))
+        assert (
+            _same_song(_song(**existing), _song(**incoming), ignore={"artist"}) is same
+        )
+
+    def test_an_ignored_recording_mbid_falls_through_to_the_names(self) -> None:
+        edited = _song(recording_mbid="mine", duration=100.0)
+        assert not _same_song(edited, _song(recording_mbid="theirs", duration=100.0))
+        assert _same_song(
+            edited,
+            _song(recording_mbid="theirs", duration=100.5),
+            ignore={"mb_recording_id"},
+        )
+        # Falling through means the artist and the length decide again.
+        assert not _same_song(
+            edited,
+            _song(recording_mbid="theirs", artist="Other", duration=100.0),
+            ignore={"mb_recording_id"},
+        )
+        assert not _same_song(
+            edited,
+            _song(recording_mbid="theirs", duration=105.0),
+            ignore={"mb_recording_id"},
+        )
+
+
+def _case_insensitive(tmp_path: Path) -> bool:
+    probe = tmp_path / "probe-Case"
+    probe.write_bytes(b"")
+    try:
+        return (tmp_path / "PROBE-case").exists()
+    finally:
+        probe.unlink()
+
+
+class TestRealName:
+    """KAMP-868: a replacement moves to the spelling already on disk."""
+
+    def test_an_exact_name_is_returned_as_is(self, tmp_path: Path) -> None:
+        f = tmp_path / "A" / "01 - Intro.mp3"
+        f.parent.mkdir()
+        f.write_bytes(b"x")
+        assert real_name(f) == f
+
+    def test_a_missing_file_is_returned_as_is(self, tmp_path: Path) -> None:
+        f = tmp_path / "nowhere" / "x.mp3"
+        assert real_name(f) == f
+
+    def test_a_case_variant_resolves_to_the_stored_spelling(
+        self, tmp_path: Path
+    ) -> None:
+        if not _case_insensitive(tmp_path):
+            pytest.skip("case-sensitive tmp filesystem: a case variant is a new file")
+        stored = tmp_path / "Band" / "01 - INTRO.mp3"
+        stored.parent.mkdir()
+        stored.write_bytes(b"x")
+        got = real_name(tmp_path / "BAND" / "01 - Intro.mp3")
+        assert [got.parent.name, got.name] == ["Band", "01 - INTRO.mp3"]
+
+    def test_an_nfd_folder_resolves_to_the_stored_spelling(
+        self, tmp_path: Path
+    ) -> None:
+        nfd = unicodedata.normalize("NFD", "Café")
+        nfc = unicodedata.normalize("NFC", "Café")
+        stored = tmp_path / nfd / "01 - Intro.mp3"
+        stored.parent.mkdir()
+        stored.write_bytes(b"x")
+        rendered = tmp_path / nfc / "01 - Intro.mp3"
+        if not rendered.exists():
+            pytest.skip("normalisation-sensitive tmp filesystem: NFC is a new name")
+        if nfc in os.listdir(tmp_path):
+            pytest.skip("the tmp filesystem stores names normalised to NFC")
+        assert real_name(rendered).parent.name == nfd
+
+    def test_the_exact_name_wins_where_both_spellings_exist(
+        self, tmp_path: Path
+    ) -> None:
+        if _case_insensitive(tmp_path):
+            pytest.skip("case-insensitive tmp filesystem: two spellings can't coexist")
+        (tmp_path / "INTRO.mp3").write_bytes(b"x")
+        (tmp_path / "Intro.mp3").write_bytes(b"y")
+        assert real_name(tmp_path / "Intro.mp3").name == "Intro.mp3"
 
 
 class TestCleanup:

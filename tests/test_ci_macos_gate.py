@@ -214,10 +214,18 @@ def test_empty_diff_runs_the_job(tmp_path: Path) -> None:
     assert (code, out) == (0, "macos=true")
 
 
-@pytest.mark.parametrize("event", ["push", "workflow_dispatch", "schedule", ""])
-def test_any_event_but_pull_request_runs_the_job(tmp_path: Path, event: str) -> None:
+@pytest.mark.parametrize("event", ["workflow_dispatch", "schedule", ""])
+def test_any_unknown_event_runs_the_job(tmp_path: Path, event: str) -> None:
     # A docs-only diff, so only the event can explain "true".
     assert decision(tmp_path, {"docs/x.md": "x\n"}, event=event) == "macos=true"
+
+
+def test_a_push_to_main_skips_the_job_whatever_it_changed(tmp_path: Path) -> None:
+    # KAMP-871: the PR run already tested the merge ref, so a post-merge run
+    # only doubles the demand for a scarce runner. A macOS-relevant diff, so
+    # only the event can explain "false".
+    changes: dict[str, Optional[str]] = {"kamp_core/library.py": "x = 1\n"}
+    assert decision(tmp_path, changes, event="push") == "macos=false"
 
 
 def test_outside_a_git_repo_runs_the_job(tmp_path: Path) -> None:

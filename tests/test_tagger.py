@@ -589,30 +589,91 @@ class TestParseReleaseTrackArtist:
 
 
 class TestMusicBrainzIncludes:
-    def test_detail_includes_request_artist_credits(self) -> None:
-        """The manual-modal hydration path must ask MB for artist credits, or
-        every track artist silently comes back empty."""
-        assert "artist-credits" in _DETAIL_INCLUDES
-        for inc in _BASE_INCLUDES:
-            assert inc in _DETAIL_INCLUDES
+    """KAMP-866: every release lookup asks for the same includes, credits
+    included. A track's artist comes only from its own credit, so a path
+    that dropped ``artist-credits`` would silently write no artist; one
+    shared constant means no path can drift (the KAMP-583 coupling)."""
 
-    def test_detail_includes_request_release_groups(self) -> None:
-        """KAMP-844: the MusicBrainz dialog's original date comes from the
-        release group's first-release-date. Without this include every
-        release hydrates with an empty original date, and no other test
-        would notice."""
-        assert "release-groups" in _DETAIL_INCLUDES
+    def _lookups(self) -> dict[str, list[Any]]:
+        """Run every release-lookup path once; the includes each one sent."""
+        seen: dict[str, list[Any]] = {}
+        current = [""]
 
-    def test_base_includes_omit_artist_credits(self) -> None:
-        """The pipeline paths don't use track artists — keep their payloads lean."""
-        assert "artist-credits" not in _BASE_INCLUDES
+        def fake_mb_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            name = getattr(fn, "__name__", "")
+            if name == "get_release_by_id":
+                seen.setdefault(current[0], []).append(kwargs.get("includes"))
+                return copy.deepcopy(SAMPLE_RELEASE_DETAIL)
+            if name == "search_recordings":
+                return {"recording-list": [{"release-list": [{"id": "rel-x"}]}]}
+            if name == "get_recording_by_id":
+                return {"recording": {"release-list": [{"id": "rel-x"}]}}
+            raise AssertionError(f"unexpected MusicBrainz call {name}")
 
-    def test_lookup_release_by_mbid_uses_detail_includes(self) -> None:
-        with patch(
-            "musicbrainzngs.get_release_by_id", return_value=COMPILATION_RELEASE_DETAIL
-        ) as mock_get:
-            lookup_release_by_mbid("comp-1")
-        assert mock_get.call_args.kwargs["includes"] == _DETAIL_INCLUDES
+        paths: dict[str, Any] = {
+            "_hydrate": lambda: tagger._hydrate(["rel-x"]),
+            "rank_by_mbid": lambda: tagger.rank_by_mbid(
+                [("Artist", "Track One", "Album")], ["rel-x"]
+            ),
+            "_first_usable_release": lambda: tagger._first_usable_release(
+                "Artist", "Album"
+            ),
+            "_lookup_release_by_recordings": (
+                lambda: tagger._lookup_release_by_recordings([Path("a.mp3")])
+            ),
+            "_lookup_release_by_acoustid": (
+                lambda: tagger._lookup_release_by_acoustid([Path("a.mp3")])
+            ),
+            "lookup_release_by_mbid": lambda: lookup_release_by_mbid("rel-x"),
+        }
+        with (
+            patch.object(tagger, "_mb_call", fake_mb_call),
+            patch.object(
+                tagger,
+                "_search_release_candidates_raw",
+                return_value=[{"id": "rel-x"}],
+            ),
+            patch.object(
+                tagger,
+                "_read_track_metadata",
+                return_value=("Artist", "Track One", "Album"),
+            ),
+            patch("kamp_daemon.acoustid.fingerprint_file", return_value=(1, "fp")),
+            patch(
+                "kamp_daemon.acoustid.lookup_matches",
+                return_value=[("aid", ["rec-1"])],
+            ),
+        ):
+            for name, call in paths.items():
+                current[0] = name
+                call()
+        return seen
+
+    def test_every_release_lookup_requests_artist_credits(self) -> None:
+        seen = self._lookups()
+        assert set(seen) == {
+            "_hydrate",
+            "rank_by_mbid",
+            "_first_usable_release",
+            "_lookup_release_by_recordings",
+            "_lookup_release_by_acoustid",
+            "lookup_release_by_mbid",
+        }
+        for name, includes in seen.items():
+            assert includes, name
+            for inc in includes:
+                assert inc is not None and "artist-credits" in inc, name
+
+    def test_every_release_lookup_shares_one_includes_list(self) -> None:
+        for name, includes in self._lookups().items():
+            assert all(inc == tagger._RELEASE_INCLUDES for inc in includes), name
+
+    def test_the_includes_carry_what_the_picker_and_the_pipeline_read(self) -> None:
+        """KAMP-844: the dialog's original date comes from the release
+        group's first-release-date; KAMP-583/866: track credits; labels
+        and release artists for the rest of _parse_release."""
+        for inc in ("artists", "recordings", "release-groups", "labels"):
+            assert inc in tagger._RELEASE_INCLUDES
 
 
 class TestEditionSuffixRetry:

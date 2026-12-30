@@ -608,6 +608,21 @@ lookups: the same first lookup and no more of them, except one more per
 tier-2 lookup answered 404 (KAMP-861 skips that search result instead of
 quarantining the album).
 
+**A change that only adds an include** (KAMP-866 added `artist-credits` to
+every release lookup) changes every lookup's key, so the exact rule reports
+every album. `--ignore-lookup-query inc` (with `--requests-baseline`)
+compares release-lookup keys without `inc`: a duplicate, missing or
+different lookup is still reported. Ignoring `inc` also checks that every
+product release lookup carries `artist-credits` (`includes_problems`), so a
+dropped include can't hide behind the ignore. Recording searches, attempts
+and calls keep the exact rule. Without the flag, nothing changes.
+
+**The stand-in answers `inc` like MusicBrainz.** A release lookup with
+`artist-credits` credits every track (its own credit, else the release's);
+without it, no track carries one. Callers of `Catalogue.release_xml` pass
+the `inc` they model (the product's `tagger._RELEASE_INCLUDES`, or the
+Picard reference's `LOOKUP_INCLUDES`).
+
 ### Evidence (KAMP-839): `--states original,evidence`
 
 ```bash
@@ -629,7 +644,7 @@ run.
 
 Two passes, each behind its own cache:
 
-1. **Controls.** Sixteen synthetic albums go against the loopback stand-in
+1. **Controls.** Twenty synthetic albums go against the loopback stand-in
    and a scratch control cache, never the user's cache. Each must come out
    exactly as listed below, or the run fails (exit 1). Two direct
    `tagger.rank_by_mbid` calls (M1, M2) run in the same child, because no
@@ -674,6 +689,10 @@ measured and n not measured, with the cause. A tree without
 | E14 withheld | every lookup answered 400 | not measured: cache miss |
 | E15 already tagged | every file carries the release MBID | not measured: no candidate path |
 | E16 first lookup gone | the album search lists a ghost first; its lookup 404s | auto_fix (KAMP-861: the 404 is skipped; exactly 2 lookups, http_codes [404]) |
+| E17 compilation, files say VA | a Various Artists release, five track credits; every file's artist "Various Artists" | auto_fix; on disk each track's credit, album artist VA, the release written (KAMP-866) |
+| E17b compilation, real artists | the same shape; files carry real artists, one spelled "Yy" | auto_fix; gated on both trees, so on disk the files' own artists and no release id (KAMP-866) |
+| E18 "feat." on track 2 | track 2 credited "Band feat. Guest"; every file the band | auto_fix; on disk track 2 "Band feat. Guest", the rest the band (KAMP-866) |
+| E18b "feat." on track 1 | track 1 credited "Band feat. Guest"; every file the band | auto_fix; the gate passes, on disk track 1 "Band feat. Guest", titles and MBIDs written (KAMP-866) |
 | M1 rank_by_mbid | E15's files, their own release | source mbid, 1 candidate, evidence 1.0, 1 lookup, a ` via=mbid` line |
 | M2 rank_by_mbid gone | E15's files, E7's absent release | exactly `TaggingError` ("none ... resolved"), 1 lookup, http_codes [404] |
 
@@ -685,15 +704,23 @@ and E16's outcome against the release body the stand-in serves, before any
 run. On a tree without `rank_by_mbid`, M1 and M2 say `not measured:
 rank_by_mbid missing` and still fail (a check that can't run never passes).
 
+The KAMP-866 controls (E17 to E18b) also read each item's files back from
+the library after the run (`on_disk`, with the tree's own `read_track_tags`),
+so they check the artists written as well as the decision, and the artists
+the evidence proposes. A test pins their outcome, gate decision and written
+artists against the served body.
+
 `python -m scripts.harness.examples.kamp839_evidence --controls` runs the
 controls on the branch, then an offline rerun on the same control cache,
 which must give a byte-identical report and make no stand-in request. Then
-it runs thirteen product mutants, each in a worktree of HEAD, and one
+it runs seventeen product mutants, each in a worktree of HEAD, and one
 parent-side mutant (a classifier blind to the 400). Each mutant must fail
-only its own control(s). `origin/main` (before KAMP-861) must fail exactly
-E13, E16 (held, not auto-fixed), M1 and M2; since KAMP-839 merged it is no
-longer refused. `tests/test_harness_example_839.py` pins the mutant edits
-and expectations.
+only its own control(s). `origin/main` (before KAMP-866) must fail exactly
+E17, E18 and E18b, and pass E17b. A tree whose release lookups ask for
+other includes than the branch (main, and the dropped-include mutant) can't
+be answered from the branch's cache, so it fills its own control cache from
+the stand-in, and its requests are counted apart from the offline runs.
+`tests/test_harness_example_839.py` pins the mutant edits and expectations.
 
 Output in `<scratch>/report/`: `evidence.json`/`evidence.md` give counts
 per outcome and per reason, the unranked count, best-score and margin

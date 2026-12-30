@@ -1,7 +1,7 @@
 """KAMP-839: the tag-compare harness's evidence mode.
 
 Pure checks of the control table, the "not measured" rule and the report,
-plus one real run of the fifteen controls in a guarded child against the
+plus one real run of every control in a guarded child against the
 loopback stand-in (a few seconds; no network, no user cache).
 """
 
@@ -140,7 +140,10 @@ def test_the_tier_two_controls_are_pinned_against_the_served_release(
         files = audio_files(root)
         tags = read_album_tags(root, files)
         hints = [tagger.read_track_metadata_from_file(p) for p in files]
-        body = catalogue.release_xml(ev._mbid(spec.release))
+        # The product's own includes (KAMP-866: the body credits every track).
+        body = catalogue.release_xml(
+            ev._mbid(spec.release), inc=tagger._RELEASE_INCLUDES
+        )
         assert body is not None
         raw = mbxml.parse_message(body)["release"]
         ranking = rank_releases(observed_tracks(hints), [raw])
@@ -176,6 +179,72 @@ def test_the_tier_two_controls_are_pinned_against_the_served_release(
         ev._mbid(e16.release),
     ]
     assert catalogue.release_xml(ev._mbid(ev.GHOST_RELEASE)) is None
+
+
+def test_the_artist_controls_are_pinned_against_the_served_release(
+    tmp_path: Path,
+) -> None:
+    # KAMP-866, before the first run: each artist control's outcome, gate
+    # decision and written artists, computed with the product's own scorer,
+    # matcher, writer, gate and decision on the body the stand-in serves for
+    # the product's includes.
+    import musicbrainzngs.mbxml as mbxml
+
+    from kamp_core.album_normalizer import assess_album
+    from kamp_core.release_scoring import rank_releases
+    from kamp_core.tag_reader import read_album_tags
+    from kamp_daemon import tagger
+    from kamp_daemon.ext.builtin.musicbrainz import (
+        _apply_release,
+        match_release_tracks,
+        observed_tracks,
+    )
+    from kamp_daemon.pipeline_impl import _mb_tags_conflict
+
+    ev.build_evidence_controls(tmp_path)
+    catalogue = ev.stand_in_catalogue()
+    artist_controls = [
+        s for s in ev.EVIDENCE_CONTROLS if s.name.startswith(ev._ARTIST_CONTROLS)
+    ]
+    assert len(artist_controls) == 4
+    for spec in artist_controls:
+        root = tmp_path / spec.key
+        files = audio_files(root)
+        tags = read_album_tags(root, files)
+        # Medium 9: the gate's album comparison can never be the reason.
+        assert {t.album for t in tags} == {spec.album}, spec.name
+        hints = [tagger.read_track_metadata_from_file(p) for p in files]
+        body = catalogue.release_xml(
+            ev._mbid(spec.release), inc=tagger._RELEASE_INCLUDES
+        )
+        assert body is not None
+        raw = mbxml.parse_message(body)["release"]
+        release = tagger._parse_release(raw)
+        ranking = rank_releases(observed_tracks(hints), [raw])
+        matches = match_release_tracks(hints, release)
+        enriched = [_apply_release(h, release, m) for h, m in zip(hints, matches)]
+        assert _mb_tags_conflict(hints, enriched) is (not spec.written), spec.name
+        written = (
+            [e.artist for e in enriched] if spec.written else [h.artist for h in hints]
+        )
+        assert tuple(written) == spec.disk_artists, spec.name
+        pairing = {
+            p.relative_to(root).as_posix(): (m.disc, m.number)
+            for p, m in zip(files, matches)
+            if m is not None
+        }
+        evidence = ae.build_album_evidence(
+            tags,
+            ranking,
+            release=ae.release_values(raw),
+            normalization=assess_album(tags),
+            pairing=pairing,
+        )
+        decision = ae.decide(evidence).to_json()
+        assert (decision["outcome"], tuple(decision["reasons"])) == (
+            spec.status,
+            spec.reasons,
+        ), spec.name
 
 
 def test_withheld_keys_answer_as_a_miss_even_when_cached(tmp_path: Path) -> None:
@@ -293,7 +362,89 @@ def _as_expected(
         record["evidence"]["decision"]["kept_user_fields"] = [
             [ev._file_name(spec, 1), "title"]
         ]
+    if spec.name.startswith(ev._ARTIST_CONTROLS):
+        record["evidence"]["on_disk"] = _disk(spec, list(spec.disk_artists))
+        if status in ev.OUTCOMES and status != "hold":
+            record["evidence"]["decision"]["mb_values"] += [
+                [ev._file_name(spec, i), "artist", spec.credit(i)]
+                for i in range(1, spec.tracks + 1)
+            ]
     return record
+
+
+def _disk(
+    spec: ev.EvidenceControl, artists: list[str], *, written: bool | None = None
+) -> list[dict[str, Any]]:
+    """What the child reads off the library for an artist control."""
+    written = spec.written if written is None else written
+    return [
+        {
+            "title": spec.title(i),
+            "artist": artist,
+            "album_artist": spec.release_artist,
+            "track_number": i,
+            "release_mbid": ev._mbid(spec.release) if written else "",
+            "recording_mbid": (ev._mbid(spec.release * 100 + i) if written else ""),
+        }
+        for i, artist in enumerate(artists, start=1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rule", "failing"),
+    [
+        # main's rule: the release artist on every written track.
+        ("release-artist", {"E17-", "E18-", "E18b-"}),
+        # A dropped include: no credit, every file keeps its artist.
+        ("file-artist", {"E17-", "E18-", "E18b-"}),
+    ],
+)
+def test_an_artist_control_fails_both_wrong_rules(rule: str, failing: set[str]) -> None:
+    for spec in ev.EVIDENCE_CONTROLS:
+        if not spec.name.startswith(ev._ARTIST_CONTROLS):
+            continue
+        record = _as_expected(spec)
+        if spec.written:
+            artists = [
+                spec.release_artist if rule == "release-artist" else spec.file_artist(i)
+                for i in range(1, spec.tracks + 1)
+            ]
+            record["evidence"]["on_disk"] = _disk(spec, artists)
+        (outcome,) = [
+            o
+            for o in ev.check_evidence_controls({spec.key: record})
+            if o.name == spec.name
+        ]
+        expected_fail = any(spec.name.startswith(p) for p in failing)
+        assert outcome.passed is not expected_fail, (rule, spec.name, outcome.detail)
+
+
+def test_a_compilation_the_gate_holds_fails_if_anything_is_written() -> None:
+    spec = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith("E17b-"))
+    record = _as_expected(spec)
+    record["evidence"]["on_disk"] = _disk(
+        spec, [spec.credit(i) for i in range(1, 6)], written=True
+    )
+    (outcome,) = [
+        o for o in ev.check_evidence_controls({spec.key: record}) if o.name == spec.name
+    ]
+    assert not outcome.passed and "artists on disk" in outcome.detail
+    assert "release ids on disk" in outcome.detail
+
+
+def test_an_evidence_proposal_of_the_album_artist_fails_its_control() -> None:
+    spec = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith("E18-"))
+    record = _as_expected(spec)
+    record["evidence"]["decision"]["mb_values"] = [
+        # main's evidence rule: the album artist where a credit is missing,
+        # which here means everywhere (the release_values mutant's shape).
+        [rel, name, spec.release_artist if name == "artist" else value]
+        for rel, name, value in record["evidence"]["decision"]["mb_values"]
+    ]
+    (outcome,) = [
+        o for o in ev.check_evidence_controls({spec.key: record}) if o.name == spec.name
+    ]
+    assert not outcome.passed and "evidence proposes artists" in outcome.detail
 
 
 def test_records_that_match_the_table_pass() -> None:

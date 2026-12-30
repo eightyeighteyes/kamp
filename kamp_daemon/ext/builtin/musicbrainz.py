@@ -63,10 +63,11 @@ class KampMusicBrainzTagger(BaseTagger):
                 path without its extension). See :func:`match_release_tracks`.
 
         Returns:
-            Updated TrackMetadata objects with title, artist, album, album_artist,
-            year, mbid (recording MBID), release_mbid, disc, totals and original
-            date populated from MusicBrainz.  Raises TaggingError on lookup
-            failure (propagated to host).
+            Updated TrackMetadata objects with title, artist (the track's own
+            credit, else the file's: KAMP-866), album, album_artist, year, mbid
+            (recording MBID), release_mbid, disc, totals and original date
+            populated from MusicBrainz.  Raises TaggingError on lookup failure
+            (propagated to host).
         """
         # Lazy imports: probe runs at module import time; keep module-level clean.
         from kamp_daemon.tagger import lookup_release_from_tracks
@@ -169,17 +170,25 @@ def _apply_release(
     """Map a ReleaseInfo onto a TrackMetadata, preserving unmatched fields.
 
     *track_info* is the track's place on the release (or None, from
-    :func:`match_release_tracks`). The album-level names are the release's
-    on every track, matched or not, exactly as before KAMP-837: the host's
-    conflict gate reads them, and MusicBrainz precedence is a user-owned
-    policy. An unmatched track keeps its own disc, and its totals are 0
-    (unknown), so the host leaves the file's totals alone.
+    :func:`match_release_tracks`). The album-level names (album, album
+    artist) are the release's on every track, matched or not, exactly as
+    before KAMP-837: the host's conflict gate reads them, and MusicBrainz
+    precedence is a user-owned policy. An unmatched track keeps its own
+    disc, and its totals are 0 (unknown), so the host leaves the file's
+    totals alone.
+
+    KAMP-866: the track artist is the track's own credit. A track with no
+    credit (unmatched, or a body without ``artist-credits``) keeps the
+    file's artist: the release's album artist is not a track artist, and
+    writing it turned every "A feat. B" into "A" and would turn every
+    compilation track into "Various Artists".
     """
     disc = track_info.disc if track_info else original.disc_number
+    credited = track_info.artist if track_info else ""
     return dataclasses.replace(
         original,
         title=track_info.title if track_info and track_info.title else original.title,
-        artist=release.artist,
+        artist=credited or original.artist,
         album=release.title,
         album_artist=release.album_artist,
         release_date=release.release_date,

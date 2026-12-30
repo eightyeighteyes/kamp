@@ -199,6 +199,84 @@ def test_a_changed_recording_search_fails() -> None:
     assert any("recording searches changed" in p for p in problems)
 
 
+# ------------------------------------------ KAMP-866: an inc-only difference
+
+_OLD_INC = "artists+recordings+release-groups+labels"
+_NEW_INC = _OLD_INC + "+artist-credits"
+
+
+def _inc_lookup(n: int, inc: str = _NEW_INC) -> str:
+    return f"/ws/2/release/00000000-0000-4000-8000-{n:012d}?inc={inc}"
+
+
+def _inc_compare(base: list[tuple[str, int]], new: list[tuple[str, int]]) -> list[str]:
+    return rr.compare_with_baseline(
+        {"x": _album(*base)}, {"x": _album(*new)}, ignore_query=("inc",)
+    )
+
+
+INC_TIER1 = [(SEARCH, 200), *((_inc_lookup(n, _OLD_INC), 200) for n in (1, 2, 3))]
+INC_TIER2 = [
+    (SEARCH, 200),
+    (RELEASE_SEARCH, 200),
+    *((_inc_lookup(n, _OLD_INC), 200) for n in (4, 5)),
+]
+
+
+def _new_inc(requests: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    return [(p.replace(_OLD_INC, _NEW_INC), s) for p, s in requests]
+
+
+def test_lookups_that_differ_only_in_inc_pass_when_inc_is_ignored() -> None:
+    assert _inc_compare(INC_TIER1, _new_inc(INC_TIER1)) == []
+    assert _inc_compare(INC_TIER2, _new_inc(INC_TIER2)) == []
+
+
+def test_the_exact_key_rule_is_still_the_default() -> None:
+    # Every other caller keeps comparing whole keys: the same inc-only
+    # difference is a changed tier-1 sequence there.
+    problems = _compare(INC_TIER1, _new_inc(INC_TIER1))
+    assert any("tier-1 release lookups changed" in p for p in problems)
+
+
+def test_ignoring_inc_still_catches_a_duplicate_tier_one_lookup() -> None:
+    new = _new_inc(INC_TIER1)
+    problems = _inc_compare(INC_TIER1, [*new, new[1]])
+    assert any("tier-1 release lookups changed" in p for p in problems)
+    assert any("+1 request(s)" in p for p in problems)
+
+
+def test_ignoring_inc_still_catches_a_missing_tier_one_lookup() -> None:
+    problems = _inc_compare(INC_TIER1, _new_inc(INC_TIER1)[:-1])
+    assert any("tier-1 release lookups changed" in p for p in problems)
+
+
+def test_ignoring_inc_still_catches_a_lookup_of_a_different_mbid() -> None:
+    new = _new_inc(INC_TIER1)
+    new[2] = (_inc_lookup(9), 200)
+    problems = _inc_compare(INC_TIER1, new)
+    assert any("tier-1 release lookups changed" in p for p in problems)
+
+
+def test_ignoring_inc_still_catches_an_extra_tier_two_lookup() -> None:
+    new = [*_new_inc(INC_TIER2), (_inc_lookup(6), 200)]
+    problems = _inc_compare(INC_TIER2, new)
+    assert any("tier-2 lookups" in p for p in problems)
+
+
+def test_a_product_lookup_without_artist_credits_is_reported() -> None:
+    # Ignoring inc in the sequence check must not hide a dropped include.
+    good = {"x": _album(*_new_inc(INC_TIER1))}
+    assert rr.includes_problems(good) == []
+    bad = {"x": _album(*INC_TIER1)}
+    problems = rr.includes_problems(bad)
+    assert len(problems) == 3 and all("artist-credits" in p for p in problems)
+    assert problems[0].startswith("x: ")
+    # Searches and recording lookups are not release lookups.
+    other = {"x": _album((SEARCH, 200), ("/ws/2/recording/abc?inc=releases", 200))}
+    assert rr.includes_problems(other) == []
+
+
 # ------------------------------------------------------------ vote replay
 
 
@@ -470,3 +548,5 @@ def test_requests_options_are_checked_on_the_command_line() -> None:
 
     assert main(["run", "--requests-baseline", "/nowhere"]) == 2
     assert main(["run", "--requests", "--states", "original,evidence"]) == 2
+    # KAMP-866: ignoring a lookup query parameter needs a baseline to apply to.
+    assert main(["run", "--requests", "--ignore-lookup-query", "inc"]) == 2

@@ -211,7 +211,7 @@ def _get(mbid: str) -> tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]
     return (
         musicbrainzngs.get_release_by_id,
         (mbid,),
-        {"includes": tagger._BASE_INCLUDES},
+        {"includes": tagger._RELEASE_INCLUDES},
     )
 
 

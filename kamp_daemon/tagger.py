@@ -71,6 +71,29 @@ class ReleaseNotFoundError(TaggingError):
     """
 
 
+# KAMP-874: the lookup failures, typed so a caller (KAMP-862's evidence
+# step) can tell them apart without parsing messages. Each subclasses
+# TaggingError directly, so every existing ``except TaggingError`` catches
+# the same failures with the same messages. None is a ReleaseNotFoundError:
+# ``_hydrate`` swallows that, and swallowing a refusal or an outage would
+# change which release is chosen.
+
+
+class NoReleaseFoundError(TaggingError):
+    """The lookup ran and found no usable release (tier 2 found no
+    candidate that hydrates and parses, or no claimed MBID resolved)."""
+
+
+class LookupRefusedError(TaggingError):
+    """MusicBrainz refused the request (HTTP 400/401). The same request
+    gets the same answer, so it is never retried."""
+
+
+class LookupUnavailableError(TaggingError):
+    """MusicBrainz could not be reached: the request still failed after
+    every retry."""
+
+
 @dataclass
 class ReleaseInfo:
     """Canonical metadata resolved from MusicBrainz."""
@@ -1214,7 +1237,8 @@ def rank_by_mbid(
     _MAX_MB_CANDIDATES (one request each, no searches), and ranks what
     hydrates against *tracks*. A 404 or an unparseable release is skipped
     (via :func:`_hydrate`); a 400/401 or a request that fails after retries
-    propagates as TaggingError. A merged MBID comes back as its target, so
+    propagates (LookupRefusedError, LookupUnavailableError). A merged MBID
+    comes back as its target, so
     candidates are de-duplicated by the returned id.
 
     What it proves: files tagged from the release they claim agree with it
@@ -1227,7 +1251,7 @@ def rank_by_mbid(
     harness's spy fires), read the observed tracks before the local repair,
     and bound its latency.
 
-    Raises TaggingError (exactly, never ReleaseNotFoundError) when no MBID
+    Raises NoReleaseFoundError (never ReleaseNotFoundError) when no MBID
     resolves.
     """
     observed = [_as_observed(t) for t in tracks]
@@ -1241,7 +1265,7 @@ def rank_by_mbid(
         seen.add(rid)
         raws.append(raw)
     if not raws:
-        raise TaggingError("none of the files' release MBIDs resolved")
+        raise NoReleaseFoundError("none of the files' release MBIDs resolved")
     return _ranked_choice(observed, raws, "mbid")
 
 
@@ -1352,13 +1376,13 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
             if code in _NOT_RETRIED:
                 # So is a 400/401 (KAMP-856): the same request gets the same
                 # answer, so three retries were three wasted requests and 7 s
-                # of back-off. A TaggingError, not ReleaseNotFoundError, which
-                # _hydrate would swallow and so change the chosen release.
-                raise TaggingError(
+                # of back-off. Not ReleaseNotFoundError, which _hydrate would
+                # swallow and so change the chosen release.
+                raise LookupRefusedError(
                     f"MusicBrainz refused the request (HTTP {code}): {exc}"
                 ) from exc
             if attempt == max_retries:
-                raise TaggingError(
+                raise LookupUnavailableError(
                     f"MusicBrainz request failed after {max_retries} retries: {exc}"
                 ) from exc
             logger.warning(
@@ -1381,12 +1405,12 @@ def _search_release_with_raw(
     artist: str, album: str
 ) -> tuple[ReleaseInfo, dict[str, Any]]:
     """The best-matching release and its hydrated dict, which tier 2's
-    ranking scores (KAMP-861). Raises a plain TaggingError when no
-    candidate hydrates and parses."""
+    ranking scores (KAMP-861). Raises NoReleaseFoundError (never
+    ReleaseNotFoundError) when no candidate hydrates and parses."""
     found = _first_usable_release(artist, album)
     if found is not None:
         return found
-    raise TaggingError(
+    raise NoReleaseFoundError(
         f"No parseable MusicBrainz release for artist={artist!r} album={album!r}"
     )
 
@@ -1458,8 +1482,8 @@ def _first_usable_release(
     one. The search index can list a release that has since been deleted
     or merged, and that used to quarantine the album. Each 404 costs
     exactly one lookup; every other failure (400, 401, retries exhausted)
-    still raises at once. When every candidate 404s the caller raises a
-    plain TaggingError, never ReleaseNotFoundError.
+    still raises at once. When every candidate 404s the caller raises
+    NoReleaseFoundError, never ReleaseNotFoundError.
     """
     sorted_raw = _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES)
     for candidate in sorted_raw:

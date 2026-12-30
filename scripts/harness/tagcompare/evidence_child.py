@@ -31,6 +31,7 @@ otherwise cost seven seconds each.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import logging
 import sys
@@ -188,14 +189,23 @@ class Spies:
         if ranking is not None:
             best = next(r for r in self.candidates if r.get("id") == ranking.best.mbid)
             release = ae.release_values(best)
+        # The keywords the tree under test has (the parent runs this child
+        # against other trees too): KAMP-874 retired ``unranked`` and added
+        # ``source``, which is passed so a decide() that read it would show.
+        params = inspect.signature(ae.build_album_evidence).parameters
+        tree_kwargs: dict[str, Any] = {}
+        if "unranked" in params:
+            tree_kwargs["unranked"] = self.choice is not None and ranking is None
+        if "source" in params and ranking is not None:
+            tree_kwargs["source"] = getattr(self.choice, "source", "")
         evidence = ae.build_album_evidence(
             self.tracks,
             ranking,
             release=release,
-            unranked=self.choice is not None and ranking is None,
             normalization=self.normalization,
             provenance=provenance,
             pairing=self._pairing(),
+            **tree_kwargs,
         )
         decision = ae.decide(evidence)
         m = evidence.match

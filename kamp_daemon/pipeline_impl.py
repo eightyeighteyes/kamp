@@ -540,14 +540,16 @@ def _tag_with_musicbrainz(
     (KAMP-836; MusicBrainz precedence is the user's policy). KAMP-837
     changes only what an approved overwrite writes: each file's own disc,
     its medium's track total and the original date, and nothing for a
-    number it doesn't know. Raises ``TaggingError`` when no release is
-    found. Returns (release MBID, release-group MBID, title for the log).
+    number it doesn't know. Raises ``TaggingError`` (a subclass since
+    KAMP-874) when no release is found or MusicBrainz fails. Returns (release MBID, release-group MBID, title for the log).
     """
     tagger = KampMusicBrainzTagger(ctx)
-    enriched = tagger.tag_release(
+    # KAMP-874: the resolve seam, identical in effect to tag_release; KAMP-862
+    # decides from its choice and matches.
+    enriched = tagger.resolve(
         tracks,
         copy_keys=[copy_key(f.relative_to(directory).as_posix()) for f in audio_files],
-    )
+    ).enriched
     if _mb_tags_conflict(tracks, enriched):
         # MB returned different artist/album than the existing file
         # tags — likely a mis-match for a release not yet in the DB.

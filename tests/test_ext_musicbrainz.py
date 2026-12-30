@@ -1,25 +1,28 @@
 """KAMP-837: the builtin MusicBrainz tagger matches files by (disc, track).
 
-Pure: ``lookup_release_from_tracks`` is replaced with a fixed ReleaseInfo,
-so nothing here reaches MusicBrainz.
+Pure: ``tagger.choose_release`` is replaced with a fixed release
+(``tests/mb_stubs.stub_choose``), so nothing here reaches MusicBrainz.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
-from unittest.mock import patch
+from typing import Any, Sequence, cast
 
 import pytest
 
+from kamp_daemon import tagger
 from kamp_daemon.ext.builtin.musicbrainz import (
     KampMusicBrainzTagger,
+    _apply_release,
     match_release_tracks,
+    observed_tracks,
 )
 from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
 from kamp_daemon.ext.types import TrackMetadata
 from kamp_daemon.pipeline_impl import _mb_tags_conflict
-from kamp_daemon.tagger import ReleaseInfo, TrackInfo
+from kamp_daemon.tagger import ReleaseChoice, ReleaseInfo, TrackInfo
+from tests.mb_stubs import resolution_for, stub_choose
 
 
 def _release(
@@ -77,7 +80,7 @@ def _tag(
     copy_keys: list[str] | None = None,
 ) -> list[TrackMetadata]:
     ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
-    with patch("kamp_daemon.tagger.lookup_release_from_tracks", return_value=release):
+    with stub_choose(release):
         return KampMusicBrainzTagger(ctx).tag_release(tracks, copy_keys=copy_keys)
 
 
@@ -269,3 +272,70 @@ def test_the_conflict_gate_decides_exactly_as_before(name: str) -> None:
         assert (n.album, n.album_artist) == (o.album, o.album_artist)
         assert o.artist == release.artist
         assert n.artist == h.artist
+
+
+# ---------------------------------------------------------------- the seam
+
+
+def _frozen_tag_release(
+    tracks: list[TrackMetadata], copy_keys: Sequence[str] | None
+) -> list[TrackMetadata]:
+    """``tag_release``'s body before KAMP-874, frozen."""
+    release = tagger.lookup_release_from_tracks(observed_tracks(tracks))
+    matches = match_release_tracks(tracks, release, copy_keys)
+    return [_apply_release(t, release, m) for t, m in zip(tracks, matches)]
+
+
+SEAM_CASES: dict[str, tuple[list[TrackMetadata], ReleaseInfo, list[str] | None]] = {
+    **{name: (hints, release, None) for name, (hints, release) in GATE_CASES.items()},
+    "two discs": ([_hint(1, 1), _hint(1, 2), _hint(2, 2)], TWO_DISCS, None),
+    "copies": ([_hint(1), _hint(1), _hint(2)], ONE_DISC, ["01 a", "01 a", "02 b"]),
+    "duplicate numbers": ([_hint(1, title="x"), _hint(1, title="y")], TWO_DISCS, None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SEAM_CASES))
+def test_resolve_is_the_lookup_the_pipeline_always_made(name: str) -> None:
+    # KAMP-874: the choice is the lookup's own object, so a seam that
+    # re-wraps the release and drops its ranking or source fails here.
+    hints, release, keys = SEAM_CASES[name]
+    ranking = cast(Any, object())  # identity is all this pin needs
+    x = ReleaseChoice(release, ranking, "album_search", {"id": release.mbid})
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with stub_choose(choice=x) as chosen:
+        got = KampMusicBrainzTagger(ctx).resolve(hints, keys)
+        frozen = _frozen_tag_release(hints, keys)
+        delegated = KampMusicBrainzTagger(ctx).tag_release(hints, keys)
+    assert got.choice is x
+    assert got.matches == match_release_tracks(hints, x.release, keys)
+    assert got.enriched == frozen == delegated
+    # The lookup is asked the same question: the observed tracks, once each.
+    assert [c.args[0] for c in chosen.call_args_list] == [observed_tracks(hints)] * 3
+
+
+def test_resolution_for_is_what_resolve_returns_for_that_release() -> None:
+    # tests/mb_stubs.resolution_for, for KAMP-862: a fully real Resolution.
+    raw = {
+        "id": "rel",
+        "title": "Two Disc Set",
+        "date": "2001",
+        "artist-credit": [{"artist": {"name": "Duo Example"}}],
+        "release-group": {"id": "rg"},
+        "medium-list": [
+            {
+                "position": "1",
+                "track-list": [
+                    {"number": "1", "position": "1", "recording": {"title": "A"}},
+                    {"number": "2", "position": "2", "recording": {"title": "B"}},
+                ],
+            }
+        ],
+    }
+    hints = [_hint(1), _hint(2)]
+    made = resolution_for(raw, hints)
+    ctx = KampGround(playback=PlaybackSnapshot(), library_tracks=[])
+    with stub_choose(choice=made.choice):
+        got = KampMusicBrainzTagger(ctx).resolve(hints)
+    assert got == made
+    assert [t.title for t in made.enriched] == ["A", "B"]
+    assert made.choice.best_raw is raw

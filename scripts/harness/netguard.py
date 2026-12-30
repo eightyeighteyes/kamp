@@ -13,7 +13,11 @@ Children load this file **by path** (``load()`` below, or the same three
 lines inline): ``-I`` keeps the script's own directory off ``sys.path``, and
 ``scripts/`` is not a package. So this module must import nothing outside
 the standard library at module level (``requests`` is imported inside the
-two functions that need it), and must have no side effects on import.
+functions that need it), and must have no side effects on import.
+
+:func:`record_requests` (KAMP-874) is the one writer of request records:
+``sitecustomize`` installs it in every daemon-side process when
+``requests`` is imported, and the tag-compare children count with it.
 
 The layers:
 
@@ -35,6 +39,7 @@ import ipaddress
 import socket
 import sys
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -172,6 +177,70 @@ def record_connects(port: int, directory: Path) -> None:
                     fh.write(json.dumps(record) + "\n")
 
     _wrap_connect(check)
+
+
+_TEST_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+)
+
+
+def is_test_net_host(host: str | None) -> bool:
+    """True for a TEST-NET literal (RFC 5737): the self-tests' target."""
+    try:
+        ip = ipaddress.ip_address((host or "").strip("[]"))
+    except ValueError:
+        return False
+    return any(ip in net for net in _TEST_NETS)
+
+
+def record_requests(directory: Path | None) -> Counter[str]:
+    """Record every ``requests`` call to a real host, before it is sent
+    (KAMP-874). The one writer of request records.
+
+    Wraps ``requests.Session.request``, which every ``requests.get`` goes
+    through. A call to a host that is neither loopback nor TEST-NET is
+    counted per host in the returned Counter and, when *directory* is given,
+    appended to ``<directory>/requests.<pid>`` as ``{"host", "method",
+    "pid", "name", "t"}``. Recording only: the call then goes ahead (and the
+    guards or the dead proxy refuse it).
+
+    Why here and not at the socket: ``harness_env`` points every daemon at a
+    dead loopback proxy, so a daemon's ``requests.get("https://coverart...")``
+    connects to 127.0.0.1:9 and never resolves or connects to the real host.
+    Only the HTTP client still knows where the call was going. urllib is
+    not wrapped: no daemon fetch of a non-MusicBrainz host uses it.
+    """
+    import json
+    import multiprocessing
+    import os
+    import time
+
+    import requests
+
+    counts: Counter[str] = Counter()
+    original = requests.Session.request
+
+    def request(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+        host = urlsplit(str(url)).hostname or ""
+        if not is_loopback_host(host) and not is_test_net_host(host):
+            counts[host] += 1
+            if directory is not None:
+                record = {
+                    "host": host,
+                    "method": str(method).upper(),
+                    "pid": os.getpid(),
+                    "name": multiprocessing.current_process().name,
+                    "t": time.time(),
+                }
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f"requests.{os.getpid()}"
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record) + "\n")
+        return original(self, method, url, *args, **kwargs)
+
+    setattr(requests.Session, "request", request)
+    return counts
 
 
 def install_port_guard(allowed: set[int]) -> None:

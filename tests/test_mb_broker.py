@@ -386,7 +386,8 @@ class TestErrorsKeepTheirMeaning:
             tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
             with pytest.raises(tagger.TaggingError) as raised:
                 tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
-        assert type(raised.value) is tagger.TaggingError
+        # The type survives the broker hop (KAMP-874).
+        assert type(raised.value) is tagger.LookupRefusedError
         assert "HTTP 400" in str(raised.value)
         assert len(standin.log) == 1
 

@@ -419,3 +419,182 @@ def test_musicbrainz_control_without_the_host_keeps_its_default(
     out, connects = _mb_probe(env, layout, tmp_path, point=False)
     assert out[1] == "musicbrainz.org"
     assert connects == {}
+
+
+# ------------------------------------------------- request records (KAMP-874)
+
+#: A fake release id: the call never leaves the machine either way (the
+#: dead proxy refuses it), so nothing reaches the Cover Art Archive.
+_CAA_URL = (
+    "https://coverartarchive.org/release/00000000-0000-0000-0000-000000000000/front"
+)
+
+_REQUESTS_PROBE = """
+    import multiprocessing as mp
+    import os
+    import socket
+    import sys
+
+    def probe(q, port):
+        import requests
+        out = []
+        urls = [os.environ["CAA_URL"]]
+        if port:
+            # Loopback (direct, NO_PROXY) and TEST-NET (proxied): never recorded.
+            urls += [f"http://127.0.0.1:{port}/", "http://192.0.2.1/"]
+        for url in urls:
+            try:
+                requests.get(url, timeout=2)
+            except requests.RequestException as e:
+                out.append(type(e).__name__)
+            else:
+                out.append("answered")
+        q.put((os.getpid(), out))
+
+    if __name__ == "__main__":
+        port = int(sys.argv[1])
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        p = ctx.Process(target=probe, args=(q, port), name="SpawnProcess-1")
+        p.start()
+        pid, out = q.get(timeout=60)
+        p.join(60)
+        print(pid, *out)
+"""
+
+
+def _requests_probe(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path, *, port: int = 0
+) -> tuple[int, list[str], dict[int, list[dict[str, object]]]]:
+    """A spawn grandchild (a daemon's worker) makes the requests; returns
+    its pid, each call's result and every ``requests.<pid>`` record."""
+    script = tmp_path / "requests_probe.py"
+    script.write_text(textwrap.dedent(_REQUESTS_PROBE))
+    result = subprocess.run(
+        [sys.executable, str(script), str(port)],
+        env=dict(env, CAA_URL=_CAA_URL),
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    pid, *out = result.stdout.split()
+    records = {
+        int(p.name.rsplit(".", 1)[1]): [
+            json.loads(line) for line in p.read_text().splitlines()
+        ]
+        for p in layout.markers.glob("requests.*")
+    }
+    return int(pid), out, records
+
+
+def test_a_daemon_side_caa_request_is_recorded_before_the_proxy_refuses_it(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path
+) -> None:
+    # Positive control. Under harness_env the request goes to the dead
+    # loopback proxy, so no socket-level guard ever sees the CAA host; only
+    # the requests hook can say the call was made.
+    pid, out, records = _requests_probe(env, layout, tmp_path)
+    assert out == ["ProxyError"] or out == ["ConnectionError"], out
+    assert list(records) == [pid]
+    (record,) = records[pid]
+    assert (record["host"], record["method"], record["pid"], record["name"]) == (
+        "coverartarchive.org",
+        "GET",
+        pid,
+        "SpawnProcess-1",
+    )
+    marker = json.loads((layout.markers / f"harness-loaded.{pid}").read_text())
+    assert "requests_record" in marker["guards"]
+
+
+def test_without_the_requests_hook_the_same_request_leaves_no_record(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path
+) -> None:
+    # Negative control (the hook's mutant): the same call, the same refusal,
+    # and no trace at all, so the positive control's record is the hook's.
+    off = dict(env, KAMP_HARNESS_NO_REQUESTS_HOOK="1")
+    pid, out, records = _requests_probe(off, layout, tmp_path)
+    assert out == ["ProxyError"] or out == ["ConnectionError"], out
+    assert records == {}
+    marker = json.loads((layout.markers / f"harness-loaded.{pid}").read_text())
+    assert "requests_record" not in marker["guards"]
+    assert "no_requests_hook" in marker["guards"]
+
+
+def test_loopback_and_test_net_requests_are_not_recorded(
+    env: dict[str, str], layout: ScratchLayout, tmp_path: Path
+) -> None:
+    import socket
+
+    with socket.socket() as srv:  # accepts, never answers: a read timeout
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        pid, out, records = _requests_probe(env, layout, tmp_path, port=port)
+    assert len(out) == 3, out
+    # Only the CAA call, which the same process made first, is recorded.
+    assert [r["host"] for r in records[pid]] == ["coverartarchive.org"]
+
+
+def test_the_no_requests_hook_switch_is_honoured_only_by_sitecustomize() -> None:
+    # A test-only switch must not grow a second reader that could quietly
+    # turn the record off in a real harness run.
+    readers = [
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "scripts").rglob("*.py")
+        if "KAMP_HARNESS_NO_REQUESTS_HOOK" in p.read_text(encoding="utf-8")
+    ]
+    readers += [
+        p.relative_to(REPO_ROOT).as_posix()
+        for root in ("kamp_core", "kamp_daemon")
+        for p in (REPO_ROOT / root).rglob("*.py")
+        if "KAMP_HARNESS_NO_REQUESTS_HOOK" in p.read_text(encoding="utf-8")
+    ]
+    assert readers == ["scripts/harness/_site/sitecustomize.py"]
+
+
+_CHILD_COUNT_PROBE = """
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    import child
+    import requests
+    child.install_requests_guard(1)  # the cache port; nothing listens
+    refused = child.count_refused_requests()
+    for url in (sys.argv[2], "http://192.0.2.1/"):
+        try:
+            requests.get(url, timeout=2)
+        except requests.ConnectionError as e:
+            print("blocked" if "harness blocked" in str(e) else type(e).__name__)
+    print(dict(refused))
+"""
+
+
+def test_the_tag_compare_child_counts_a_caa_call_once(
+    env: dict[str, str],
+) -> None:
+    # child.count_refused_requests is netguard's writer, in memory. In a child
+    # every real-host attempt is refused, so it counts exactly the refusals
+    # it counted before KAMP-874; TEST-NET (the self-test's target) is not one.
+    tagcompare = REPO_ROOT / "scripts" / "harness" / "tagcompare"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(_CHILD_COUNT_PROBE),
+            str(tagcompare),
+            _CAA_URL,
+        ],
+        env=env,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "blocked",
+        "blocked",
+        "{'coverartarchive.org': 1}",
+    ]

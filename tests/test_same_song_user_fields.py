@@ -16,7 +16,8 @@ Every test runs the real pipeline (``pipeline_impl.run``) against a real
 endpoints (TestClient), so they are recorded as a user's edit is. Each
 ends ingest, scan, edit, re-drop, scan, ``os.utime``, scan (the KAMP-759
 lesson). Network: files carry a release MBID (MusicBrainz is skipped) or
-``tag_release`` is stubbed; ``tagger._mb_call`` raises (``offline``).
+the lookup is stubbed (``tests/mb_stubs.py``; ``tag_release`` on the
+Bandcamp path); ``tagger._mb_call`` raises (``offline``).
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ from kamp_core.tag_writer import write_track_fields
 from kamp_daemon import mover, replacement
 from kamp_daemon.config import Config
 from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
+from tests.mb_stubs import stub_resolve
 from kamp_daemon.pipeline_impl import run
 from tests.test_pipeline_local_repair import (  # noqa: F401 (fixtures)
     _damaged_album,
@@ -392,7 +394,7 @@ def test_unedited_fields_take_the_import_and_the_release_id_lands(
     config: Config, db: Path, client: TestClient
 ) -> None:
     enriched = _enriched(2, artist="The Band", album="Real Album")
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_mb_album(config), config, index_path=db)
     _scan(config, db)
     assert _edit_artist(client, _id(db, "Alpha"), "My Name").status_code == 200
@@ -403,7 +405,7 @@ def test_unedited_fields_take_the_import_and_the_release_id_lands(
         json={"mb_release_id": "rel-X", "label": "My Label"},
     )
     assert resp.status_code == 200, resp.text
-    with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
+    with stub_resolve(enriched=enriched):
         run(_mb_album(config), config, index_path=db)
     _scan_twice(config, db)
     tracks = _tracks(db)

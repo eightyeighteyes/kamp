@@ -16,12 +16,23 @@ production state dir or port 47483.
 - one mutant per rule (:data:`MUTANTS`), each in a worktree of HEAD, run
   offline on the branch's control cache: only its own control fails;
 - the parent's cache-miss classifier mutated in this process: only E14;
-- ``origin/main`` (before KAMP-866): exactly E17, E18 and E18b (the release
-  artist on every written track), and E17b passes (gated on both trees).
+- ``origin/main`` (before KAMP-874): exactly M2, whose error is a bare
+  TaggingError where the branch raises NoReleaseFoundError.
 
 A tree that asks for other release-lookup includes than the branch
-(:data:`ONLINE_TREES`: main, and the dropped-include mutant) can't be
-answered from the branch's cache, so it fills its own from the stand-in.
+(:data:`ONLINE_TREES`: the dropped-include mutant) can't be answered from
+the branch's cache, so it fills its own from the stand-in.
+
+``--compare-tree <ref>`` (KAMP-874) is the zero-behaviour-change proof. It
+runs *ref* offline on the branch's control cache and compares the evidence
+child's own records (``outcomes.jsonl``, ``direct.json``) with the
+branch's, through ``evidence.compare_records``: no tracebacks, the new
+error type names read as TaggingError on exactly three fields, and every
+other byte identical. :data:`COMPARE_MUTANTS` and the two in-process
+normaliser mutants each must fail exactly their own comparison.
+
+    python -m scripts.harness.examples.kamp839_evidence --controls \\
+        --compare-tree origin/main
 """
 
 from __future__ import annotations
@@ -33,7 +44,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from ..controls import Outcome, check_controls, mutant, worktree
+from ..controls import HarnessCannotFail, Outcome, check_controls, mutant, worktree
 from ..isolation import REPO_ROOT
 from ..tagcompare import evidence as ev
 from ..tagcompare.guard import ProductionPaths
@@ -148,7 +159,7 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
     ),
 }
 
-#: The tree before KAMP-866 (KAMP-861 has merged).
+#: The tree before KAMP-874 (KAMP-866 and KAMP-868 have merged).
 MAIN_TREE = "origin/main"
 
 #: Trees whose release lookups ask for other includes than the branch's, so
@@ -156,7 +167,49 @@ MAIN_TREE = "origin/main"
 #: them offline (a cache change, the KAMP-76 lesson). Each runs online
 #: against the loopback stand-in with its own control cache; its stand-in
 #: requests are counted apart from the offline runs, which must make none.
-ONLINE_TREES = frozenset({MAIN_TREE, "mutant-no-artist-credits"})
+#: Main left it with KAMP-866: its includes are the branch's.
+ONLINE_TREES = frozenset({"mutant-no-artist-credits"})
+
+#: KAMP-874's proof mutants, run only with ``--compare-tree``, offline on the
+#: branch's cache. Each was walked through against the code before the run.
+COMPARE_MUTANTS: dict[str, tuple[str, str, str]] = {
+    # Every written file loses its pairing (no title, number or recording
+    # id from the release), while match_release_tracks still runs, so the
+    # evidence child's pairing and every decision are unchanged.
+    "mutant-resolve-drops-matches": (
+        "kamp_daemon/ext/builtin/musicbrainz.py",
+        "        enriched = [_apply_release(t, release, m) for t, m in zip(tracks, matches)]\n",
+        "        enriched = [_apply_release(t, release, None) for t, m in zip(tracks, matches)]\n",
+    ),
+    # A 400 retried like a 5xx: E14 makes 4 attempts, not 1, and raises
+    # "failed after 3 retries". Its control still reads "cache miss".
+    "mutant-refused-retried": (
+        "kamp_daemon/tagger.py",
+        "            if code in _NOT_RETRIED:\n",
+        "            if False:\n",
+    ),
+    # decide() reading the source the child now passes: tier 2's E13 and
+    # E16 become fix_and_flag with album_search_only.
+    "mutant-decide-reads-source": (
+        "kamp_core/album_evidence.py",
+        "        if match.close_runner_up:\n"
+        "            flags.add(Reason.SEVERAL_CLOSE_MATCHES)\n",
+        "        if match.close_runner_up:\n"
+        "            flags.add(Reason.SEVERAL_CLOSE_MATCHES)\n"
+        '        if match.source == "album_search":\n'
+        "            flags.add(Reason.ALBUM_SEARCH_ONLY)\n",
+    ),
+}
+
+#: The parent-side normaliser mutants (``compare_records`` is parent code,
+#: so a worktree edit would never run): applied in this process.
+NORMALISE_BLANKS = "mutant-normalise-blanks"
+NORMALISE_WIDE = "mutant-normalise-wide"
+
+#: The artist controls every resolve-drops-matches comparison must include.
+RESOLVE_DROP_REQUIRED = frozenset(
+    {"E17-compilation-va", "E18-feat-track-two", "E18b-feat-track-one"}
+)
 
 #: The parent-side mutant: a classifier that no longer sees the 400.
 CLASSIFIER_MUTANT = "mutant-miss-as-hold"
@@ -225,14 +278,98 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
         "E18b-feat-track-one",
         "run-checks",
     },
-    # main writes the release artist on every track and gates E17b too.
-    MAIN_TREE: {
-        "E17-compilation-va",
-        "E18-feat-track-two",
-        "E18b-feat-track-one",
-        "run-checks",
-    },
+    # KAMP-874: main's M2 raises a bare TaggingError, which the check now
+    # requires to be NoReleaseFoundError. Everything else is unchanged.
+    MAIN_TREE: {"M2-rank-by-mbid-gone", "run-checks"},
 }
+
+#: Every name a ``--compare-tree`` tree reports: its own controls plus the
+#: comparison against the compare tree.
+COMPARE_SCENARIOS = [*SCENARIOS, *ev.compare_names()]
+
+
+def resolve_drop_failures(main: ev.TreeRecords) -> set[str]:
+    """The comparisons mutant-resolve-drops-matches must fail, from the
+    compare tree's own records: every control whose files main wrote with
+    a recording id (the mutant writes none). Must include the artist
+    controls, which is checked against the records, not assumed."""
+    names = {
+        ev.COMPARE_PREFIX + spec.name
+        for spec in ev.EVIDENCE_CONTROLS
+        if any(
+            t.get("recording_mbid")
+            for t in ((main.outcomes.get(spec.key) or {}).get("evidence") or {}).get(
+                "on_disk", []
+            )
+        )
+    }
+    missing = {ev.COMPARE_PREFIX + n for n in RESOLVE_DROP_REQUIRED} - names
+    if missing:
+        raise HarnessCannotFail(
+            f"main wrote no recording id for {sorted(missing)}: the resolve"
+            " mutant could not fail them"
+        )
+    return names
+
+
+def compare_expected(main: ev.TreeRecords) -> dict[str, set[str]]:
+    """Each ``--compare-tree`` tree's expected failures, written before the
+    first run (the resolve mutant's set is computed from main's records)."""
+    return {
+        "branch": set(),
+        "mutant-resolve-drops-matches": {
+            "E17-compilation-va",
+            "E18-feat-track-two",
+            "E18b-feat-track-one",
+            "run-checks",
+            *resolve_drop_failures(main),
+        },
+        "mutant-refused-retried": {ev.COMPARE_PREFIX + "E14-withheld"},
+        "mutant-decide-reads-source": {
+            "E13-album-search-only",
+            "E16-first-lookup-gone",
+            "run-checks",
+            ev.COMPARE_PREFIX + "E13-album-search-only",
+            ev.COMPARE_PREFIX + "E16-first-lookup-gone",
+        },
+        NORMALISE_BLANKS: {ev.COMPARE_NORMALISATION},
+        NORMALISE_WIDE: {ev.COMPARE_NORMALISATION},
+    }
+
+
+def normalise_blanks(_value: object) -> object:
+    """Mutant: every whitelisted field becomes ""."""
+    return ""
+
+
+def normalise_wide(value: object) -> object:
+    """Mutant: also rewrites a field outside the whitelist (the decision)."""
+    if isinstance(value, dict):
+        return {}
+    return ev.normalise_type_name(value)
+
+
+def compare_in_process(
+    label: str, main: ev.TreeRecords, branch: ev.TreeRecords
+) -> list[Outcome]:
+    """The branch comparison with the normaliser mutated in this process."""
+    saved = (ev.NORMALISER, dict(ev.NORMALISED_FIELDS))
+    try:
+        if label == NORMALISE_BLANKS:
+            ev.NORMALISER = normalise_blanks
+        elif label == NORMALISE_WIDE:
+            ev.NORMALISER = normalise_wide
+            ev.NORMALISED_FIELDS["outcomes"] = (
+                *ev.NORMALISED_FIELDS["outcomes"],
+                "evidence.decision",
+            )
+        else:
+            raise ValueError(label)
+        return ev.compare_records(main, branch)
+    finally:
+        ev.NORMALISER = saved[0]
+        ev.NORMALISED_FIELDS.clear()
+        ev.NORMALISED_FIELDS.update(saved[1])
 
 
 def run_tree(
@@ -290,6 +427,13 @@ def _identical(a: Path, b: Path) -> Outcome:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     ap.add_argument("--controls", action="store_true", help="every tree")
+    ap.add_argument(
+        "--compare-tree",
+        default=None,
+        metavar="REF",
+        help="KAMP-874: compare the branch's records with REF's (and the proof"
+        " mutants'); REF must ask for the branch's includes",
+    )
     ap.add_argument("--scratch", type=Path, default=None)
     args = ap.parse_args(argv)
     scratch = (
@@ -349,21 +493,26 @@ def main(argv: list[str] | None = None) -> int:
             online_requests += len(upstream.requests) - before
             return outcomes
 
+        def run_offline(label: str, tree: Path) -> list[Outcome]:
+            """A run on the branch's control cache, which must answer all."""
+            _, outcomes = run_tree(
+                label,
+                tree,
+                scratch / label,
+                production,
+                control_cache=control_cache,
+                upstream=upstream.url,
+                offline=True,
+            )
+            return outcomes
+
         if args.controls:
             for label, (path, old, new) in MUTANTS.items():
                 with mutant(path, old, new, scratch / "trees") as tree:
                     if label in ONLINE_TREES:
                         results[label] = run_online(label, tree)
                         continue
-                    _, results[label] = run_tree(
-                        label,
-                        tree,
-                        scratch / label,
-                        production,
-                        control_cache=control_cache,
-                        upstream=upstream.url,
-                        offline=True,
-                    )
+                    results[label] = run_offline(label, tree)
             saved = ev.CACHE_MISS_STATUS
             ev.CACHE_MISS_STATUS = -1  # the classifier no longer sees the 400
             try:
@@ -379,7 +528,35 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 ev.CACHE_MISS_STATUS = saved
             with worktree(MAIN_TREE, scratch / "trees") as main_tree:
-                results[MAIN_TREE] = run_online("main", main_tree)
+                if MAIN_TREE in ONLINE_TREES:
+                    results[MAIN_TREE] = run_online("main", main_tree)
+                else:
+                    results[MAIN_TREE] = run_offline("main", main_tree)
+        compare: dict[str, list[Outcome]] = {}
+        if args.compare_tree:
+            with worktree(args.compare_tree, scratch / "trees") as ref_tree:
+                run_offline("compare-tree", ref_tree)
+            ref = ev.TreeRecords.load(scratch / "compare-tree")
+            branch_records = ev.TreeRecords.load(scratch / "branch")
+            compare["branch"] = results["branch"] + ev.compare_records(
+                ref, branch_records
+            )
+            for label, (path, old, new) in COMPARE_MUTANTS.items():
+                with mutant(path, old, new, scratch / "trees") as tree:
+                    own = run_offline(label, tree)
+                compare[label] = own + ev.compare_records(
+                    ref, ev.TreeRecords.load(scratch / label)
+                )
+            for label in (NORMALISE_BLANKS, NORMALISE_WIDE):
+                compare[label] = results["branch"] + compare_in_process(
+                    label, ref, branch_records
+                )
+            for label, outcomes in compare.items():
+                for o in outcomes:
+                    if o.name.startswith(ev.COMPARE_PREFIX) or o.name.startswith(
+                        "compare-"
+                    ):
+                        print(f"  [{label}] {o.result:4}  {o.name}: {o.detail}")
         offline_requests = (
             len(upstream.requests) - requests_after_branch - online_requests
         )
@@ -391,6 +568,14 @@ def main(argv: list[str] | None = None) -> int:
     if offline_requests:
         print("FAILED: an offline run reached the stand-in", flush=True)
         return 1
+    if compare:
+        ref = ev.TreeRecords.load(scratch / "compare-tree")
+        check_controls(compare, compare_expected(ref), expected_names=COMPARE_SCENARIOS)
+        print(
+            f"KAMP-874 proof: the branch's records equal {args.compare_tree}'s,"
+            " and every proof mutant failed exactly what it must",
+            flush=True,
+        )
     if not args.controls:
         failed = [o.name for o in results["branch"] if not o.passed]
         print("branch:", "ok" if not failed else f"FAILED {failed}")

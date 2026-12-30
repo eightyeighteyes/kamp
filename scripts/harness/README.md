@@ -65,6 +65,7 @@ harness.
 | Keychain modules cannot be imported; `keyring` is an in-memory backend | `sys.modules[...] = None`, `keyring.set_keyring(MemoryKeyring())` | incl. a spawn grandchild; darwin and win32 controls |
 | No non-loopback connect or DNS lookup | `socket.socket.connect`/`connect_ex`, `socket.getaddrinfo` | control without the harness |
 | mpv gets `--ao=null` and its IPC endpoint is recorded | post-import hook on `kamp_core.playback` | stub tree; real daemon reads `current-ao == "null"` |
+| Every `requests` call to a real host (not loopback, not TEST-NET) is recorded before it is sent, in `markers/requests.<pid>` (`host`, `method`, `pid`, `name`, `t`); the marker lists `requests_record` and `IsolatedDaemon` requires it (KAMP-874) | post-import hook on `requests` (`netguard.record_requests`, the one writer) | a spawn grandchild's CAA request is recorded; with the test-only `KAMP_HARNESS_NO_REQUESTS_HOOK=1` the same request leaves none |
 
 A seeded production copy has its `sessions`, `player_state` and `queue_state`
 rows deleted (copy only; the source is copied as bytes and never opened).
@@ -75,6 +76,12 @@ rows deleted (copy only; the source is copied as bytes and never opened).
   urllib and asyncio's default loop go through it. C code that opens its own
   sockets does not: uvloop/libuv (uvicorn's optional loop), and mpv itself.
   Proxy env vars point mpv/ffmpeg at a dead loopback port as a best effort.
+- **That dead proxy also hides proxied requests from the socket guard.** A
+  daemon's `requests.get("https://coverartarchive.org/…")` connects to
+  127.0.0.1:9 and never resolves the real host, so count requests through
+  the `requests.<pid>` records, not the socket layer. urllib is not
+  recorded: no daemon fetch of a non-MusicBrainz host uses it (musicbrainzngs
+  goes to the loopback cache, `markers/mb-connects.<pid>`).
 - **A production seed points at your real music files.** It needs
   `allow_production_copy=True`. A scenario on it must not call tag-writing or
   move/rename endpoints: they change the real files, and no state-dir snapshot
@@ -238,7 +245,8 @@ id X loses to the import's Y, the other edits stay), U4 (30 s quiet: no
 loop), U5 (`os.utime` and a rescan change no track, album or source) and
 U7 (no live traffic). `--controls` runs origin/main and eight HEAD mutants,
 one per protection, each written down with what it must fail before the
-first run. The on-disk spelling (`mover.real_name`) has no daemon control:
+first run. Since KAMP-868 merged, origin/main must fail nothing (a
+regression guard). The on-disk spelling (`mover.real_name`) has no daemon control:
 the daemon can't be made to store an NFD folder, so it is pinned in unit
 tests. `tests/test_harness_example_868.py` pins the mutants and the pure
 checks.
@@ -682,7 +690,8 @@ Two passes, each behind its own cache:
    outcome. Albums with no reference are counted as `no_reference`.
 
 **Not measured is not hold.** An offline miss answers 400, and the product
-turns it into the same `TaggingError` as "no match found". The child records
+turns it into a `LookupRefusedError` (a `TaggingError`, KAMP-874), which the
+pipeline quarantines exactly like "no match found". The child records
 every HTTP status a MusicBrainz call failed with, and the parent reports:
 
 | status | when |
@@ -722,7 +731,7 @@ measured and n not measured, with the cause. A tree without
 | E18 "feat." on track 2 | track 2 credited "Band feat. Guest"; every file the band | auto_fix; on disk track 2 "Band feat. Guest", the rest the band (KAMP-866) |
 | E18b "feat." on track 1 | track 1 credited "Band feat. Guest"; every file the band | auto_fix; the gate passes, on disk track 1 "Band feat. Guest", titles and MBIDs written (KAMP-866) |
 | M1 rank_by_mbid | E15's files, their own release | source mbid, 1 candidate, evidence 1.0, 1 lookup, a ` via=mbid` line |
-| M2 rank_by_mbid gone | E15's files, E7's absent release | exactly `TaggingError` ("none ... resolved"), 1 lookup, http_codes [404] |
+| M2 rank_by_mbid gone | E15's files, E7's absent release | exactly `NoReleaseFoundError` ("none ... resolved"; KAMP-874), 1 lookup, http_codes [404] |
 
 Every hold is also checked to carry no MusicBrainz value. The suite checks
 that records from an always-auto-fix or an always-hold decision fail the
@@ -743,15 +752,42 @@ controls on the branch, then an offline rerun on the same control cache,
 which must give a byte-identical report and make no stand-in request. Then
 it runs seventeen product mutants, each in a worktree of HEAD, and one
 parent-side mutant (a classifier blind to the 400). Each mutant must fail
-only its own control(s). `origin/main` (before KAMP-866) must fail exactly
-E17, E18 and E18b, and pass E17b. A tree whose release lookups ask for
-other includes than the branch (main, and the dropped-include mutant) can't
-be answered from the branch's cache, so it fills its own control cache from
-the stand-in, and its requests are counted apart from the offline runs.
+only its own control(s). `origin/main` (before KAMP-874) must fail exactly
+M2 (a bare `TaggingError`). A tree whose release lookups ask for other
+includes than the branch (the dropped-include mutant) can't be answered
+from the branch's cache, so it fills its own control cache from the
+stand-in, and its requests are counted apart from the offline runs.
 `tests/test_harness_example_839.py` pins the mutant edits and expectations.
 
+**Comparing records: `--compare-tree <ref>` (KAMP-874).** For a refactor
+that must change nothing, add `--compare-tree origin/main`. *ref* runs the
+controls offline on the branch's control cache (it must ask for the
+branch's includes), and `evidence.compare_records` compares the evidence
+child's own records (`controls/kamp-out/outcomes.jsonl` and `direct.json`,
+not the parent's report, which holds only PASS/FAIL details):
+
+1. every traceback field (`error`, `evidence.build_error`) is empty in both
+   trees, or `compare-tracebacks` fails and prints it;
+2. timings (`seconds`, `stages`) are dropped;
+3. only `evidence.lookup_error` and the direct calls' `error_type` are
+   normalised: the leading `NoReleaseFoundError`/`LookupRefusedError`/
+   `LookupUnavailableError` reads as `TaggingError`. Each rewrite must
+   change only that name, and the rewritten fields must be exactly E7's and
+   E14's `lookup_error` and M2's `error_type` (`compare-normalisation`);
+4. the normalised records are identical, one `compare:<control>` outcome
+   per control and direct call.
+
+Three proof mutants run in worktrees (`COMPARE_MUTANTS`: a resolve seam
+that drops the pairing, a refusal retried like a 5xx, a `decide` that
+reads the source), and two normaliser mutants in this process (blank the
+whitelisted fields, rewrite a field outside them). Each must fail exactly
+its comparison; the resolve mutant's set is computed from *ref*'s records
+(every control *ref* wrote a recording id for) and must include E17, E18
+and E18b. A comparison of a tree with itself fails step 3, so the rule
+can't pass on code that never raised the new types.
+
 Output in `<scratch>/report/`: `evidence.json`/`evidence.md` give counts
-per outcome and per reason, the unranked count, best-score and margin
+per outcome and per reason, best-score and margin
 histograms per outcome, the old pipeline outcome against the new status,
 reference agreement per outcome, the control results and the provisional
 thresholds. `evidence_albums.csv` has one row per album. `run.json` has the

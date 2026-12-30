@@ -194,7 +194,12 @@ def test_internal_codes_sort_after_the_seven_and_have_words() -> None:
     assert ae.REASON_ORDER[: len(ae.REASONS)] == ae.REASONS
     assert set(ae.REASON_ORDER) == set(ae.Reason)
     assert set(ae.INTERNAL_REASONS) == set(ae.Reason) - set(ae.REASONS)
-    assert ae.INTERNAL_REASONS  # unreadable files, an unranked match, a user edit
+    # Unreadable files, a user edit, and KAMP-874's three lookup codes.
+    assert ae.INTERNAL_REASONS
+    assert "unranked_match" not in {r.value for r in ae.Reason}  # KAMP-874
+    assert ae.REASON_TEXT[R.ALBUM_SEARCH_ONLY] == "Matched by album name only"
+    assert ae.REASON_TEXT[R.LOOKUP_FAILED] == "MusicBrainz could not be reached"
+    assert ae.REASON_TEXT[R.LOOKUP_REFUSED] == "MusicBrainz refused the request"
     assert set(ae.REASON_TEXT) == set(ae.Reason)
     assert all(ae.REASON_TEXT[r] for r in ae.Reason)
 
@@ -388,10 +393,36 @@ def test_the_ranking_passes_through() -> None:
     assert m.durations_agree is True
 
 
-def test_no_ranking_is_tier_none_or_unranked() -> None:
-    assert _evidence(_album()).match.tier == "none"
-    ev = ae.build_album_evidence(_album(), None, unranked=True)
-    assert ev.match.tier == "unranked" and ev.match.best is None
+def test_no_ranking_is_tier_none() -> None:
+    # KAMP-874 retired the "unranked" tier: since KAMP-861 every path ranks.
+    m = _evidence(_album()).match
+    assert (m.tier, m.best, m.source, m.lookup) == ("none", None, "", "none")
+
+
+def test_the_source_and_the_lookup_are_carried() -> None:
+    tracks = _album()
+    ranking, release = _ranked(tracks, _raw(1))
+    ev = ae.build_album_evidence(
+        tracks, ranking, release=release, source="album_search"
+    )
+    assert (ev.match.tier, ev.match.source) == ("ranked", "album_search")
+    for lookup in ("failed", "refused"):
+        assert ae.build_album_evidence(tracks, None, lookup=lookup).match.lookup == (
+            lookup
+        )
+
+
+def test_the_source_and_the_lookup_are_validated() -> None:
+    tracks = _album()
+    ranking, release = _ranked(tracks, _raw(1))
+    with pytest.raises(ValueError):
+        ae.build_album_evidence(tracks, ranking, release=release, source="guess")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ae.build_album_evidence(tracks, None, lookup="timeout")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):  # a source names the path that ranked
+        ae.build_album_evidence(tracks, None, source="recordings")
+    with pytest.raises(ValueError):  # a failed lookup ranked nothing
+        ae.build_album_evidence(tracks, ranking, release=release, lookup="failed")
 
 
 def test_durations_are_unknown_for_three_tracks_or_no_lengths() -> None:
@@ -471,8 +502,6 @@ def test_the_ranking_needs_the_best_candidate_s_values() -> None:
         ae.build_album_evidence(
             tracks, ranking, release=ae.release_values(_raw(2, title="Other"))
         )
-    with pytest.raises(ValueError):
-        ae.build_album_evidence(tracks, ranking, release=release, unranked=True)
 
 
 def test_provenance_is_keyed_by_kamp_840_s_names() -> None:
@@ -604,11 +633,6 @@ def _cases() -> dict[str, tuple[ae.AlbumEvidence, str, tuple[ae.Reason, ...]]]:
             (R.LOW_CONFIDENCE_MATCH,),
         ),
         "no match": (_evidence(_album()), "hold", (R.NO_MATCH_FOUND,)),
-        "unranked": (
-            ae.build_album_evidence(_album(), None, unranked=True),
-            "hold",
-            (R.UNRANKED_MATCH,),
-        ),
         "an unreadable file": (
             _evidence(unread, _raw(1)),
             "hold",
@@ -660,8 +684,29 @@ def test_the_table_covers_every_outcome_and_reason() -> None:
     outcomes = {o for _, o, _ in CASES.values()}
     assert outcomes == {"auto_fix", "fix_and_flag", "hold"}
     seen = {r for _, _, rs in CASES.values() for r in rs}
-    # Missing artist or album has its own tests below (MB must fill it).
-    assert set(ae.Reason) - {R.MISSING_ARTIST_OR_ALBUM} <= seen
+    # Missing artist or album has its own tests below (MB must fill it). The
+    # KAMP-874 codes have no producer until KAMP-862 decides with them.
+    assert set(ae.Reason) - {R.MISSING_ARTIST_OR_ALBUM} - KAMP_862_REASONS <= seen
+    assert not seen & KAMP_862_REASONS
+
+
+#: Codes KAMP-874 added for KAMP-862; ``decide`` produces none of them yet.
+KAMP_862_REASONS = {R.ALBUM_SEARCH_ONLY, R.LOOKUP_FAILED, R.LOOKUP_REFUSED}
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_decide_ignores_the_source_and_the_lookup(name: str) -> None:
+    # KAMP-874: carried for KAMP-862, read by nothing yet. Every fixture
+    # decides exactly as before under every source (or lookup outcome).
+    evidence, _, _ = CASES[name]
+    want = ae.decide(evidence)
+    if evidence.match.tier == "ranked":
+        variants = [{"source": s} for s in ae.MATCH_SOURCES]
+    else:
+        variants = [{"lookup": lk} for lk in ae.LOOKUP_OUTCOMES]
+    for change in variants:
+        varied = replace(evidence, match=replace(evidence.match, **change))
+        assert ae.decide(varied) == want, change
 
 
 def test_a_missing_album_tag_is_flagged() -> None:

@@ -450,10 +450,14 @@ class TestStore:
     ) -> None:
         # Review F19 / amendment 19: every field 839 produces, not only the
         # outcome. A real decide() result, including an internal code.
-        from tests.test_album_evidence import _album
+        from tests.test_album_evidence import _album, _unreadable
 
-        decision = ae.decide(ae.build_album_evidence(_album(), None, unranked=True))
+        # KAMP-874 retired unranked_match; an unreadable file is the
+        # internal code now (unknown_tracks_present).
+        tracks = _album(4) + [_unreadable("05 - Echo.mp3")]
+        decision = ae.decide(ae.build_album_evidence(tracks, None))
         assert decision.outcome == "hold"
+        assert ae.Reason.UNREADABLE_TRACKS in decision.reasons
         rid = index.save_review(track_ids(index), decision=decision)
         review = index.get_review(rid)
         assert review is not None

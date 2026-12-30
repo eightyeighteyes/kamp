@@ -17,7 +17,6 @@ from kamp_daemon.config import (
 )
 from kamp_daemon.artwork import ArtworkError
 from kamp_daemon.ext.builtin.coverart import KampCoverArtArchive
-from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
 from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
 from kamp_daemon.ext.types import ArtworkResult, TrackMetadata
 from kamp_daemon.mover import MoveError
@@ -29,6 +28,8 @@ from kamp_daemon.pipeline_impl import (
     run,
 )
 from kamp_core.library import _read_mp3_tags
+from kamp_daemon import tagger
+from tests.mb_stubs import stub_choose, stub_resolve
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -276,9 +277,7 @@ class TestPipelineRun:
         tags.save(str(mp3))
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
                 "kamp_daemon.pipeline_impl.move_to_library",
@@ -319,6 +318,37 @@ class TestPipelineRun:
         errors_dir = config.paths.watch_folder / "errors"
         assert errors_dir.exists()
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            tagger.NoReleaseFoundError("No parseable MusicBrainz release"),
+            tagger.LookupRefusedError("MusicBrainz refused the request (HTTP 400)"),
+            tagger.LookupUnavailableError("MusicBrainz request failed after 3"),
+        ],
+        ids=type,
+    )
+    def test_each_typed_lookup_error_still_quarantines_as_tagging_failed(
+        self, config: Config, error: Exception
+    ) -> None:
+        # KAMP-874: the typed errors are TaggingErrors, so the pipeline's one
+        # handler quarantines each exactly as before, with the same notice.
+        config.paths.watch_folder.mkdir(parents=True)
+        album_dir = config.paths.watch_folder / "mystery-album"
+        album_dir.mkdir()
+        mp3 = album_dir / "01.mp3"
+        mp3.write_bytes(b"\xff\xfb" * 64)
+        id3.ID3().save(str(mp3))
+        notices: list[str] = []
+
+        def boom(tracks: Any) -> Any:
+            raise error
+
+        with stub_choose(side_effect=boom):
+            run(album_dir, config, notify_callback=notices.append)
+
+        assert (config.paths.watch_folder / "errors" / "mystery-album").exists()
+        assert len(notices) == 1 and '"Tagging failed"' in notices[0]
+
 
 class TestOnDirectoryCallback:
     def test_callback_called_with_extracted_directory(
@@ -338,9 +368,7 @@ class TestOnDirectoryCallback:
         claimed: list[Path] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
                 "kamp_daemon.pipeline_impl.move_to_library",
@@ -395,7 +423,7 @@ class TestSkipAlreadyTagged:
                 "kamp_daemon.pipeline_impl.read_release_mbids",
                 return_value=("rel-abc", "rg-abc"),
             ),
-            patch.object(KampMusicBrainzTagger, "tag_release") as mock_tag,
+            stub_resolve() as mock_tag,
             patch(
                 "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
             ) as mock_art,
@@ -414,9 +442,7 @@ class TestSkipAlreadyTagged:
 
         with (
             patch("kamp_daemon.pipeline_impl.is_tagged", return_value=False),
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ) as mock_tag,
+            stub_resolve(enriched=MOCK_TRACKS) as mock_tag,
             patch(
                 "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
             ) as mock_art,
@@ -451,9 +477,7 @@ class TestSkipAlreadyTagged:
                 "kamp_daemon.pipeline_impl.is_tagged",
                 side_effect=is_tagged_side_effect,
             ),
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ) as mock_tag,
+            stub_resolve(enriched=MOCK_TRACKS) as mock_tag,
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
                 "kamp_daemon.pipeline_impl.move_to_library",
@@ -486,9 +510,7 @@ class TestStageCallback:
         calls: list[str] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[]),
         ):
@@ -552,9 +574,7 @@ class TestStageCallback:
         stages: list[tuple[str, str | None, bool]] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
                 "kamp_daemon.pipeline_impl.move_to_library",
@@ -588,9 +608,7 @@ class TestStageCallback:
         stages: list[tuple[str, str | None, bool]] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
                 "kamp_daemon.pipeline_impl.move_to_library",
@@ -615,9 +633,7 @@ class TestStageCallback:
         stages: list[tuple[str, str | None, bool]] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[]),
         ):
@@ -641,9 +657,7 @@ class TestStageCallback:
         stages: list[tuple[str, str]] = []
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MOCK_TRACKS
-            ),
+            stub_resolve(enriched=MOCK_TRACKS),
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[]),
         ):
@@ -779,9 +793,7 @@ class TestMbConflictFallback:
         album_dir, mp3 = self._setup_album(config)
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MB_CONFLICTING_TRACKS
-            ),
+            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
             patch(
                 "kamp_daemon.pipeline_impl.write_tags_from_track_metadata"
             ) as mock_write,
@@ -798,9 +810,7 @@ class TestMbConflictFallback:
         album_dir, mp3 = self._setup_album(config)
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MB_CONFLICTING_TRACKS
-            ),
+            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
             patch("kamp_daemon.pipeline_impl.write_tags_from_track_metadata"),
             patch(
                 "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
@@ -828,9 +838,7 @@ class TestMbConflictFallback:
         _make_mp3_with_tags(mp3, artist="MB Artist", album="MB Album")
 
         with (
-            patch.object(
-                KampMusicBrainzTagger, "tag_release", return_value=MB_CONFLICTING_TRACKS
-            ),
+            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
             patch(
                 "kamp_daemon.pipeline_impl.write_tags_from_track_metadata"
             ) as mock_write,

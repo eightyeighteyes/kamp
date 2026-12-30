@@ -2,6 +2,7 @@
 
 Loads only when working under `tests/`. Moved from the root CLAUDE.md so it is not paid for in every session.
 
+- **Stub the MusicBrainz lookup through `tests/mb_stubs.py`, never `tag_release` (KAMP-874).** The pipeline calls `KampMusicBrainzTagger.resolve`; a stub of a method it no longer calls stubs nothing, and an `assert_not_called()` on it passes vacuously. `stub_resolve` replaces the seam (`raises=`, `side_effect=` for a call-time snapshot), `stub_choose` only `tagger.choose_release`. `tests/test_no_stale_mb_stubs.py` scans every test file and allows `tag_release` stubs only in the named Bandcamp (KAMP-523) tests. When a seam moves again, move the stubs and the scan together.
 - **Fake MP3 files:** write `b"\xff\xfb" * 64` then `id3.ID3().save(str(path))` — valid ID3 header without valid MPEG frames.
 - **Fake M4A files:** write `b"\x00" * 32` and patch `mutagen.mp4.MP4` — real MP4 containers aren't needed.
 - **Patching `Path.stat` in Python 3.12:** `patch.object(path_instance, "stat", ...)` fails (C-implemented method). Patch at class level: `patch("pathlib.Path.stat", fn)` where `fn` takes `self` as first arg.

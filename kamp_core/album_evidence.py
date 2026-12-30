@@ -76,11 +76,17 @@ class Reason(StrEnum):
     # user's confirmation (KAMP-839 build report).
     #: A file could not be read: unknown, never empty (KAMP-798).
     UNREADABLE_TRACKS = "unknown_tracks_present"
-    #: Tier 2 (the album search) found a release but ranks nothing, so
-    #: there is no evidence to weigh until KAMP-842 ranks it.
-    UNRANKED_MATCH = "unranked_match"
     #: A field the user edited differs from MusicBrainz's value: kept.
     USER_EDIT_KEPT = "user_edit_kept"
+    # KAMP-874: codes KAMP-862 decides with; nothing produces them yet
+    # (``decide`` ignores the source and the lookup it reads them from).
+    # ``unranked_match`` is retired: since KAMP-861 tier 2 is ranked.
+    #: The release came from tier 2's album-name search alone.
+    ALBUM_SEARCH_ONLY = "album_search_only"
+    #: MusicBrainz could not be reached (retries exhausted).
+    LOOKUP_FAILED = "lookup_failed"
+    #: MusicBrainz refused the request (HTTP 400/401).
+    LOOKUP_REFUSED = "lookup_refused"
 
 
 #: The ticket's seven reasons, in the ticket's order.
@@ -97,7 +103,9 @@ REASONS: tuple[Reason, ...] = (
 #: Codes outside the seven, in report order.
 INTERNAL_REASONS: tuple[Reason, ...] = (
     Reason.UNREADABLE_TRACKS,
-    Reason.UNRANKED_MATCH,
+    Reason.ALBUM_SEARCH_ONLY,
+    Reason.LOOKUP_FAILED,
+    Reason.LOOKUP_REFUSED,
     Reason.USER_EDIT_KEPT,
 )
 
@@ -115,7 +123,10 @@ REASON_TEXT: Mapping[Reason, str] = {
     Reason.MISSING_ARTIST_OR_ALBUM: "Missing artist or album title",
     Reason.INCOMPLETE_TRACKLIST: "Incomplete tracklist",
     Reason.UNREADABLE_TRACKS: "Some files could not be read",
-    Reason.UNRANKED_MATCH: "Matched by album name only",
+    Reason.ALBUM_SEARCH_ONLY: "Matched by album name only",
+    Reason.LOOKUP_FAILED: "MusicBrainz could not be reached",
+    # Working wording, flagged for the user's confirmation (KAMP-874).
+    Reason.LOOKUP_REFUSED: "MusicBrainz refused the request",
     Reason.USER_EDIT_KEPT: "Kept your edits",
 }
 
@@ -375,17 +386,31 @@ class Consistency:
     distinct_years: tuple[str, ...]
 
 
-MatchTier = Literal["ranked", "unranked", "none"]
+MatchTier = Literal["ranked", "none"]
+
+#: ``ReleaseChoice.source``: which lookup path chose (KAMP-861); ``""``
+#: when the caller didn't say.
+MatchSource = Literal["", "recordings", "album_search", "mbid"]
+MATCH_SOURCES: tuple[MatchSource, ...] = ("", "recordings", "album_search", "mbid")
+
+#: How the lookup ended when it found nothing: ``none`` (it ran, or there
+#: was none), ``failed`` (MusicBrainz could not be reached), ``refused``
+#: (a 400/401). Mapping an exception to it is KAMP-862's.
+LookupOutcome = Literal["none", "failed", "refused"]
+LOOKUP_OUTCOMES: tuple[LookupOutcome, ...] = ("none", "failed", "refused")
 
 
 @dataclass(frozen=True)
 class MatchEvidence:
     """What MusicBrainz said, and how the files compare with the best release."""
 
-    #: ``ranked``: KAMP-76 ranked the candidates. ``unranked``: tier 2 (the
-    #: album search) found a release with nothing to rank. ``none``: no
-    #: release found.
+    #: ``ranked``: KAMP-76 ranked the candidates (every lookup path ranks
+    #: since KAMP-861). ``none``: no release found.
     tier: MatchTier
+    #: Carried for KAMP-862; :func:`decide` doesn't read it yet (KAMP-874).
+    source: MatchSource = ""
+    #: Carried for KAMP-862; :func:`decide` doesn't read it yet (KAMP-874).
+    lookup: LookupOutcome = "none"
     candidates: int = 0
     best: CandidateScore | None = None
     runner_up: CandidateScore | None = None
@@ -539,22 +564,29 @@ def _match(
     repaired: Sequence[TrackTags],
     ranking: ReleaseRanking | None,
     release: ReleaseValues | None,
-    unranked: bool,
+    source: MatchSource,
+    lookup: LookupOutcome,
 ) -> MatchEvidence:
+    # Checked at run time too: the harness child passes ReleaseChoice.source,
+    # a plain str, and a typo would otherwise be carried silently.
+    if source not in MATCH_SOURCES:
+        raise ValueError(f"{source!r} is not a lookup source")
+    if lookup not in LOOKUP_OUTCOMES:
+        raise ValueError(f"{lookup!r} is not a lookup outcome")
     if ranking is None:
         if release is not None:
             raise ValueError("release values without a ranking")
-        return MatchEvidence(
-            tier="unranked" if unranked else "none",
-            files=_distinct_copies(tracks),
-        )
-    if unranked:
-        raise ValueError("a ranked match cannot also be unranked")
+        if source:
+            raise ValueError("a lookup source without a ranking")
+        return MatchEvidence(tier="none", lookup=lookup, files=_distinct_copies(tracks))
+    if lookup != "none":
+        raise ValueError("a ranked match cannot also be a failed lookup")
     if release is None or release.mbid != ranking.best.mbid:
         raise ValueError("release values must be the best candidate's")
     duration = ranking.best.components.get("duration")
     return MatchEvidence(
         tier="ranked",
+        source=source,
         candidates=len(ranking.ranked),
         best=ranking.best,
         runner_up=ranking.runner_up,
@@ -605,7 +637,8 @@ def build_album_evidence(
     ranking: ReleaseRanking | None,
     *,
     release: ReleaseValues | None = None,
-    unranked: bool = False,
+    source: MatchSource = "",
+    lookup: LookupOutcome = "none",
     normalization: AlbumNormalization | None = None,
     provenance: Mapping[str, Mapping[str, str]] | None = None,
     pairing: Mapping[str, tuple[int, int]] | None = None,
@@ -616,7 +649,10 @@ def build_album_evidence(
 
     *ranking* is ``tagger.choose_release``'s (None when nothing was ranked);
     *release* is then the best candidate's :func:`release_values`, required.
-    *unranked* marks a tier-2 match with no ranking. *normalization*
+    *source* is the choice's ``ReleaseChoice.source`` and *lookup* how a
+    lookup that found nothing ended (see :data:`LookupOutcome`); both are
+    carried for KAMP-862, and :func:`decide` doesn't read them yet. A
+    source needs a ranking, and a failed lookup has none. *normalization*
     defaults to ``assess_album(tracks, exempt=exempt)``. *provenance* is
     keyed by KAMP-840's tag fields (``release_date``, not ``date``).
     *pairing* defaults to each track's own disc and number (see
@@ -638,7 +674,7 @@ def build_album_evidence(
             sorted({y for y in (year_of(t.date) for t in known) if y})
         ),
     )
-    match = _match(ordered, repaired, ranking, release, unranked)
+    match = _match(ordered, repaired, ranking, release, source, lookup)
     return AlbumEvidence(
         tracks=ordered,
         completeness=_completeness(known, len(ordered) - len(known)),
@@ -858,8 +894,6 @@ def decide(evidence: AlbumEvidence) -> AlbumDecision:
         holds.add(Reason.UNREADABLE_TRACKS)
     if match.tier == "none":
         holds.add(Reason.NO_MATCH_FOUND)
-    elif match.tier == "unranked":
-        holds.add(Reason.UNRANKED_MATCH)
     else:
         confidence = match_confidence(match)
         if confidence == "reject":

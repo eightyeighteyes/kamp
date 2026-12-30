@@ -77,11 +77,13 @@ def test_every_expected_reason_is_a_real_code_in_order() -> None:
         "not measured: no candidate path",
     }
     # Every one of the seven, and every internal code, has a control, except
-    # unranked_match: since KAMP-861 no pipeline path produces an unranked
-    # choice (tier 2 is ranked), so no album can reach it. Its unit tests in
-    # test_album_evidence.py keep it covered until KAMP-862 removes it.
+    # KAMP-874's three lookup codes: decide() produces none of them until
+    # KAMP-862 decides with the source and the lookup outcome, which must
+    # then add a control for each (and drop this exclusion).
+    kamp_862 = {"album_search_only", "lookup_failed", "lookup_refused"}
     seen = {r for s in ev.EVIDENCE_CONTROLS for r in s.reasons}
-    assert seen == {r.value for r in ae.Reason} - {"unranked_match"}
+    assert seen == {r.value for r in ae.Reason} - kamp_862
+    assert kamp_862 <= {r.value for r in ae.Reason}
 
 
 def test_the_control_albums_carry_their_damage(tmp_path: Path) -> None:
@@ -470,7 +472,7 @@ def test_an_always_the_same_decision_cannot_pass(always: str) -> None:
         ("E13-", {"mb_calls": ["get_release_by_id"] * 2}, "2 release lookups"),
         ("E16-", {"mb_calls": ["get_release_by_id"]}, "1 release lookups"),
         ("E16-", {"http_codes": []}, "http_codes []"),
-        ("E13-", {"tier": "unranked"}, "tier 'unranked'"),
+        ("E13-", {"tier": "none"}, "tier 'none'"),
     ],
 )
 def test_a_tier_two_control_fails_on_its_cost_or_tier(
@@ -560,15 +562,15 @@ def test_the_summary_counts_outcomes_reasons_and_what_was_not_measured() -> None
         ),
         ev.EvidenceAlbum("f", _record("exempt")),
         ev.EvidenceAlbum(
-            "g", _record("hold", reasons=("unranked_match",), tier="unranked")
+            "g", _record("hold", reasons=("no_match_found",), tier="none")
         ),
     ]
     s = ev.evidence_summary(albums)
     assert (s["albums"], s["measured"], s["exempt"]) == (7, 4, 1)
     assert s["outcomes"] == {"auto_fix": 2, "fix_and_flag": 0, "hold": 2}
     assert s["not_measured"] == {"cache miss": 1, "no candidate path": 1}
-    assert s["unranked"] == 1
-    assert s["reasons"] == {"incomplete_tracklist": 1, "unranked_match": 1}
+    assert "unranked" not in s  # KAMP-874: no path produces the tier
+    assert s["reasons"] == {"incomplete_tracklist": 1, "no_match_found": 1}
     assert s["reference_agreement"]["auto_fix"] == {"agree": 1, "disagree": 1}
     assert s["reference_agreement"]["hold"] == {"no_reference": 2}
     assert s["old_gate_vs_outcome"]["skipped-already-tagged"] == {

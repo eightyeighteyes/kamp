@@ -22,8 +22,9 @@ Two passes, each behind its own MusicBrainz cache:
    through the same cache, for agreement per outcome.
 
 **Not measured is not hold.** An offline cache miss answers HTTP 400 and
-the product turns it into a ``TaggingError``, which looks exactly like "no
-match found". The child records every HTTP status a MusicBrainz call failed
+the product turns it into a ``LookupRefusedError`` (a ``TaggingError``;
+KAMP-874 typed the lookup errors), which the pipeline quarantines exactly
+like "no match found". The child records every HTTP status a MusicBrainz call failed
 with, and :func:`classify` reports an album with a 400 as ``not measured:
 cache miss`` (a 5xx as ``not measured: upstream failure``). An album whose
 files all carry a release MBID is never looked up (``is_tagged``), so it is
@@ -231,7 +232,8 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
     # KAMP-861: tier 2 is ranked as one candidate. Titles differ from the
     # release's ("Unlisted N" vs "Song N") but everything else agrees, so
     # the evidence is about 0.958 (TIER_TWO_EVIDENCE), "confident": auto-fix.
-    # Before KAMP-861 this was hold ("unranked_match", tier "unranked").
+    # Before KAMP-861 this was hold ("unranked_match", tier "unranked"; both
+    # retired in KAMP-874).
     EvidenceControl("E13-album-search-only", 13, "Evidence Album Search", "auto_fix"),
     EvidenceControl(
         "E14-withheld", 14, "Evidence Withheld Lookups", "not measured: cache miss"
@@ -784,7 +786,6 @@ def evidence_summary(albums: Sequence[EvidenceAlbum]) -> dict[str, Any]:
         "exempt": statuses.count("exempt"),
         "errors": statuses.count("error: evidence"),
         "outcomes": {o: statuses.count(o) for o in OUTCOMES},
-        "unranked": sum(1 for a in measured if a.tier == "unranked"),
         "reasons": _sorted_counts(r for a in measured for r in _reasons(a.record)),
         "reasons_by_outcome": {
             o: _sorted_counts(r for a in by_outcome[o] for r in _reasons(a.record))
@@ -826,7 +827,7 @@ def evidence_markdown(summary: Mapping[str, Any], controls: Sequence[Outcome]) -
         "|---|---|",
     ]
     lines += [f"| {o} | {n} |" for o, n in summary["outcomes"].items()]
-    lines += [f"| (unranked, held) | {summary['unranked']} |", ""]
+    lines += [""]
     lines += ["| reason | albums |", "|---|---|"]
     lines += [f"| {r} | {n} |" for r, n in summary["reasons"].items()]
     lines += [

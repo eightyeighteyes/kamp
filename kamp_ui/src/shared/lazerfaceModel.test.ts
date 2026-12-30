@@ -217,6 +217,14 @@ test('cycleSample blends neighbours in between', () => {
   assert.ok(Math.abs(mid.r - 0.5) < 1e-9 && Math.abs(mid.g - 0.5) < 1e-9 && mid.b === 0)
 })
 
+test('cycleSample eases between slots with smoothstep, as the shader does', () => {
+  // A quarter of the way from red to green: smoothstep(0.25) = 0.15625, where a
+  // linear blend would give 0.25. The colour lingers near each slot.
+  const q = cycleSample(FIVE, 0.25)
+  assert.ok(Math.abs(q.g - 0.15625) < 1e-9, `g=${q.g}`)
+  assert.ok(Math.abs(q.r - 0.84375) < 1e-9, `r=${q.r}`)
+})
+
 test('cycleSample wraps from the last slot back to the first', () => {
   const nearEnd = cycleSample(FIVE, 4.5) // black to red
   assert.ok(Math.abs(nearEnd.r - 0.5) < 1e-9 && nearEnd.g === 0)

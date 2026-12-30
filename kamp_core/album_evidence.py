@@ -3,8 +3,8 @@
 Pure: no file, network, DB or clock, and none of musicbrainzngs, mutagen or
 sqlite3 (a fresh-interpreter test checks it). The caller reads the files,
 asks MusicBrainz and reads provenance; this module only weighs what they
-found. Nothing here is wired into the import pipeline or Re-check yet
-(KAMP-842).
+found. The import pipeline decides with it since KAMP-862; Re-check does
+not yet (KAMP-842).
 
 :func:`build_album_evidence` gathers four kinds of evidence about one
 album:
@@ -78,9 +78,9 @@ class Reason(StrEnum):
     UNREADABLE_TRACKS = "unknown_tracks_present"
     #: A field the user edited differs from MusicBrainz's value: kept.
     USER_EDIT_KEPT = "user_edit_kept"
-    # KAMP-874: codes KAMP-862 decides with; nothing produces them yet
-    # (``decide`` ignores the source and the lookup it reads them from).
-    # ``unranked_match`` is retired: since KAMP-861 tier 2 is ranked.
+    # KAMP-874's codes, decided with since KAMP-862 (from the match's
+    # source and how the lookup ended). ``unranked_match`` is retired:
+    # since KAMP-861 tier 2 is ranked (see RETIRED_REASONS).
     #: The release came from tier 2's album-name search alone.
     ALBUM_SEARCH_ONLY = "album_search_only"
     #: MusicBrainz could not be reached (retries exhausted).
@@ -111,6 +111,29 @@ INTERNAL_REASONS: tuple[Reason, ...] = (
 
 #: The order a decision lists its reasons in.
 REASON_ORDER: tuple[Reason, ...] = REASONS + INTERNAL_REASONS
+
+#: Codes no longer produced, and what a stored one reads as (KAMP-862).
+#: The retirement rule: KAMP-841 stores codes in review rows that outlive
+#: any release, so a code is never deleted outright. Retiring one moves it
+#: here, mapped to the current code that means the same thing, and
+#: :meth:`AlbumDecision.from_json` reads it as that. A retired code is
+#: never reused for another meaning.
+RETIRED_REASONS: Mapping[str, Reason] = {
+    # KAMP-861 ranked tier 2, whose single album-search candidate this was.
+    "unranked_match": Reason.ALBUM_SEARCH_ONLY,
+}
+
+#: Every code a stored decision may carry: today's and the retired ones.
+HISTORICAL_REASON_CODES: frozenset[str] = frozenset(
+    {r.value for r in Reason} | set(RETIRED_REASONS)
+)
+
+
+def reason_from_code(code: str) -> Reason:
+    """The reason a stored *code* means (a retired one reads as its successor)."""
+    retired = RETIRED_REASONS.get(code)
+    return retired if retired is not None else Reason(code)
+
 
 #: The words a user sees for each code. The seven are the ticket's; the
 #: internal three are drafts (unreadable reuses Re-check's wording).
@@ -407,9 +430,9 @@ class MatchEvidence:
     #: ``ranked``: KAMP-76 ranked the candidates (every lookup path ranks
     #: since KAMP-861). ``none``: no release found.
     tier: MatchTier
-    #: Carried for KAMP-862; :func:`decide` doesn't read it yet (KAMP-874).
+    #: Which lookup chose; ``album_search`` is flagged (KAMP-862).
     source: MatchSource = ""
-    #: Carried for KAMP-862; :func:`decide` doesn't read it yet (KAMP-874).
+    #: How a lookup that found nothing ended: the hold's reason (KAMP-862).
     lookup: LookupOutcome = "none"
     candidates: int = 0
     best: CandidateScore | None = None
@@ -651,7 +674,7 @@ def build_album_evidence(
     *release* is then the best candidate's :func:`release_values`, required.
     *source* is the choice's ``ReleaseChoice.source`` and *lookup* how a
     lookup that found nothing ended (see :data:`LookupOutcome`); both are
-    carried for KAMP-862, and :func:`decide` doesn't read them yet. A
+    read by :func:`decide` since KAMP-862. A
     source needs a ranking, and a failed lookup has none. *normalization*
     defaults to ``assess_album(tracks, exempt=exempt)``. *provenance* is
     keyed by KAMP-840's tag fields (``release_date``, not ``date``).
@@ -797,9 +820,11 @@ class AlbumDecision:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> AlbumDecision:
+        # A retired code reads as its successor (RETIRED_REASONS), in the
+        # stored order; a successor stored beside it is not repeated.
         return cls(
             outcome=data["outcome"],
-            reasons=tuple(Reason(r) for r in data["reasons"]),
+            reasons=tuple(dict.fromkeys(reason_from_code(r) for r in data["reasons"])),
             mb_values={(rel, name): v for rel, name, v in data["mb_values"]},
             local_patches=tuple(TagPatch(**p) for p in data["local_patches"]),
             kept_user_fields=frozenset(
@@ -844,6 +869,25 @@ def _track_values(release: ReleaseValues, track: ReleaseTrack) -> dict[str, MbVa
     return {k: v for k, v in values.items() if v != "" and k in MB_OVERWRITE}
 
 
+def _release_level_values(release: ReleaseValues) -> dict[str, MbValue]:
+    """What MusicBrainz writes on a track it can't place on the release.
+
+    The album-level values only, as the live writer always gave an
+    unmatched track (``_apply_release``): never a title, credit, recording
+    id, number or total, which would be another track's.
+    """
+    values: dict[str, MbValue] = {
+        "album": release.title,
+        "album_artist": release.album_artist,
+        "date": release.date,
+        "original_date": release.original_date,
+        "label": release.label,
+        "release_mbid": release.mbid,
+        "release_group_mbid": release.release_group_mbid,
+    }
+    return {k: v for k, v in values.items() if v != "" and k in MB_OVERWRITE}
+
+
 def _same(name: str, current: Any, mb: MbValue) -> bool:
     if isinstance(mb, str):
         return normalize_text(str(current or "")) == normalize_text(mb)
@@ -860,12 +904,16 @@ def _mb_values(
     by_path = {t.rel_path: t for t in evidence.tracks if t.read_ok}
     out: dict[FieldKey, MbValue] = {}
     kept: set[FieldKey] = set()
-    for rel, (disc, position) in sorted(evidence.pairing.items()):
-        track = release.track_at(disc, position)
-        current = by_path.get(rel)
-        if track is None or current is None:
-            continue
-        for name, value in _track_values(release, track).items():
+    for rel, current in sorted(by_path.items()):
+        place = evidence.pairing.get(rel)
+        track = release.track_at(*place) if place is not None else None
+        # KAMP-862: an unpaired track still gets the release-level values.
+        proposed = (
+            _track_values(release, track)
+            if track is not None
+            else _release_level_values(release)
+        )
+        for name, value in proposed.items():
             # TrackTags has no label, so a user label is never known equal.
             now = getattr(current, name, None)
             if _user_owned(evidence, rel, name):
@@ -876,6 +924,27 @@ def _mb_values(
     return out, kept
 
 
+#: How a lookup that found nothing ended -> the hold's reason (KAMP-862).
+_LOOKUP_REASON: Mapping[LookupOutcome, Reason] = {
+    "none": Reason.NO_MATCH_FOUND,
+    "failed": Reason.LOOKUP_FAILED,
+    "refused": Reason.LOOKUP_REFUSED,
+}
+
+
+def writable_local_patches(evidence: AlbumEvidence) -> tuple[TagPatch, ...]:
+    """The normaliser's import patches minus every field the user edited.
+
+    What the import's local repair may write (KAMP-862), and exactly the
+    ``local_patches`` :func:`decide` returns.
+    """
+    return tuple(
+        p
+        for p in evidence.local_patches
+        if not _user_owned(evidence, p.rel_path, p.field)
+    )
+
+
 def decide(evidence: AlbumEvidence) -> AlbumDecision:
     """Auto-fix, fix and flag, or hold one album.
 
@@ -884,6 +953,13 @@ def decide(evidence: AlbumEvidence) -> AlbumDecision:
     makes it fix-and-flag, else it is auto-fix. A hold carries no
     MusicBrainz value. A field the user edited (KAMP-840) is written by
     neither MusicBrainz nor the normaliser.
+
+    KAMP-862: a lookup that found nothing holds with how it ended
+    (``no_match_found``, ``lookup_failed`` or ``lookup_refused``). A match
+    from the album-name search alone is flagged ``album_search_only``; a
+    match on the files' own release MBID claim is not flagged for its
+    source (a tagged EP of three tracks or fewer is still weak, because no
+    lengths were compared).
     """
     if evidence.exempt:
         return AlbumDecision(outcome="exempt", exempt=evidence.exempt)
@@ -893,8 +969,10 @@ def decide(evidence: AlbumEvidence) -> AlbumDecision:
     if evidence.completeness.unknown_tracks:
         holds.add(Reason.UNREADABLE_TRACKS)
     if match.tier == "none":
-        holds.add(Reason.NO_MATCH_FOUND)
+        holds.add(_LOOKUP_REASON[match.lookup])
     else:
+        if match.source == "album_search":
+            flags.add(Reason.ALBUM_SEARCH_ONLY)
         confidence = match_confidence(match)
         if confidence == "reject":
             holds.add(Reason.LOW_CONFIDENCE_MATCH)
@@ -908,13 +986,10 @@ def decide(evidence: AlbumEvidence) -> AlbumDecision:
         if match.close_runner_up:
             flags.add(Reason.SEVERAL_CLOSE_MATCHES)
 
-    kept: set[FieldKey] = set()
-    local: list[TagPatch] = []
-    for patch in evidence.local_patches:
-        if _user_owned(evidence, patch.rel_path, patch.field):
-            kept.add((patch.rel_path, patch.field))
-        else:
-            local.append(patch)
+    local = list(writable_local_patches(evidence))
+    kept: set[FieldKey] = {
+        (p.rel_path, p.field) for p in evidence.local_patches if p not in local
+    }
     rules = {p.rule for p in local}
     known = [t for t in evidence.tracks if t.read_ok]
     repaired = apply_patches(known, local)

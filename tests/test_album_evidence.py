@@ -633,6 +633,36 @@ def _cases() -> dict[str, tuple[ae.AlbumEvidence, str, tuple[ae.Reason, ...]]]:
             (R.LOW_CONFIDENCE_MATCH,),
         ),
         "no match": (_evidence(_album()), "hold", (R.NO_MATCH_FOUND,)),
+        # KAMP-862: how the lookup ended replaces "no match" on a hold.
+        "musicbrainz unreachable": (
+            _evidence(_album(), lookup="failed"),
+            "hold",
+            (R.LOOKUP_FAILED,),
+        ),
+        "musicbrainz refused": (
+            _evidence(_album(), lookup="refused"),
+            "hold",
+            (R.LOOKUP_REFUSED,),
+        ),
+        # A confident album-name match is written, and flagged.
+        "album search only": (
+            _evidence(_album(), _raw(1), source="album_search"),
+            "fix_and_flag",
+            (R.ALBUM_SEARCH_ONLY,),
+        ),
+        # The files' own release MBID claim is not flagged.
+        "claimed by mbid": (
+            _evidence(_album(), _raw(1), source="mbid"),
+            "auto_fix",
+            (),
+        ),
+        # A tagged EP of three tracks or fewer is still weak (no lengths
+        # compared), whatever the source.
+        "a claimed three-track EP": (
+            _evidence(_numbered(3, duration=100), _release_of(3), source="mbid"),
+            "fix_and_flag",
+            (R.LOW_CONFIDENCE_MATCH,),
+        ),
         "an unreadable file": (
             _evidence(unread, _raw(1)),
             "hold",
@@ -684,29 +714,39 @@ def test_the_table_covers_every_outcome_and_reason() -> None:
     outcomes = {o for _, o, _ in CASES.values()}
     assert outcomes == {"auto_fix", "fix_and_flag", "hold"}
     seen = {r for _, _, rs in CASES.values() for r in rs}
-    # Missing artist or album has its own tests below (MB must fill it). The
-    # KAMP-874 codes have no producer until KAMP-862 decides with them.
-    assert set(ae.Reason) - {R.MISSING_ARTIST_OR_ALBUM} - KAMP_862_REASONS <= seen
-    assert not seen & KAMP_862_REASONS
-
-
-#: Codes KAMP-874 added for KAMP-862; ``decide`` produces none of them yet.
-KAMP_862_REASONS = {R.ALBUM_SEARCH_ONLY, R.LOOKUP_FAILED, R.LOOKUP_REFUSED}
+    # Missing artist or album has its own tests below (MB must fill it).
+    assert set(ae.Reason) - {R.MISSING_ARTIST_OR_ALBUM} <= seen
 
 
 @pytest.mark.parametrize("name", sorted(CASES))
-def test_decide_ignores_the_source_and_the_lookup(name: str) -> None:
-    # KAMP-874: carried for KAMP-862, read by nothing yet. Every fixture
-    # decides exactly as before under every source (or lookup outcome).
+def test_only_an_album_search_source_changes_a_ranked_decision(name: str) -> None:
+    # KAMP-862: "recordings" and "mbid" decide exactly as an unnamed source;
+    # "album_search" adds its flag and nothing else.
     evidence, _, _ = CASES[name]
-    want = ae.decide(evidence)
-    if evidence.match.tier == "ranked":
-        variants = [{"source": s} for s in ae.MATCH_SOURCES]
-    else:
-        variants = [{"lookup": lk} for lk in ae.LOOKUP_OUTCOMES]
-    for change in variants:
-        varied = replace(evidence, match=replace(evidence.match, **change))
-        assert ae.decide(varied) == want, change
+    if evidence.match.tier != "ranked":
+        return
+    plain = ae.decide(replace(evidence, match=replace(evidence.match, source="")))
+    for source in ("recordings", "mbid"):
+        varied = replace(evidence, match=replace(evidence.match, source=source))
+        assert ae.decide(varied) == plain, source
+    searched = ae.decide(
+        replace(evidence, match=replace(evidence.match, source="album_search"))
+    )
+    assert set(searched.reasons) == set(plain.reasons) | {R.ALBUM_SEARCH_ONLY}
+    assert searched.outcome == ("hold" if plain.outcome == "hold" else "fix_and_flag")
+    assert searched.mb_values == plain.mb_values
+
+
+def test_the_lookup_outcome_names_the_hold_reason() -> None:
+    reasons = {
+        lookup: ae.decide(_evidence(_album(), lookup=lookup)).reasons
+        for lookup in ae.LOOKUP_OUTCOMES
+    }
+    assert reasons == {
+        "none": (R.NO_MATCH_FOUND,),
+        "failed": (R.LOOKUP_FAILED,),
+        "refused": (R.LOOKUP_REFUSED,),
+    }
 
 
 def test_a_missing_album_tag_is_flagged() -> None:
@@ -834,6 +874,54 @@ def test_a_decision_round_trips_through_json() -> None:
     assert data["reasons"] == ["year_conflict", "several_close_matches"]
     assert json.loads(json.dumps(data)) == data
     assert ae.AlbumDecision.from_json(data) == decision
+
+
+@pytest.mark.parametrize("code", sorted(ae.HISTORICAL_REASON_CODES))
+def test_every_code_ever_stored_still_reads(code: str) -> None:
+    # KAMP-862: a stored decision outlives its code. A retired code reads as
+    # its replacement; a current one reads as itself.
+    data = ae.AlbumDecision(outcome="fix_and_flag", reasons=(R.YEAR_CONFLICT,))
+    stored = {**data.to_json(), "reasons": [code]}
+    read = ae.AlbumDecision.from_json(stored)
+    want = ae.RETIRED_REASONS.get(code) or ae.Reason(code)
+    assert read.reasons == (want,)
+
+
+def test_unranked_match_reads_as_album_search_only() -> None:
+    assert ae.RETIRED_REASONS == {"unranked_match": R.ALBUM_SEARCH_ONLY}
+    assert ae.HISTORICAL_REASON_CODES >= {r.value for r in ae.Reason}
+    assert "unranked_match" in ae.HISTORICAL_REASON_CODES
+    # A retired code is never a current one.
+    assert not set(ae.RETIRED_REASONS) & {r.value for r in ae.Reason}
+
+
+def test_an_unpaired_track_still_gets_the_release_level_values() -> None:
+    # KAMP-862: written = decided. A track the release can't place keeps its
+    # own title, artist and numbers, but takes the release's album-level
+    # values, as the live writer always gave it.
+    tracks = _album()
+    tracks[4] = replace(tracks[4], track_number=9, title="Bonus Thing")
+    decision = ae.decide(_evidence(tracks, _raw(1)))
+    rel = tracks[4].rel_path
+    names = {f for r, f in decision.mb_fields if r == rel}
+    assert names >= {"album", "album_artist", "release_mbid", "release_group_mbid"}
+    assert not names & {"title", "artist", "recording_mbid", "track_number"}
+    assert not names & {"track_total", "disc_number"}
+
+
+def test_writable_local_patches_drop_the_user_s_fields() -> None:
+    tracks = _album()
+    tracks[2] = replace(tracks[2], album="Weighing Scale")
+    rel = tracks[2].rel_path
+    free = ae.writable_local_patches(_evidence(tracks))
+    assert (rel, "album") in {(p.rel_path, p.field) for p in free}
+    owned = ae.writable_local_patches(
+        _evidence(tracks, provenance={rel: {"album": "user"}})
+    )
+    assert (rel, "album") not in {(p.rel_path, p.field) for p in owned}
+    # decide uses the same filter.
+    decided = ae.decide(_evidence(tracks, provenance={rel: {"album": "user"}}))
+    assert decided.local_patches == owned
 
 
 # ------------------------------------------------------------ properties

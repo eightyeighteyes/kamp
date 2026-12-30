@@ -15,7 +15,10 @@ test('every point stays inside a strip, clear of the art in the middle', () => {
   for (let i = 0; i <= 20; i++) {
     for (const side of [0.1, 0.9]) {
       const x = stripX(side, i / 20)
-      assert.ok(ART_SIDE_STRIPS.some(([lo, hi]) => x >= lo && x <= hi), `x=${x}`)
+      assert.ok(
+        ART_SIDE_STRIPS.some(([lo, hi]) => x >= lo && x <= hi),
+        `x=${x}`
+      )
       assert.ok(x < 0.3 || x > 0.7, `x=${x} is not behind the art`)
     }
   }

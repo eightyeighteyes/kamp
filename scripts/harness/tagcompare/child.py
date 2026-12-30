@@ -49,7 +49,6 @@ from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
-from urllib.parse import urlsplit
 
 #: Same status the harness guard uses for "refused to start" (sitecustomize).
 FATAL_EXIT = 70
@@ -314,25 +313,15 @@ def item_user_agent(index: int) -> tuple[str, str, str]:
 
 
 def count_refused_requests() -> Counter[str]:
-    """Count, per host, the ``requests`` calls the harness guard refuses.
+    """Count, per host, the ``requests`` calls to a real host.
 
     Installed after the self-test, so only the pipeline's own requests
-    count: the Cover Art Archive, which the guard refuses in this child.
+    count: the Cover Art Archive. KAMP-874: netguard's one request writer,
+    in memory. It counts every attempt to a host that is neither loopback
+    nor TEST-NET, before it is sent; in this child the guard refuses every
+    such attempt, so the count is the refusals it used to count.
     """
-    import requests
-
-    counts: Counter[str] = Counter()
-    guarded = requests.Session.request
-
-    def request(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
-        try:
-            return guarded(self, method, url, *args, **kwargs)
-        except requests.ConnectionError as exc:
-            if "harness blocked" in str(exc):
-                counts[urlsplit(str(url)).hostname or ""] += 1
-            raise
-
-    setattr(requests.Session, "request", request)
+    counts: Counter[str] = _netguard.record_requests(None)
     return counts
 
 

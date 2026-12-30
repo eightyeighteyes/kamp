@@ -42,7 +42,16 @@ from .process import HarnessTeardownError, ProcessTree, pid_alive
 Seed = Union[Literal["empty", "production"], Path, SyntheticLibrary]
 
 #: Guards sitecustomize must report before the daemon is trusted.
-_REQUIRED_GUARDS = {"state_dir", "keychain", "keyring", "network", "playback"}
+#: ``requests_record`` (KAMP-874): every daemon-side request to a real host
+#: leaves a ``markers/requests.<pid>`` record.
+_REQUIRED_GUARDS = {
+    "state_dir",
+    "keychain",
+    "keyring",
+    "network",
+    "playback",
+    "requests_record",
+}
 
 
 class DaemonStartError(RuntimeError):

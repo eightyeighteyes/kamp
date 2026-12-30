@@ -311,6 +311,28 @@ def _install_musicbrainz_hooks() -> None:
         _netguard.record_connects(int(host.rsplit(":", 1)[1]), Path(directory))
 
 
+#: Test-only: skip the requests hook, so the hook's negative control can
+#: show a daemon-side request leaves no record without it. The marker then
+#: lacks ``requests_record``, and IsolatedDaemon refuses such a daemon.
+NO_REQUESTS_HOOK_ENV = "KAMP_HARNESS_NO_REQUESTS_HOOK"
+
+
+def _install_requests_hook() -> bool:
+    """Record every ``requests`` call to a real host (KAMP-874), once
+    ``requests`` is imported. Returns whether the hook is installed."""
+    if os.environ.get(NO_REQUESTS_HOOK_ENV) == "1":
+        return False
+    directory = os.environ.get("KAMP_HARNESS_MARKER_DIR")
+    if not directory:
+        return False  # _write_marker refuses the process anyway
+
+    def patch(_module: ModuleType) -> None:
+        _netguard.record_requests(Path(directory))
+
+    sys.meta_path.insert(0, _ImportHook("requests", patch))
+    return True
+
+
 def _write_marker(guards: list[str]) -> None:
     """Prove to the harness parent that this process is guarded.
 
@@ -344,6 +366,9 @@ def activate() -> None:
         guards = ["state_dir", "keychain", "keyring", "network", "playback"]
         if _mb_host():
             guards.append("musicbrainz_host")
+        guards.append(
+            "requests_record" if _install_requests_hook() else "no_requests_hook"
+        )
         _write_marker(guards)
     except BaseException as exc:  # noqa: BLE001 - fail closed on anything
         _fatal(f"guard failed to install: {type(exc).__name__}: {exc}")

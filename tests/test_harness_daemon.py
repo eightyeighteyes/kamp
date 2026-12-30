@@ -145,6 +145,20 @@ def test_daemon_without_the_guard_is_refused(tmp_path: Path) -> None:
     assert d.port is not None and not port_in_use(d.port)  # torn down
 
 
+class NoRequestsHookDaemon(FakeDaemon):
+    def _child_env(self, env: dict[str, str]) -> dict[str, str]:
+        return dict(env, KAMP_HARNESS_NO_REQUESTS_HOOK="1")
+
+
+def test_daemon_without_the_requests_record_is_refused(tmp_path: Path) -> None:
+    # KAMP-874: a daemon whose requests to real hosts would leave no record
+    # (the test-only switch) is not one a harness may count against.
+    d = NoRequestsHookDaemon(tmp_path / "run")
+    with pytest.raises(GuardNotLoaded, match="requests_record"):
+        d.start()
+    assert d.port is not None and not port_in_use(d.port)
+
+
 def test_foreign_daemon_answering_401_is_refused(tmp_path: Path) -> None:
     d = FakeDaemon(tmp_path / "run", mode="foreign")
     with pytest.raises(HarnessNotOwner):

@@ -31,6 +31,12 @@ Except (KAMP-861): each tier-2 lookup answered 404 allows one more lookup,
 attempt and call, because tier 2 now skips a search result whose lookup
 404s instead of quarantining the album.
 
+KAMP-866 added ``artist-credits`` to every release lookup, which changes
+each lookup's key but not which releases are looked up. The CLI's
+``--ignore-lookup-query inc`` compares lookup keys without ``inc``, and
+then :func:`includes_problems` checks that every lookup carries the
+include, so ignoring ``inc`` cannot hide one that was dropped.
+
 Nothing here is in ``summary.*``: request counts differ between trees by
 design, so they would break the byte-identical report comparison. They go
 to ``report/requests/`` instead, compared by the rule above.
@@ -47,7 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from .mbcache import CacheRequest, cache_key
 
@@ -308,10 +314,35 @@ def vote_profile(
 # ------------------------------------------------------------ baseline rule
 
 
+def _lookup_identity(key: str, ignore_query: frozenset[str]) -> str:
+    """*key* without the query parameters named in *ignore_query*."""
+    if not ignore_query:
+        return key
+    parts = urlsplit(key)
+    kept = [(k, v) for k, v in parse_qsl(parts.query) if k not in ignore_query]
+    return parts.path + (f"?{urlencode(kept)}" if kept else "")
+
+
 def compare_with_baseline(
-    base: Mapping[str, AlbumRequests], new: Mapping[str, AlbumRequests]
+    base: Mapping[str, AlbumRequests],
+    new: Mapping[str, AlbumRequests],
+    *,
+    ignore_query: Iterable[str] = (),
 ) -> list[str]:
-    """Problems with *new* against *base* (empty: the rule holds)."""
+    """Problems with *new* against *base* (empty: the rule holds).
+
+    *ignore_query* (KAMP-866): release-lookup query parameters left out
+    when comparing the tier-1 sequence and tier 2's first lookup, for a
+    change that only adds an include. Lookups are still counted one by
+    one, so a duplicate, a missing or a different MBID is still a problem;
+    :func:`includes_problems` checks the includes themselves. Recording
+    searches, attempts and calls keep their exact rules.
+    """
+    ignored = frozenset(ignore_query)
+
+    def lookups(a: AlbumRequests, tier: int) -> list[str]:
+        return [_lookup_identity(k, ignored) for k in a.lookups(tier)]
+
     problems: list[str] = []
     for album in sorted(set(base) | set(new)):
         b = base.get(album, AlbumRequests(album))
@@ -331,17 +362,40 @@ def compare_with_baseline(
             )
         if n.recording_searches() != b.recording_searches():
             problems.append(f"{album}: recording searches changed{note}")
-        if n.lookups(1) != b.lookups(1):
+        if lookups(n, 1) != lookups(b, 1):
             problems.append(
                 f"{album}: tier-1 release lookups changed"
                 f" ({len(b.lookups(1))} -> {len(n.lookups(1))}){note}"
             )
-        b2, n2 = b.lookups(2), n.lookups(2)
+        b2, n2 = lookups(b, 2), lookups(n, 2)
         if n2[:1] != b2[:1] or len(n2) > len(b2) + allowed:
             problems.append(
                 f"{album}: tier-2 lookups not a prefix-preserving cut"
                 f" ({len(b2)} -> {len(n2)}){note}"
             )
+    return problems
+
+
+#: The include every product release lookup must carry since KAMP-866.
+REQUIRED_INCLUDE = "artist-credits"
+
+
+def includes_problems(
+    albums: Mapping[str, AlbumRequests], want: str = REQUIRED_INCLUDE
+) -> list[str]:
+    """Product release lookups whose ``inc`` lacks *want* (KAMP-866).
+
+    The baseline comparison may ignore ``inc``; this is what makes sure
+    ignoring it hides no dropped include.
+    """
+    problems: list[str] = []
+    for album in sorted(albums):
+        for r in albums[album].calls:
+            if r.kind != "release_lookup":
+                continue
+            inc = dict(parse_qsl(urlsplit(r.key).query)).get("inc", "")
+            if want not in inc.replace("+", " ").split():
+                problems.append(f"{album}: release lookup without {want}: {r.key}")
     return problems
 
 

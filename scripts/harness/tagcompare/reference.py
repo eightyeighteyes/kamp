@@ -87,7 +87,9 @@ class CatalogueSource:
         return releases
 
     def lookup(self, mbid: str) -> dict[str, Any] | None:
-        body = self.catalogue.release_xml(mbid)
+        # The same includes as a real lookup, so the body carries track
+        # credits exactly as MusicBrainzSource's would (KAMP-866).
+        body = self.catalogue.release_xml(mbid, inc=LOOKUP_INCLUDES)
         if body is None:
             return None
         release: dict[str, Any] = mbxml.parse_message(body)["release"]

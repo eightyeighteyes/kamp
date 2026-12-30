@@ -86,11 +86,19 @@ class Catalogue:
 
     # ------------------------------------------------------------ rendering
 
-    def release_xml(self, mbid: str) -> bytes | None:
+    def release_xml(self, mbid: str, inc: Iterable[str] = ()) -> bytes | None:
+        """A release lookup's body for the ``inc`` values asked for.
+
+        KAMP-866: with ``artist-credits``, MusicBrainz credits every track
+        (its own credit, else the release's); without it, none. A stand-in
+        that sent only the catalogue's own track credits would serve a
+        shape MusicBrainz never sends.
+        """
         rel = self.releases.get(mbid)
         if rel is None or mbid in self.ghosts:
             return None
-        return _doc(_release(rel, full=True, score=None))
+        credits = "artist-credits" in set(inc)
+        return _doc(_release(rel, full=True, score=None, track_credits=credits))
 
     def _release_hits(self, query: str) -> list[tuple[int, str]]:
         """``(score, mbid)`` for a ``release:(..) artist:(..)`` query.
@@ -116,7 +124,10 @@ class Catalogue:
 
     def search_releases_xml(self, query: str) -> bytes:
         hits = self._release_hits(query)
-        body = "".join(_release(self.releases[m], full=False, score=s) for s, m in hits)
+        body = "".join(
+            _release(self.releases[m], full=False, score=s, track_credits=False)
+            for s, m in hits
+        )
         return _doc(
             f'<release-list count="{len(hits)}" offset="0">{body}</release-list>'
         )
@@ -223,7 +234,8 @@ def _release_obj(rel: Mapping[str, Any], *, full: bool) -> dict[str, Any]:
         }
         if full:
             medium["tracks"] = [
-                _track_obj(t, i, credit) for i, t in enumerate(tracks, start=1)
+                _track_obj(t, i, rel["artist_credit"])
+                for i, t in enumerate(tracks, start=1)
             ]
         media.append(medium)
     country = rel.get("country", "")
@@ -272,12 +284,19 @@ def _release_obj(rel: Mapping[str, Any], *, full: bool) -> dict[str, Any]:
     }
 
 
+def _track_credit(
+    t: Mapping[str, Any], release_credit: list[Mapping[str, str]]
+) -> list[Mapping[str, str]]:
+    """A track's credit as MusicBrainz serves it: its own, else the
+    release's (KAMP-866). One rule for the JSON and the XML shapes."""
+    own: list[Mapping[str, str]] = t.get("artist_credit") or []
+    return own or release_credit
+
+
 def _track_obj(
-    t: Mapping[str, Any], position: int, release_credit: list[dict[str, Any]]
+    t: Mapping[str, Any], position: int, release_credit: list[Mapping[str, str]]
 ) -> dict[str, Any]:
-    credit = (
-        _credit_obj(t["artist_credit"]) if t.get("artist_credit") else release_credit
-    )
+    credit = _credit_obj(_track_credit(t, release_credit))
     # MusicBrainz's JSON has null for an unknown length (KAMP-76 fixtures).
     length = int(t["length"]) if t.get("length") is not None else None
     return {
@@ -340,12 +359,22 @@ def _artist_credit(credit: list[Mapping[str, str]]) -> str:
     return f"<artist-credit>{''.join(parts)}</artist-credit>"
 
 
-def _release(rel: Mapping[str, Any], *, full: bool, score: int | None) -> str:
+def _release(
+    rel: Mapping[str, Any], *, full: bool, score: int | None, track_credits: bool
+) -> str:
     rg = rel["release_group"]
     score_attr = f' ns2:score="{score}"' if score is not None else ""
     media = rel["media"]
     total = sum(len(m["tracks"]) for m in media)
     medium_xml = ""
+
+    def credit_xml(t: Mapping[str, Any]) -> str:
+        # KAMP-866: only an ``inc=artist-credits`` lookup credits tracks,
+        # and then every track (see Catalogue.release_xml).
+        if not track_credits:
+            return ""
+        return _artist_credit(_track_credit(t, rel["artist_credit"]))
+
     for m in media:
         tracks = m["tracks"]
         if full:
@@ -353,7 +382,7 @@ def _release(rel: Mapping[str, Any], *, full: bool, score: int | None) -> str:
                 f"<track id={quoteattr(t['recording_id'] + '-t')}>"
                 f"<position>{i}</position><number>{escape(t['number'])}</number>"
                 f"<title>{escape(t['title'])}</title>{_length(t)}"
-                f"{_artist_credit(t['artist_credit']) if t.get('artist_credit') else ''}"
+                f"{credit_xml(t)}"
                 f"<recording id={quoteattr(t['recording_id'])}>"
                 f"<title>{escape(t['title'])}</title>{_length(t)}"
                 "</recording></track>"
@@ -472,7 +501,10 @@ class StandInMusicBrainz:
             return 200, self.catalogue.search_recordings_xml(query)
         m = re.fullmatch(r"/ws/2/release/([0-9a-f-]{36})", parts.path)
         if m:
-            body = self.catalogue.release_xml(m.group(1))
+            # musicbrainzngs joins includes with "+", which parse_qs reads
+            # back as spaces.
+            inc = args.get("inc", [""])[0].replace("+", " ").split()
+            body = self.catalogue.release_xml(m.group(1), inc=inc)
             if body is None:
                 return 404, b"<error><text>Not Found</text></error>"
             return 200, body

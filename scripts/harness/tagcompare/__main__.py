@@ -163,9 +163,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="an earlier --requests run's scratch dir; no album may exceed it",
     )
+    r.add_argument(
+        "--ignore-lookup-query",
+        action="append",
+        default=[],
+        metavar="PARAM",
+        help="KAMP-866: a release-lookup query parameter the baseline rule"
+        " leaves out (inc, when a change only adds an include); ignoring inc"
+        " also requires artist-credits on every lookup",
+    )
     args = parser.parse_args(argv)
     if args.requests_baseline is not None and not args.requests:
         print("usage: --requests-baseline needs --requests")
+        return 2
+    if args.ignore_lookup_query and args.requests_baseline is None:
+        print("usage: --ignore-lookup-query needs --requests-baseline")
         return 2
     beets_flags = (
         args.beets_config_mutant
@@ -270,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.requests_baseline
                 else None
             ),
+            requests_ignore_query=tuple(args.ignore_lookup_query),
         )
     )
 

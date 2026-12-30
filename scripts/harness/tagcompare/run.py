@@ -123,6 +123,10 @@ class RunOptions:
     #: ``--requests-baseline <scratch>``: an earlier run whose per-album
     #: requests this one must not exceed (requests_report's tier rule).
     requests_baseline: Path | None = None
+    #: KAMP-866 ``--ignore-lookup-query inc``: release-lookup query
+    #: parameters the baseline rule leaves out; ignoring ``inc`` also checks
+    #: that every lookup carries ``artist-credits`` (includes_problems).
+    requests_ignore_query: tuple[str, ...] = ()
 
 
 @dataclass
@@ -430,7 +434,12 @@ def _requests_report(
     problems: list[str] | None = None
     if opts.requests_baseline is not None:
         base = requests_report.load(opts.requests_baseline / "report")
-        problems = requests_report.compare_with_baseline(base, album_requests)
+        problems = requests_report.compare_with_baseline(
+            base, album_requests, ignore_query=opts.requests_ignore_query
+        )
+        if "inc" in opts.requests_ignore_query:
+            # Ignoring inc in the sequence must not hide a dropped include.
+            problems += requests_report.includes_problems(album_requests)
     summary = requests_report.write(
         out / requests_report.OUT_DIR,
         album_requests,

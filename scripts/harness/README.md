@@ -215,6 +215,34 @@ run). origin/main runs first as B6's reference and must fail B1-B4; a FIFO
 priority mutant must fail B3, and a no-restart mutant B4.
 `tests/test_harness_example_861.py` pins the mutants and the pure checks.
 
+### 5. KAMP-868 a same-song re-import keeps the user's edits (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp868_same_song_user --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp868_same_song_user --controls
+```
+
+The same daemon, stand-in and guard hooks as example 4. Four albums are
+imported: A is looked up (the stand-in's only release, first with four of
+its five tracks), and B, C and D carry a release MBID the stand-in doesn't
+know, so the lookup is skipped and they hold no recording MBIDs. The user
+then edits through the endpoints that don't rename (`PATCH
+/tracks/{id}/artist`, `PATCH /albums/meta`), C is seeded as a KAMP-523
+download (`pending_ingest`) and D as a name-linked purchase
+(`albums.sale_item_id`), and all four are dropped again. Checks U1 (A's
+edits kept in the files and DB with `user`, the bonus track 5 included;
+ids unchanged), U2 (B's edited artist, no " (2)"), U3a/U3b (the Bandcamp
+guards: the drop's label lands, as on main; U3a is proved to have taken the
+download path by the sale id stamped in the file), U6a/U6b (a user release
+id X loses to the import's Y, the other edits stay), U4 (30 s quiet: no
+loop), U5 (`os.utime` and a rescan change no track, album or source) and
+U7 (no live traffic). `--controls` runs origin/main and eight HEAD mutants,
+one per protection, each written down with what it must fail before the
+first run. The on-disk spelling (`mover.real_name`) has no daemon control:
+the daemon can't be made to store an NFD folder, so it is pinned in unit
+tests. `tests/test_harness_example_868.py` pins the mutants and the pure
+checks.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control

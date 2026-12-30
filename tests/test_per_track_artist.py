@@ -468,14 +468,10 @@ def test_importing_another_album_never_touches_a_user_artist(
     assert _artist(db, "One Guest Spot") == (FEAT, "mb")
 
 
-@pytest.mark.xfail(
-    strict=True, reason="KAMP-862: overlay user fields on a same-song replacement"
-)
 def test_a_same_song_reimport_keeps_a_user_artist(config: Config, db: Path) -> None:
-    # Pre-existing for every MusicBrainz field (the album case is pinned in
-    # test_tag_provenance_pipeline): the mover replaces the library file
-    # with the same song, and the import's pending mb row wins over user.
-    # Strict: the day KAMP-862 fixes it, this passes and the marker must go.
+    # KAMP-868: the mover replaces the library file with the same song, and
+    # the user's artist is written into the incoming file first and kept
+    # `user`; before, the import's pending mb row won over it.
     run(_drop(config, FEAT_ONE, [LEAD] * 3), config, index_path=db)
     _scan(config, db)
     _set_user_artist(db, "One Guest Spot", "My Own Name")

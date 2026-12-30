@@ -13,6 +13,7 @@ import json
 import logging
 import shutil
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -371,9 +372,33 @@ def run(
         # triggers must find them), and dropped again for files that stayed.
         planned: list[tuple[Path, Path]] = []
         left: list[tuple[Path, str]] = []
+        # KAMP-868: a same-song replacement keeps the track's user fields.
+        # Never for a KAMP-523 download (guard a): Bandcamp owns its
+        # metadata, and the drop replaces exactly as before. Without an
+        # index (a bare drop, unit tests) there is nothing to keep.
+        # Imported here, like LibraryIndex above: the module reads the DB.
+        user_fields: Callable[[Path], frozenset[str]] | None = None
+        if provenance is None and index is not None:
+            from . import replacement  # noqa: PLC0415
+
+            user_fields = partial(replacement.user_fields_at, index)
 
         def _on_planned(pairs: list[tuple[Path, Path]]) -> None:
             planned.extend(pairs)
+            if user_fields is not None and index is not None:
+                # Nothing has moved yet, so an existing destination is a
+                # same-song replacement (the mover never plans over anything
+                # else).
+                replacing = [(s, d) for s, d in pairs if d.exists()]
+                if replacing:
+                    kept = replacement.keep_user_fields(
+                        index,
+                        replacing,
+                        [s for s, d in pairs if not d.exists()],
+                        sources=sources,
+                    )
+                    for src, fields in kept.items():
+                        _note(sources, src, fields)
             left.extend(_leave_tag_sources(index, sources, pairs))
 
         try:
@@ -385,6 +410,7 @@ def run(
                 library_root=library,
                 path_template=config.library.path_template,
                 on_planned=_on_planned,
+                user_fields=user_fields,
             )
             # KAMP-562: the item is now in the library. A rescan will flip its
             # card to local; the terminal reset emits committed=True so the UI

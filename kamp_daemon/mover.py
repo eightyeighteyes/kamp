@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import mutagen.flac
@@ -34,6 +35,7 @@ def move_to_library(
     library_root: Path,
     path_template: str,
     on_planned: Callable[[list[tuple[Path, Path]]], None] | None = None,
+    user_fields: Callable[[Path], frozenset[str]] | None = None,
 ) -> list[Path]:
     """Move all *audio_files* into *library_root* using *path_template*.
 
@@ -42,7 +44,13 @@ def move_to_library(
 
     *on_planned* gets the final (source, destination) pairs before the
     first move. KAMP-840 uses it to leave each file's tag sources for the
-    scan that the move triggers, keyed by where the file will be.
+    scan that the move triggers, keyed by where the file will be. A
+    destination that already exists when it is called is a same-song
+    replacement (nothing has moved yet).
+
+    *user_fields* (KAMP-868) maps an existing library file to its track's
+    ``user`` fields, which the same-song check ignores. The mover knows
+    nothing of the index; the pipeline passes it.
     """
     destinations: list[Path] = []
     errors: list[str] = []
@@ -54,7 +62,7 @@ def move_to_library(
         except Exception as exc:
             errors.append(f"{src}: {exc}")
 
-    final = _unique_within_batch(planned)
+    final = _unique_within_batch(planned, user_fields)
     if on_planned is not None:
         on_planned(final)
     for src, dest in final:
@@ -86,7 +94,11 @@ def _path_key(path: Path) -> str:
 SAME_SONG_SECONDS = 2.0
 
 
-def _same_song(existing: TrackTags, incoming: TrackTags) -> bool:
+def _same_song(
+    existing: TrackTags,
+    incoming: TrackTags,
+    ignore: Collection[str] = frozenset(),
+) -> bool:
     """Whether *incoming* may replace *existing* at one library path (KAMP-837).
 
     Narrow on purpose, because a wrong "yes" deletes a song. The same
@@ -94,25 +106,64 @@ def _same_song(existing: TrackTags, incoming: TrackTags) -> bool:
     title (case, spacing and NFC aside), and lengths within
     :data:`SAME_SONG_SECONDS`, or both unreadable. An unreadable file or a
     blank title is never the same song.
+
+    *ignore* (KAMP-868) names the library track's fields recorded as
+    ``user`` (``artist``, ``mb_recording_id``): the user's value says
+    nothing about which recording the file is, so that comparison is
+    skipped. The match stays bounded by the path (album artist, year,
+    album, number and title), the title check and the length check.
     """
     if not (existing.read_ok and incoming.read_ok):
         return False
-    if existing.recording_mbid and incoming.recording_mbid:
+    if (
+        "mb_recording_id" not in ignore
+        and existing.recording_mbid
+        and incoming.recording_mbid
+    ):
         return existing.recording_mbid.lower() == incoming.recording_mbid.lower()
     title = normalize_text(incoming.title)
     if not title or title != normalize_text(existing.title):
         return False
-    if normalize_text(existing.artist or existing.album_artist) != normalize_text(
-        incoming.artist or incoming.album_artist
-    ):
+    if "artist" not in ignore and normalize_text(
+        existing.artist or existing.album_artist
+    ) != normalize_text(incoming.artist or incoming.album_artist):
         return False
     if existing.duration is None or incoming.duration is None:
         return existing.duration is None and incoming.duration is None
     return abs(existing.duration - incoming.duration) <= SAME_SONG_SECONDS
 
 
+def real_name(path: Path) -> Path:
+    """*path* as the filesystem spells it, or *path* itself when it isn't there.
+
+    KAMP-868: on APFS and NTFS "Intro" and "INTRO", or an NFC and an NFD
+    "Café", are one file, but the library stores the spelling the scanner
+    listed. A replacement that moved to the rendered spelling could leave
+    the scanner a new uri: a new track id, with its stats and playlists
+    lost. Each component is matched by :func:`_path_key` in its parent's
+    listing, and an exact name wins, so on a case-sensitive volume where
+    both spellings exist the rendered one is kept.
+    """
+    if not path.exists():
+        return path
+    out = Path(path.anchor)
+    for part in path.parts[len(Path(path.anchor).parts) :]:
+        try:
+            names = os.listdir(out)
+        except OSError:
+            return path
+        if part not in names:
+            key = _path_key(Path(part))
+            match = sorted(n for n in names if _path_key(Path(n)) == key)
+            if match:
+                part = match[0]
+        out = out / part
+    return out
+
+
 def _unique_within_batch(
     planned: list[tuple[Path, Path]],
+    user_fields: Callable[[Path], frozenset[str]] | None = None,
 ) -> list[tuple[Path, Path]]:
     """Give a source a " (2)", " (3)" name instead of overwriting another song.
 
@@ -125,6 +176,10 @@ def _unique_within_batch(
     takes the next free suffix. Re-importing a suffixed song lands on its
     own earlier copy, so a repeat import adds nothing. Sources keep their
     order, so the names are deterministic.
+
+    KAMP-868: a replaced file is planned at its on-disk spelling
+    (:func:`real_name`), and *user_fields* (given that spelling) names the
+    library track's ``user`` fields that :func:`_same_song` ignores.
     """
     seen: set[str] = set()
     out = []
@@ -137,11 +192,15 @@ def _unique_within_batch(
                     break
                 if incoming is None:
                     incoming = read_track_tags(src)
-                if _same_song(read_track_tags(final), incoming):
+                real = real_name(final)
+                ignore = user_fields(real) if user_fields is not None else frozenset()
+                if _same_song(read_track_tags(real), incoming, ignore=ignore):
+                    final = real
                     break
             n += 1
             final = dest.with_name(_sanitize(f"{dest.stem} ({n})") + dest.suffix)
-        if final != dest:
+        # Compared by key: the on-disk spelling of the same name is no rename.
+        if _path_key(final) != _path_key(dest):
             logger.warning(
                 "%s renders to the same library path as %s (%s); moving it to %s"
                 " instead",

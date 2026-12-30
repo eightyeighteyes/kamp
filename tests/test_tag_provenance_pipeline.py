@@ -19,7 +19,13 @@ from unittest.mock import patch
 
 import pytest
 
-from kamp_core.library import DownloadOverrides, LibraryIndex, LibraryScanner
+from kamp_core.library import (
+    DownloadOverrides,
+    LibraryIndex,
+    LibraryScanner,
+    write_artist_to_file,
+)
+from kamp_core.tag_provenance import user_edits
 from kamp_daemon import mover
 from kamp_daemon.config import Config
 from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
@@ -146,28 +152,36 @@ def test_a_conflicting_match_records_only_the_repair(config: Config, db: Path) -
     assert _not_import(sources["Delta"]) == {"album": "heuristic"}
 
 
-def test_a_reimport_over_a_user_edit_records_the_writer(
-    config: Config, db: Path
-) -> None:
-    # Same song at the same path: the move overwrites the file. The new value
-    # is MusicBrainz's, so the record says so, even over the user's (a pending
-    # Kamp write wins; refusing it is KAMP-842's decision).
+def test_a_reimport_over_a_user_edit_keeps_it(config: Config, db: Path) -> None:
+    # KAMP-868: same song at the same path, so the move replaces the file,
+    # but the user's artist is written into it first and stays `user`. The
+    # album case is KAMP-869's: a real album edit renames the folder, so
+    # the re-drop never reaches this path.
     enriched = _enriched(5, artist="The Band", album="Real Album")
     _damaged_album(_item(config), mbid="")
     with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
         run(_item(config), config, index_path=db)
     _scan(config, db)
+    assert config.paths.library is not None
     idx = LibraryIndex(db)
-    tid = idx._conn.execute("SELECT id FROM tracks WHERE title='Alpha'").fetchone()[0]
-    idx._conn.execute("UPDATE tracks SET album = 'Mine' WHERE id = ?", (tid,))
-    idx._record_tag_sources({tid: {"album": "user"}})
-    idx._conn.commit()
+    alpha = idx.get_track_by_path(next(config.paths.library.rglob("01 - Alpha.mp3")))
+    assert alpha is not None
+    # As the artist endpoint does it: the file, then the DB and its record.
+    write_artist_to_file(alpha.file_path, "Mine")
+    edit = user_edits(alpha.id, {"artist": alpha.artist}, {"artist": "Mine"})
+    idx.update_track_artist(alpha.id, "Mine", tag_sources=edit)
     idx.close()
 
     _damaged_album(_item(config), mbid="")
     with patch.object(KampMusicBrainzTagger, "tag_release", return_value=enriched):
         run(_item(config), config, index_path=db)
-    assert _scan(config, db)["Alpha"]["album"] == "mb"
+    assert _scan(config, db)["Alpha"]["artist"] == "user"
+    idx = LibraryIndex(db)
+    try:
+        after = idx.get_track_by_id(alpha.id)
+        assert after is not None and after.artist == "Mine"
+    finally:
+        idx.close()
 
 
 def test_a_bandcamp_download_records_its_mbid_and_the_users_title(

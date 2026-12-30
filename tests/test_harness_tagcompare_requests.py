@@ -121,6 +121,22 @@ def test_tier_two_lookups_follow_the_album_search() -> None:
     assert AlbumRequests("y").tier == 0
 
 
+def test_an_mbid_only_album_is_its_own_tier_and_its_own_rule() -> None:
+    # KAMP-862: an all-tagged album the baseline skipped (no request) is
+    # looked up by its claimed MBID: release lookups only.
+    once = _album((_lookup(1), 200))
+    assert once.tier == rr.TIER_MBID
+    base = {"x": AlbumRequests("x")}
+    assert rr.compare_with_baseline(base, {"x": once}) == []
+    twice = _album((_lookup(1), 200), (_lookup(1), 200))
+    assert rr.compare_with_baseline(base, {"x": twice})
+    six = _album(*[(_lookup(n), 200) for n in range(1, 7)])
+    assert rr.compare_with_baseline(base, {"x": six})
+    # A search after the skip is not the MBID path: the exact rules apply.
+    searched = _album((SEARCH, 200), (_lookup(1), 200))
+    assert rr.compare_with_baseline(base, {"x": searched})
+
+
 def test_the_album_list_survives_a_json_round_trip() -> None:
     a = _album((SEARCH, 200), (_lookup(1), 404))
     b = AlbumRequests.from_json(json.loads(json.dumps(a.to_json())))
@@ -463,9 +479,12 @@ def test_a_run_counts_each_albums_requests_and_an_offline_rerun_matches(
         and clean.by_kind()["release_lookup"] >= 1
     )
     # The reference stage's release searches are not on any album, and the
-    # controls (MBIDs on every file) make no request at all.
+    # controls (MBIDs on every file) make release lookups only: KAMP-862
+    # ranks them by their claimed MBID, never by a search.
     assert all(a.by_kind()["release_search"] == 0 for a in albums.values())
-    assert all(not a.requests for k, a in albums.items() if k[:3] not in ("001", "002"))
+    controls = [a for k, a in albums.items() if k[:3] not in ("001", "002")]
+    assert controls and all(a.tier in (0, rr.TIER_MBID) for a in controls)
+    assert all(a.by_kind()["recording_search"] == 0 for a in controls)
     summary = _requests_summary(tmp_path, "one")
     assert summary["albums"] == 2 and summary["truncated_by_miss"] == 0
     assert summary["replay"]["tier1_albums_replayed"] == 2

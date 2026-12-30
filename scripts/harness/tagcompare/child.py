@@ -139,8 +139,14 @@ _OUTCOMES = (
     ("Extraction failed", "quarantined: extraction failed"),
     ("No audio files found", "quarantined: no audio files"),
     ("Move failed", "quarantined: move failed"),
+    # Trees before KAMP-862 (the conflict gate and the all-tagged skip).
     ("MusicBrainz tags conflict", "conflict-skip"),
     ("All files already tagged", "skipped-already-tagged"),
+    # KAMP-862: the evidence decision. A hold is imported, not quarantined;
+    # a hold caused by an offline miss is still a miss (the miss rule reads
+    # the request log's 400s, not this outcome).
+    ("Evidence decision: outcome=hold", "held"),
+    ("Evidence decision: outcome=fix_and_flag", "fixed-and-flagged"),
     ("Pipeline complete", "tagged"),
 )
 

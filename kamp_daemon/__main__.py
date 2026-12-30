@@ -689,8 +689,9 @@ def _write_test_mp3(path: Path, *, with_mbid: bool = False) -> None:
     """Write a minimal fake MP3 to *path*, optionally with MusicBrainz MBID tags.
 
     Used by test-notify to create test fixtures that satisfy pipeline preconditions
-    (find_audio_files returns a file; is_tagged returns True when with_mbid=True)
-    without network access.
+    (find_audio_files returns a file; with_mbid=True gives it a release MBID)
+    without network access. The pipeline never looks test-notify's items up
+    (KAMP-862), so the fake MBID reaches no MusicBrainz.
     """
     from mutagen import id3
 

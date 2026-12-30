@@ -3,9 +3,9 @@
 The rule: every pipeline release lookup asks MusicBrainz for credits
 (``artist-credits``), and a track takes its own credited artist. A track
 with no credit keeps the file's artist, never the release's album artist.
-The conflict gate still compares the file with the *release* artist, so
-which albums get written is exactly what it was; only what is written
-changes.
+KAMP-862 removed the conflict gate: whether a release is written is the
+evidence decision's, so a compilation whose files name the real artists
+is written too.
 
 Every positive test here fails both obvious wrong rules: "write the
 release artist on every track" (main) and "write no artist" (keep the
@@ -36,7 +36,7 @@ from kamp_daemon.config import Config
 from kamp_daemon.ext.builtin.musicbrainz import KampMusicBrainzTagger
 from kamp_daemon.ext.context import KampGround, PlaybackSnapshot
 from kamp_daemon.ext.types import TrackMetadata
-from kamp_daemon.pipeline_impl import _mb_tags_conflict, run
+from kamp_daemon.pipeline_impl import run
 from kamp_daemon.tagger import ReleaseInfo
 from scripts.harness.tagcompare.reference import musicbrainzngs_at
 from scripts.harness.tagcompare.standin import Catalogue, StandInMusicBrainz
@@ -246,42 +246,6 @@ def test_the_evidence_proposes_no_artist_without_a_credit() -> None:
     assert ae._track_values(values, track)["album_artist"] == LEAD
 
 
-# ---------------------------------------------------------------- the gate
-
-
-def _main_gate(hints: list[TrackMetadata], release: ReleaseInfo) -> bool:
-    """main's gate decision, frozen: track 1's file artist and album against
-    the release artist and title (main's enriched artist *was* the release
-    artist on every track)."""
-    if not hints:
-        return False
-    first = hints[0]
-
-    def differ(a: str, b: str) -> bool:
-        return bool(a and b and a.strip().lower() != b.strip().lower())
-
-    return differ(first.artist, release.artist) or differ(first.album, release.title)
-
-
-GATE_CASES = {
-    # main writes it: a credit on track 1 must not newly gate the release.
-    "feat on track 1": (FEAT_ONE, [LEAD] * 3, False),
-    "feat on track 2": (FEAT_TWO, [LEAD] * 3, False),
-    "compilation, files say VA": (COMP, [VA] * 3, False),
-    # Gated on main and here: writing these credits is KAMP-862's.
-    "compilation, real artists": (COMP, ["Xavier Act", "Yy", "Zed Act"], True),
-}
-
-
-@pytest.mark.parametrize("name", sorted(GATE_CASES))
-def test_the_gate_decides_exactly_as_main(name: str) -> None:
-    rel, artists, conflict = GATE_CASES[name]
-    hints = _hints(rel, artists)
-    release = tagger._parse_release(_raw(rel))
-    assert _main_gate(hints, release) is conflict
-    assert _mb_tags_conflict(hints, _tag(hints, release)) is conflict
-
-
 # ---------------------------------------------------- through the pipeline
 
 
@@ -319,7 +283,7 @@ def test_a_feat_credit_on_track_one_reaches_the_file(
     run(_drop(config, FEAT_ONE, [LEAD] * 3), config)
     tracks = _by_title(config)
     assert [tracks[t].artist for t in _titles(FEAT_ONE)] == [FEAT, LEAD, LEAD]
-    # The release was written (the gate passed), titles and MBIDs included.
+    # The release was written, titles and MBIDs included.
     assert {t.release_mbid for t in tracks.values()} == {FEAT_ONE["id"]}
     assert {t.recording_mbid for t in tracks.values()} == {
         _mbid(86630 * 100 + i) for i in (1, 2, 3)
@@ -344,12 +308,17 @@ def test_a_compilation_whose_files_say_various_artists_gets_each_credit(
     assert {t.album for t in tracks.values()} == {"Per Track Mix"}
 
 
-def test_a_compilation_with_real_artists_stays_untouched(config: Config) -> None:
-    # Gated on main and here; the gate's removal is KAMP-862's.
+def test_a_compilation_with_real_artists_is_written(config: Config) -> None:
+    # Gated before KAMP-862 (track 1's artist is not the release artist);
+    # the evidence decision writes it, each track taking its own credit.
     run(_drop(config, COMP, ["Xavier Act", "Yy", "Zed Act"]), config)
     tracks = _by_title(config)
-    assert [tracks[t].artist for t in _titles(COMP)] == ["Xavier Act", "Yy", "Zed Act"]
-    assert {t.release_mbid for t in tracks.values()} == {""}
+    assert [tracks[t].artist for t in _titles(COMP)] == [
+        "Xavier Act",
+        "Yolanda Act",
+        "Zed Act",
+    ]
+    assert {t.release_mbid for t in tracks.values()} == {COMP["id"]}
 
 
 def test_artist_is_noted_mb_only_where_a_credit_changed_it(
@@ -363,8 +332,11 @@ def test_artist_is_noted_mb_only_where_a_credit_changed_it(
     assert sources["One Guest Spot"]["artist"] == "mb"
     assert sources["One Middle"]["artist"] == "import"
     assert sources["One Closer"]["artist"] == "import"
-    # The title note is unchanged (KAMP-862 derives it from the values).
-    assert {s["title"] for s in sources.values()} == {"mb"}
+    # KAMP-862 derives the notes from the read-back: the files already
+    # carried the recording titles, so MusicBrainz changed none of them.
+    assert {s["title"] for s in sources.values()} == {"import"}
+    # What it did change is noted: the recording ids were new.
+    assert {s["mb_recording_id"] for s in sources.values()} == {"mb"}
 
 
 def test_a_bandcamp_download_keeps_its_artists_byte_for_byte(

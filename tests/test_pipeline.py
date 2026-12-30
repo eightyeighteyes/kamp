@@ -22,7 +22,6 @@ from kamp_daemon.ext.types import ArtworkResult, TrackMetadata
 from kamp_daemon.mover import MoveError
 from kamp_daemon.pipeline_impl import (
     _fetch_and_embed_via_extension,
-    _mb_tags_conflict,
     _effective_release_date,
     _quarantine,
     run,
@@ -225,12 +224,16 @@ class TestPipelineRun:
 
         album_dir = config.paths.watch_folder / "great-album"
         album_dir.mkdir()
-        mp3 = album_dir / "01.mp3"
-        mp3.write_bytes(b"\xff\xfb" * 64)
-        tags = id3.ID3()
-        tags["TPE1"] = id3.TPE1(encoding=3, text="Cool Artist")
-        tags["TALB"] = id3.TALB(encoding=3, text="Great Album")
-        tags.save(str(mp3))
+        # KAMP-862: both of the release's tracks, numbered, so the match is
+        # written (fixed and flagged); a held album never fetches CAA art.
+        for n, title in enumerate(["First Track", "Second Track"], start=1):
+            f = album_dir / f"0{n}.mp3"
+            f.write_bytes(b"\xff\xfb" * 64)
+            tags = id3.ID3()
+            tags["TPE1"] = id3.TPE1(encoding=3, text="Cool Artist")
+            tags["TALB"] = id3.TALB(encoding=3, text="Great Album")
+            tags["TRCK"] = id3.TRCK(encoding=3, text=str(n))
+            tags.save(str(f))
 
         image_data = b"\xff\xd8\xff" + b"\x00" * 200
 
@@ -250,7 +253,7 @@ class TestPipelineRun:
             run(album_dir, config)
 
         library_mp3s = list(config.paths.library.rglob("*.mp3"))
-        assert len(library_mp3s) == 1
+        assert len(library_mp3s) == 2
 
         cover = library_mp3s[0].parent / "cover.jpg"
         assert cover.is_file()
@@ -300,9 +303,11 @@ class TestPipelineRun:
             _quarantine(item, config.paths.watch_folder)
         # Should not raise; errors/ dir was created even if move failed
 
-    def test_quarantine_on_tagging_failure(
+    def test_an_album_musicbrainz_does_not_find_is_held_not_quarantined(
         self, tmp_path: Path, config: Config
     ) -> None:
+        # KAMP-862: before, "no release" quarantined the album; it is now
+        # imported as dropped (a hold) and nothing lands in errors/.
         config.paths.watch_folder.mkdir(parents=True)
 
         album_dir = config.paths.watch_folder / "mystery-album"
@@ -315,8 +320,8 @@ class TestPipelineRun:
         with patch("musicbrainzngs.search_releases", return_value={"release-list": []}):
             run(album_dir, config)
 
-        errors_dir = config.paths.watch_folder / "errors"
-        assert errors_dir.exists()
+        assert not (config.paths.watch_folder / "errors").exists()
+        assert len(list(config.paths.library.rglob("*.mp3"))) == 1
 
     @pytest.mark.parametrize(
         "error",
@@ -327,12 +332,14 @@ class TestPipelineRun:
         ],
         ids=type,
     )
-    def test_each_typed_lookup_error_still_quarantines_as_tagging_failed(
+    def test_each_typed_lookup_error_holds_the_album(
         self, config: Config, error: Exception
     ) -> None:
-        # KAMP-874: the typed errors are TaggingErrors, so the pipeline's one
-        # handler quarantines each exactly as before, with the same notice.
+        # KAMP-862 (was KAMP-874's per-type quarantine): each typed lookup
+        # error holds the album. It is imported, nothing is quarantined, and
+        # no "Tagging failed" notice is sent.
         config.paths.watch_folder.mkdir(parents=True)
+        config.paths.library.mkdir(parents=True)
         album_dir = config.paths.watch_folder / "mystery-album"
         album_dir.mkdir()
         mp3 = album_dir / "01.mp3"
@@ -346,8 +353,9 @@ class TestPipelineRun:
         with stub_choose(side_effect=boom):
             run(album_dir, config, notify_callback=notices.append)
 
-        assert (config.paths.watch_folder / "errors" / "mystery-album").exists()
-        assert len(notices) == 1 and '"Tagging failed"' in notices[0]
+        assert not (config.paths.watch_folder / "errors").exists()
+        assert len(list(config.paths.library.rglob("*.mp3"))) == 1
+        assert notices == []
 
 
 class TestOnDirectoryCallback:
@@ -395,10 +403,9 @@ class TestOnDirectoryCallback:
         assert claimed == []
 
 
-class TestSkipAlreadyTagged:
-    """Pipeline skips the MusicBrainz lookup when all files already have an MBID.
-    Artwork always runs — better art may be available (bundled in ZIP, or online).
-    """
+class TestClaimedMbids:
+    """KAMP-862: files that all claim a release are looked up by MBID (no
+    search), never skipped; anything else searches. Artwork always runs."""
 
     def _setup_dir(self, config: Config) -> tuple[Path, Path]:
         """Create staging + library dirs and return (album_dir, mp3)."""
@@ -411,37 +418,16 @@ class TestSkipAlreadyTagged:
         id3.ID3().save(str(mp3))
         return album_dir, mp3
 
-    def test_skips_tagging_and_runs_artwork_when_already_tagged(
+    def test_an_all_tagged_album_is_looked_up_by_its_mbid(
         self, tmp_path: Path, config: Config
     ) -> None:
-        """When all files are tagged, MB lookup is skipped but artwork always runs."""
         album_dir, mp3 = self._setup_dir(config)
 
         with (
-            patch("kamp_daemon.pipeline_impl.is_tagged", return_value=True),
             patch(
                 "kamp_daemon.pipeline_impl.read_release_mbids",
                 return_value=("rel-abc", "rg-abc"),
             ),
-            stub_resolve() as mock_tag,
-            patch(
-                "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
-            ) as mock_art,
-            patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[mp3]),
-        ):
-            run(album_dir, config)
-
-        mock_tag.assert_not_called()
-        mock_art.assert_called_once()
-
-    def test_runs_tagging_and_artwork_for_fresh_files(
-        self, tmp_path: Path, config: Config
-    ) -> None:
-        """Fresh files (no tags) run both the MB lookup and artwork steps."""
-        album_dir, mp3 = self._setup_dir(config)
-
-        with (
-            patch("kamp_daemon.pipeline_impl.is_tagged", return_value=False),
             stub_resolve(enriched=MOCK_TRACKS) as mock_tag,
             patch(
                 "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
@@ -451,12 +437,29 @@ class TestSkipAlreadyTagged:
             run(album_dir, config)
 
         mock_tag.assert_called_once()
+        assert mock_tag.call_args.kwargs["claimed_mbids"] == ["rel-abc"]
         mock_art.assert_called_once()
 
-    def test_heterogeneous_directory_runs_tagging(
+    def test_fresh_files_search(self, tmp_path: Path, config: Config) -> None:
+        album_dir, mp3 = self._setup_dir(config)
+
+        with (
+            stub_resolve(enriched=MOCK_TRACKS) as mock_tag,
+            patch(
+                "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
+            ) as mock_art,
+            patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[mp3]),
+        ):
+            run(album_dir, config)
+
+        mock_tag.assert_called_once()
+        assert mock_tag.call_args.kwargs["claimed_mbids"] is None
+        mock_art.assert_called_once()
+
+    def test_a_partly_tagged_directory_searches(
         self, tmp_path: Path, config: Config
     ) -> None:
-        """If any file is untagged, the full MB lookup runs for the whole directory."""
+        """If any readable file has no MBID, the whole directory searches."""
         config.paths.watch_folder.mkdir(parents=True)
         config.paths.library.mkdir(parents=True)
         album_dir = config.paths.watch_folder / "partial-album"
@@ -468,15 +471,11 @@ class TestSkipAlreadyTagged:
             mp3.write_bytes(b"\xff\xfb" * 64)
             id3.ID3().save(str(mp3))
 
-        # 01 is tagged; 02 is not — the all() check must fail
-        def is_tagged_side_effect(path: Path) -> bool:
-            return path.name == "01.mp3"
+        def mbids(path: Path) -> tuple[str, str]:
+            return ("rel-abc", "") if path.name == "01.mp3" else ("", "")
 
         with (
-            patch(
-                "kamp_daemon.pipeline_impl.is_tagged",
-                side_effect=is_tagged_side_effect,
-            ),
+            patch("kamp_daemon.pipeline_impl.read_release_mbids", side_effect=mbids),
             stub_resolve(enriched=MOCK_TRACKS) as mock_tag,
             patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
             patch(
@@ -487,6 +486,7 @@ class TestSkipAlreadyTagged:
             run(album_dir, config)
 
         mock_tag.assert_called_once()
+        assert mock_tag.call_args.kwargs["claimed_mbids"] is None
 
 
 class TestStageCallback:
@@ -678,61 +678,8 @@ class TestStageCallback:
 
 
 # ---------------------------------------------------------------------------
-# _mb_tags_conflict
-# ---------------------------------------------------------------------------
-
-
-class TestMbTagsConflict:
-    """Unit tests for the _mb_tags_conflict helper."""
-
-    def _track(self, artist: str = "", album: str = "") -> TrackMetadata:
-        return TrackMetadata(
-            title="T",
-            artist=artist,
-            album=album,
-            album_artist=artist,
-            release_date="2024",
-            track_number=1,
-            mbid="",
-        )
-
-    def test_no_conflict_when_tags_match(self) -> None:
-        orig = [self._track(artist="Artist", album="Album")]
-        enr = [self._track(artist="Artist", album="Album")]
-        assert not _mb_tags_conflict(orig, enr)
-
-    def test_artist_mismatch_is_conflict(self) -> None:
-        orig = [self._track(artist="Real Artist", album="Album")]
-        enr = [self._track(artist="Wrong Artist", album="Album")]
-        assert _mb_tags_conflict(orig, enr)
-
-    def test_album_mismatch_is_conflict(self) -> None:
-        orig = [self._track(artist="Artist", album="Real Album")]
-        enr = [self._track(artist="Artist", album="Wrong Album")]
-        assert _mb_tags_conflict(orig, enr)
-
-    def test_comparison_is_case_insensitive(self) -> None:
-        orig = [self._track(artist="cool artist", album="great album")]
-        enr = [self._track(artist="Cool Artist", album="Great Album")]
-        assert not _mb_tags_conflict(orig, enr)
-
-    def test_no_conflict_when_original_artist_empty(self) -> None:
-        """Empty original tags can't conflict — MB is just filling them in."""
-        orig = [self._track(artist="", album="Album")]
-        enr = [self._track(artist="Any Artist", album="Album")]
-        assert not _mb_tags_conflict(orig, enr)
-
-    def test_no_conflict_when_original_album_empty(self) -> None:
-        orig = [self._track(artist="Artist", album="")]
-        enr = [self._track(artist="Artist", album="Any Album")]
-        assert not _mb_tags_conflict(orig, enr)
-
-    def test_no_conflict_on_empty_lists(self) -> None:
-        assert not _mb_tags_conflict([], [])
-
-
-# ---------------------------------------------------------------------------
-# MusicBrainz conflict fallback behaviour in pipeline run()
+# KAMP-862 removed the conflict gate; tests/test_pipeline_evidence.py
+# pins what replaced it.
 # ---------------------------------------------------------------------------
 
 
@@ -772,82 +719,6 @@ MB_CONFLICTING_TRACKS = [
         release_group_mbid="rg-123",
     )
 ]
-
-
-class TestMbConflictFallback:
-    """When MB returns mismatched tags, ID3 writes are skipped (KAMP-589: always;
-    the trust-MB override was removed) but artwork still uses the MB MBID."""
-
-    def _setup_album(self, config: Config) -> tuple[Path, Path]:
-        config.paths.watch_folder.mkdir(parents=True)
-        config.paths.library.mkdir(parents=True)
-        album_dir = config.paths.watch_folder / "file-album"
-        album_dir.mkdir()
-        mp3 = album_dir / "01.mp3"
-        _make_mp3_with_tags(mp3, artist="File Artist", album="File Album")
-        return album_dir, mp3
-
-    def test_skips_id3_write_on_conflict(self, tmp_path: Path) -> None:
-        """When tags conflict, write_tags_from_track_metadata is not called (KAMP-589)."""
-        config = _make_conflict_config(tmp_path)
-        album_dir, mp3 = self._setup_album(config)
-
-        with (
-            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
-            patch(
-                "kamp_daemon.pipeline_impl.write_tags_from_track_metadata"
-            ) as mock_write,
-            patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
-            patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[mp3]),
-        ):
-            run(album_dir, config)
-
-        mock_write.assert_not_called()
-
-    def test_artwork_still_runs_on_conflict(self, tmp_path: Path) -> None:
-        """Artwork step always runs even when ID3 tags are skipped due to conflict."""
-        config = _make_conflict_config(tmp_path)
-        album_dir, mp3 = self._setup_album(config)
-
-        with (
-            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
-            patch("kamp_daemon.pipeline_impl.write_tags_from_track_metadata"),
-            patch(
-                "kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"
-            ) as mock_art,
-            patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[mp3]),
-        ):
-            run(album_dir, config)
-
-        mock_art.assert_called_once()
-        # MBIDs come from the enriched tracks even on conflict — artwork fetch
-        # needs a valid MBID; only ID3 tag writes are skipped.
-        call_kwargs = mock_art.call_args
-        assert call_kwargs.kwargs["release_mbid"] == "rel-123"
-        assert call_kwargs.kwargs["release_group_mbid"] == "rg-123"
-
-    def test_writes_id3_when_no_conflict(self, tmp_path: Path) -> None:
-        """When tags agree with MB, ID3 is written normally (no conflict)."""
-        config = _make_conflict_config(tmp_path)
-        config.paths.watch_folder.mkdir(parents=True)
-        config.paths.library.mkdir(parents=True)
-        album_dir = config.paths.watch_folder / "mb-album"
-        album_dir.mkdir()
-        mp3 = album_dir / "01.mp3"
-        # File tags match the MB result
-        _make_mp3_with_tags(mp3, artist="MB Artist", album="MB Album")
-
-        with (
-            stub_resolve(enriched=MB_CONFLICTING_TRACKS),
-            patch(
-                "kamp_daemon.pipeline_impl.write_tags_from_track_metadata"
-            ) as mock_write,
-            patch("kamp_daemon.pipeline_impl._fetch_and_embed_via_extension"),
-            patch("kamp_daemon.pipeline_impl.move_to_library", return_value=[mp3]),
-        ):
-            run(album_dir, config)
-
-        mock_write.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

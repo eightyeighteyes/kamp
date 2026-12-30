@@ -60,6 +60,7 @@ from typing import Any, Callable, Iterable, Sequence
 from ..controls import Outcome, check_controls, mutant, worktree
 from ..daemon import IsolatedDaemon
 from ..isolation import REPO_ROOT, ScratchLayout
+from ..tagcompare.evidence import _BAND as EVIDENCE_BAND
 from ..tagcompare.evidence import _LENGTHS_MS, EvidenceControl, _release_obj
 from ..tagcompare.mbcache import CacheRequest, CacheServer, MusicBrainzCache
 from ..tagcompare.reader import audio_files, read_tags, write_mp3_tags, write_silent_mp3
@@ -100,7 +101,11 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     "mutant-no-restart": {B4},
 }
 
-_BAND = "Broker Check Band"
+#: The stand-in release's own artist, so the files agree with it. KAMP-862
+#: removed the conflict gate: files saying "Broker Check Band" against a
+#: release by the evidence band used to be gated (left alone), and are now
+#: written, so the harness lost track of its albums under the old name.
+_BAND = EVIDENCE_BAND
 _ALBUMS = ("Zero", "One", "Two", "Three", "Four", "Five", "Six")
 #: Phase 2's albums are long, so their imports outlast a broker restart
 #: (the first run's 4-track albums finished in fallback before it). The

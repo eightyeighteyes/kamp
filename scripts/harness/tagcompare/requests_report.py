@@ -25,7 +25,9 @@ tier, because cut A changes tier 2's lookups by design:
 - every album: no more attempts and no more calls than the baseline, and
   the same recording searches;
 - tier-1 lookups (before any release search): the same sequence;
-- tier-2 lookups: the same first lookup, and no more of them.
+- tier-2 lookups: the same first lookup, and no more of them;
+- (KAMP-862) an album the baseline never looked up that now makes only
+  release lookups (tier mbid): each key once, at most five.
 
 Except (KAMP-861): each tier-2 lookup answered 404 allows one more lookup,
 attempt and call, because tier 2 now skips a search result whose lookup
@@ -146,9 +148,13 @@ class AlbumRequests:
 
     @property
     def tier(self) -> int:
-        """2 if the album search ran, 1 if only tier 1 did, 0 if no request."""
+        """2 if the album search ran, 1 if only tier 1 did, 0 if no request,
+        and :data:`TIER_MBID` (KAMP-862) if every request was a release
+        lookup: the all-tagged album ranked by its claimed MBIDs."""
         if any(r.kind == "release_search" for r in self.requests):
             return 2
+        if self.requests and all(r.kind == "release_lookup" for r in self.requests):
+            return TIER_MBID
         return 1 if self.requests else 0
 
     @property
@@ -209,6 +215,10 @@ class AlbumRequests:
             str(data["album"]),
             [Request(str(k), str(key), int(s)) for k, key, s in data["requests"]],
         )
+
+
+#: KAMP-862: an album looked up by its files' release MBIDs (no search).
+TIER_MBID = 3
 
 
 def per_album(
@@ -347,6 +357,19 @@ def compare_with_baseline(
     for album in sorted(set(base) | set(new)):
         b = base.get(album, AlbumRequests(album))
         n = new.get(album, AlbumRequests(album))
+        if b.tier == 0 and n.tier == TIER_MBID:
+            # The tier-mbid rule (KAMP-862): an all-tagged album the
+            # baseline never looked up (the is_tagged skip) is now ranked by
+            # its claimed MBIDs: release lookups only, at most one per
+            # candidate, each key once.
+            distinct = set(n.lookups(1))
+            if len(distinct) > MAX_CANDIDATES or n.duplicates:
+                problems.append(
+                    f"{album}: {len(n.calls)} MBID lookup call(s) for"
+                    f" {len(distinct)} release(s); expected each once, at most"
+                    f" {MAX_CANDIDATES}"
+                )
+            continue
         note = " (baseline truncated by a miss)" if b.truncated else ""
         # KAMP-861: one more tier-2 lookup per search result that 404s.
         allowed = n.tier_two_404s

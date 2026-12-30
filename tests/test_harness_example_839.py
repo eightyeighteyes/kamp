@@ -44,22 +44,24 @@ def test_every_mutant_fails_a_named_control_and_the_branch_fails_none() -> None:
 def test_every_control_is_some_mutant_s_target_or_a_not_measured_case() -> None:
     targeted = {n for names in k839.EXPECTED_FAILURES.values() for n in names}
     untargeted = set(ev.CONTROL_NAMES) - targeted
-    # E1 (clean), E7 (no match) and E15 (no candidate path) are covered by
-    # the always-auto-fix / always-hold checks in
-    # test_harness_tagcompare_evidence.py instead.
-    assert untargeted == {
-        "E1-clean",
-        "E7-not-in-catalogue",
-        "E15-already-tagged",
-    }
+    # E1 (clean) and E7 (no match) are covered by the always-auto-fix /
+    # always-hold checks in test_harness_tagcompare_evidence.py instead.
+    # KAMP-862 looks E15 up, so mutant-rank-by-search targets it now.
+    assert untargeted == {"E1-clean", "E7-not-in-catalogue"}
 
 
-def test_main_fails_exactly_what_kamp_874_changed() -> None:
-    # Positive control (a): the branch's table against the old code. KAMP-866
-    # has merged, so main passes the artist controls; only M2's error type
-    # (a bare TaggingError on main) differs.
+def test_main_fails_exactly_what_kamp_862_changed() -> None:
+    # Positive control (a): the branch's table against the old code
+    # (KAMP-874 merged): every control whose decision the pipeline now
+    # makes, and nothing else. M2 passes there since KAMP-874.
     assert k839.EXPECTED_FAILURES[k839.MAIN_TREE] == {
-        "M2-rank-by-mbid-gone",
+        "E13-album-search-only",
+        "E15-already-tagged",
+        "E16-first-lookup-gone",
+        "E17b-compilation-real-artists",
+        "E19-lookup-unavailable",
+        "E20-tagged-ep",
+        "E21-lookup-refused",
         "run-checks",
     }
 

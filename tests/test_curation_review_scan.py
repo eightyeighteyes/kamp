@@ -58,6 +58,18 @@ def _traced_scan(index: LibraryIndex, root: Path) -> list[str]:
     return statements
 
 
+def _review_statements(statements: list[str]) -> list[str]:
+    """Statements against the review store's tables.
+
+    KAMP-862's import handoff is read by every scan, one SELECT of the
+    pending ids, which finds nothing to do here; that read (and only it)
+    is allowed.
+    """
+    pending = [s for s in statements if "pending_curation" in s]
+    assert pending == ["SELECT id FROM pending_curation_reviews ORDER BY id"], pending
+    return [s for s in statements if "curation_" in s and s not in pending]
+
+
 class TestRescan:
     def test_an_mtime_only_rescan_touches_no_review_table(self, setup: Setup) -> None:
         index, root, paths, ids = setup
@@ -67,14 +79,14 @@ class TestRescan:
         idle = _traced_scan(index, root)
         # The rescan really re-read the files (else this is vacuous).
         assert any(s.lstrip().startswith("UPDATE tracks SET title") for s in idle)
-        assert not [s for s in idle if "curation_" in s]
+        assert not _review_statements(idle)
         assert status_of(index, rid) == cr.OPEN
 
         # Positive control: the same shape of scan with a real change does.
         write_title_to_file(paths[0], "Retitled")
         bump(paths[0])
         changed = _traced_scan(index, root)
-        assert [s for s in changed if "curation_" in s]
+        assert _review_statements(changed)
         assert status_of(index, rid) == cr.STALE
 
     def test_a_genre_only_change_is_not_stale(self, setup: Setup) -> None:
@@ -84,7 +96,7 @@ class TestRescan:
         bump(paths[0])
         statements = _traced_scan(index, root)
         assert index.get_track_by_id(ids[0]).genre == "Jazz"  # type: ignore[union-attr]
-        assert not [s for s in statements if "curation_" in s]
+        assert not _review_statements(statements)
         assert status_of(index, rid) == cr.OPEN
 
 

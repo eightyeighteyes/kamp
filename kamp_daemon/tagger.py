@@ -136,51 +136,13 @@ class TrackInfo:
     artist: str = ""
 
 
-def is_tagged(path: Path) -> bool:
-    """Return True if *path* already has a MusicBrainz Release ID tag.
-
-    The MBID is written only after a successful full tag pass, so its presence
-    implies all other tags were written in the same run.  Returns False on any
-    read error so callers can safely fall through to the full tagging path.
-    """
-    try:
-        suffix = path.suffix.lower()
-        if suffix == ".mp3":
-            tags = id3.ID3(str(path))
-            frame = tags.get("TXXX:MusicBrainz Album Id") or tags.get(
-                "TXXX:MusicBrainz Release Id"
-            )
-            return bool(frame and str(frame))
-        if suffix == ".m4a":
-            audio = mutagen.mp4.MP4(str(path))
-            if audio.tags is None:
-                return False
-            vals = audio.tags.get(
-                "----:com.apple.iTunes:MusicBrainz Album Id"
-            ) or audio.tags.get("----:com.apple.iTunes:MusicBrainz Release Id")
-            return bool(vals)
-        if suffix == ".flac":
-            audio = mutagen.flac.FLAC(str(path))
-            if audio.tags is None:
-                return False
-            vals = audio.tags.get("MUSICBRAINZ_ALBUMID")
-            return bool(vals and vals[0])
-        if suffix == ".ogg":
-            ogg = mutagen.oggvorbis.OggVorbis(str(path))
-            if ogg.tags is None:
-                return False
-            vals = ogg.tags.get("MUSICBRAINZ_ALBUMID")
-            return bool(vals and vals[0])
-    except Exception:
-        pass
-    return False
-
-
 def read_release_mbids(path: Path) -> tuple[str, str]:
     """Return (release_mbid, release_group_mbid) from an already-tagged file.
 
-    Used by the pipeline skip path to recover the MBIDs needed for artwork
-    without re-querying MusicBrainz.  Returns ("", "") on any read error.
+    KAMP-862: the pipeline reads each file's release MBID with it; when
+    every readable file claims one, the release is ranked by MBID
+    (``rank_by_mbid``) instead of searched. Returns ("", "") on any read
+    error.
     """
     try:
         suffix = path.suffix.lower()
@@ -1119,18 +1081,25 @@ def _hydrate(mbids: list[str]) -> list[dict[str, Any]]:
     """Full release dicts for *mbids*, in order; missing and unparseable
     releases are skipped (the vinyl "A1" case is parsed, see _parse_release).
     A transient MusicBrainz failure still raises, as before KAMP-76: a
-    network error must not quietly change which release is chosen."""
+    network error must not quietly change which release is chosen.
+
+    KAMP-862: only the body's parse is skipped on ValueError/KeyError. A
+    ValueError from the transport itself (the broker refusing a function,
+    a programming error) used to be swallowed here as "unparseable", so
+    a broken broker read as "no release found"; it now propagates, like
+    ``_first_usable_release`` always let it."""
     raws: list[dict[str, Any]] = []
     for mbid in mbids:
         try:
             detail = _mb_call(
                 musicbrainzngs.get_release_by_id, mbid, includes=_RELEASE_INCLUDES
             )
-            raw: dict[str, Any] = detail["release"]
-            _parse_release(raw)
         except ReleaseNotFoundError:
             logger.debug("Candidate release %s not found; skipped", mbid)
             continue
+        try:
+            raw: dict[str, Any] = detail["release"]
+            _parse_release(raw)
         except (ValueError, KeyError) as exc:
             logger.debug("Skipping candidate release %s: %s", mbid, exc)
             continue

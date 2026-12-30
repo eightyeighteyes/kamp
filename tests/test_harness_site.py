@@ -598,3 +598,58 @@ def test_the_tag_compare_child_counts_a_caa_call_once(
         "blocked",
         "{'coverartarchive.org': 1}",
     ]
+
+
+# ---------------------------------------------------------- KAMP-862 retries
+
+_BROKER_PROBE = """
+    from kamp_daemon.mb_broker import BrokerConfig
+    print(BrokerConfig().inner_retries, BrokerConfig.inner_retries)
+"""
+
+
+def test_the_retries_knob_reaches_a_new_broker_config(
+    env: dict[str, str], layout: ScratchLayout
+) -> None:
+    env = {**env, "KAMP_HARNESS_MB_INNER_RETRIES": "1"}
+    result = _run(_BROKER_PROBE, env)
+    assert result.returncode == 0, result.stderr
+    # The instance takes 1; the frozen class attribute is untouched (setting
+    # it is the mistake the hook exists to avoid).
+    assert result.stdout.split() == ["1", "8"]
+    markers = list(layout.markers.glob("broker-config.*"))
+    assert len(markers) == 1
+    record = json.loads(markers[0].read_text())
+    assert (record["requested"], record["inner_retries"]) == (1, 1)
+
+
+def test_the_retries_knob_control_keeps_production_s_default(
+    env: dict[str, str], layout: ScratchLayout
+) -> None:
+    result = _run(_BROKER_PROBE, env)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["8", "8"]
+    assert not list(layout.markers.glob("broker-config.*"))
+
+
+def test_a_retries_knob_below_one_is_refused(env: dict[str, str]) -> None:
+    result = _run(_BROKER_PROBE, {**env, "KAMP_HARNESS_MB_INNER_RETRIES": "0"})
+    assert result.returncode == 70
+    assert "below 1" in result.stderr
+
+
+def test_set_init_default_rewrites_a_frozen_dataclass_default() -> None:
+    from dataclasses import dataclass
+
+    from scripts.harness._site.sitecustomize import set_init_default
+
+    @dataclass(frozen=True)
+    class Knobs:
+        a: int = 1
+        b: int = 2
+        c: str = "x"
+
+    set_init_default(Knobs, "b", 9)
+    assert (Knobs().a, Knobs().b, Knobs().c) == (1, 9, "x")
+    with pytest.raises(LookupError):
+        set_init_default(Knobs, "nope", 0)

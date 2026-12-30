@@ -74,16 +74,12 @@ def test_every_expected_reason_is_a_real_code_in_order() -> None:
         "hold",
         "exempt",
         "not measured: cache miss",
-        "not measured: no candidate path",
     }
-    # Every one of the seven, and every internal code, has a control, except
-    # KAMP-874's three lookup codes: decide() produces none of them until
-    # KAMP-862 decides with the source and the lookup outcome, which must
-    # then add a control for each (and drop this exclusion).
-    kamp_862 = {"album_search_only", "lookup_failed", "lookup_refused"}
+    # Every one of the seven, and every internal code, has a control
+    # (KAMP-862 added E19-E21 for the lookup codes and dropped the
+    # exclusion KAMP-874 left for them).
     seen = {r for s in ev.EVIDENCE_CONTROLS for r in s.reasons}
-    assert seen == {r.value for r in ae.Reason} - kamp_862
-    assert kamp_862 <= {r.value for r in ae.Reason}
+    assert seen == {r.value for r in ae.Reason}
 
 
 def test_the_control_albums_carry_their_damage(tmp_path: Path) -> None:
@@ -102,10 +98,24 @@ def test_the_control_albums_carry_their_damage(tmp_path: Path) -> None:
     assert [t.read_ok for t in broken] == [True] * 4 + [False]
     assert sum(1 for t in tracks("E11-bandcamp") if t.sale_item_id) == 1
     assert tracks("E12-user-title")[0].title == ev.USER_TITLE
-    assert all(t.release_mbid for t in tracks("E15-already-tagged"))
+    claimed = {s.name for s in ev.EVIDENCE_CONTROLS if s.claimed}
+    assert claimed == {
+        "E15-already-tagged",
+        "E19-lookup-unavailable",
+        "E20-tagged-ep",
+        "E21-lookup-refused",
+    }
+    for name in claimed:
+        assert {t.release_mbid for t in tracks(name)} == {
+            ev._mbid(by_name[name].release)
+        }
     assert not any(
-        t.release_mbid for n in by_name if not n.startswith("E15-") for t in tracks(n)
+        t.release_mbid for n in by_name if n not in claimed for t in tracks(n)
     )
+    assert ev.forced_statuses() == {
+        f"/ws/2/release/{ev._mbid(by_name['E19-lookup-unavailable'].release)}": 503,
+        f"/ws/2/release/{ev._mbid(by_name['E21-lookup-refused'].release)}": 400,
+    }
     for name in ("E13-album-search-only", "E16-first-lookup-gone"):
         assert all(" Unlisted " in t.title for t in tracks(name))
     clean = audio_files(tmp_path / by_name["E1-clean"].key)[0]
@@ -161,13 +171,18 @@ def test_the_tier_two_controls_are_pinned_against_the_served_release(
             release=ae.release_values(raw),
             normalization=assess_album(tags),
             pairing=pairing,
+            source="album_search",
         )
         decision = ae.decide(evidence).to_json()
         assert ranking.best.evidence == pytest.approx(
             ev._per_control(ev.TIER_TWO_EVIDENCE, spec), abs=0.005
         )
         assert ae.match_confidence(evidence.match) == "confident", spec.name
-        assert (decision["outcome"], decision["reasons"]) == ("auto_fix", [])
+        # KAMP-862: confident, and flagged for its source.
+        assert (decision["outcome"], decision["reasons"]) == (
+            "fix_and_flag",
+            ["album_search_only"],
+        )
         assert decision["mb_values"]
     # E16's ghost is listed first by the album search and 404s on lookup.
     e16 = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith("E16-"))
@@ -201,7 +216,6 @@ def test_the_artist_controls_are_pinned_against_the_served_release(
         match_release_tracks,
         observed_tracks,
     )
-    from kamp_daemon.pipeline_impl import _mb_tags_conflict
 
     ev.build_evidence_controls(tmp_path)
     catalogue = ev.stand_in_catalogue()
@@ -225,7 +239,8 @@ def test_the_artist_controls_are_pinned_against_the_served_release(
         ranking = rank_releases(observed_tracks(hints), [raw])
         matches = match_release_tracks(hints, release)
         enriched = [_apply_release(h, release, m) for h, m in zip(hints, matches)]
-        assert _mb_tags_conflict(hints, enriched) is (not spec.written), spec.name
+        # KAMP-862 removed the gate: every artist control is written.
+        assert spec.written, spec.name
         written = (
             [e.artist for e in enriched] if spec.written else [h.artist for h in hints]
         )
@@ -247,6 +262,68 @@ def test_the_artist_controls_are_pinned_against_the_served_release(
             spec.status,
             spec.reasons,
         ), spec.name
+
+
+def test_the_claimed_controls_are_pinned_against_the_served_release(
+    tmp_path: Path,
+) -> None:
+    # KAMP-862, before the first run: E15 and E20 are ranked by their
+    # claimed MBID (one candidate, source "mbid") and decided by the served
+    # body; E19 and E21 never get one (forced 503 / 400), so they hold.
+    import musicbrainzngs.mbxml as mbxml
+
+    from kamp_core.release_scoring import rank_releases
+    from kamp_core.tag_reader import read_album_tags
+    from kamp_daemon import tagger
+    from kamp_daemon.ext.builtin.musicbrainz import (
+        match_release_tracks,
+        observed_tracks,
+    )
+
+    ev.build_evidence_controls(tmp_path)
+    catalogue = ev.stand_in_catalogue()
+    for spec in ev.EVIDENCE_CONTROLS:
+        if not spec.claimed:
+            continue
+        root = tmp_path / spec.key
+        files = audio_files(root)
+        tags = read_album_tags(root, files)
+        if spec.force:
+            lookup = {503: "failed", 400: "refused"}[spec.force]
+            evidence = ae.build_album_evidence(tags, None, lookup=lookup)
+        else:
+            hints = [tagger.read_track_metadata_from_file(p) for p in files]
+            body = catalogue.release_xml(
+                ev._mbid(spec.release), inc=tagger._RELEASE_INCLUDES
+            )
+            assert body is not None
+            raw = mbxml.parse_message(body)["release"]
+            matches = match_release_tracks(hints, tagger._parse_release(raw))
+            evidence = ae.build_album_evidence(
+                tags,
+                rank_releases(observed_tracks(hints), [raw]),
+                release=ae.release_values(raw),
+                source="mbid",
+                pairing={
+                    p.relative_to(root).as_posix(): (m.disc, m.number)
+                    for p, m in zip(files, matches)
+                    if m is not None
+                },
+            )
+        decision = ae.decide(evidence).to_json()
+        assert (decision["outcome"], tuple(decision["reasons"])) == (
+            spec.status,
+            spec.reasons,
+        ), spec.name
+
+
+def test_a_forced_status_is_read_as_the_decision_not_a_miss() -> None:
+    rec = _record("hold", codes=(503,), reasons=("lookup_failed",))
+    assert ev.classify(rec) == "not measured: upstream failure"
+    assert ev.classify(rec, forced=True) == "hold"
+    rec = _record("hold", codes=(400,), reasons=("lookup_refused",))
+    assert ev.classify(rec) == "not measured: cache miss"
+    assert ev.classify(rec, forced=True) == "hold"
 
 
 def test_withheld_keys_answer_as_a_miss_even_when_cached(tmp_path: Path) -> None:
@@ -338,12 +415,21 @@ def _as_expected(
         extra["tier"] = "ranked"
         lookups = ev._per_control(ev.TIER_TWO_LOOKUPS, spec)
         extra["mb_calls"] = ["search_releases"] + ["get_release_by_id"] * lookups
+    if spec.claimed:
+        # KAMP-862: one lookup by the claimed MBID (E19's 503 is retried),
+        # decided by the product itself.
+        extra["mb_calls"] = ["get_release_by_id"] * (4 if spec.force == 503 else 1)
+        extra["decided_by"] = "product"
+        if spec.force:
+            extra["tier"] = "none"
     mb = [["01.mp3", "title", "x"]] if status in ("auto_fix", "fix_and_flag") else []
     codes: tuple[int, ...] = ()
     if status == "not measured: cache miss":
         codes = (400,)
     elif spec.name.startswith("E16-"):
         codes = (404,)  # the ghost's lookup: an answer, not a miss
+    elif spec.force:
+        codes = (spec.force,)
     record = _record(
         status if status in ev.OUTCOMES or status == "exempt" else "hold",
         codes=codes,
@@ -353,6 +439,8 @@ def _as_expected(
         **extra,
     )
     record["evidence"]["match"]["margin"] = 0.0 if spec.name.startswith("E2-") else 0.2
+    if spec.claimed and not spec.force:
+        record["evidence"]["match"]["source"] = "mbid"
     if tier_two:
         record["evidence"]["match"].update(
             margin=None,
@@ -395,10 +483,11 @@ def _disk(
 @pytest.mark.parametrize(
     ("rule", "failing"),
     [
-        # main's rule: the release artist on every written track.
-        ("release-artist", {"E17-", "E18-", "E18b-"}),
+        # main's rule: the release artist on every written track. KAMP-862
+        # writes E17b too (the gate is gone), so it fails both rules now.
+        ("release-artist", {"E17-", "E17b-", "E18-", "E18b-"}),
         # A dropped include: no credit, every file keeps its artist.
-        ("file-artist", {"E17-", "E18-", "E18b-"}),
+        ("file-artist", {"E17-", "E17b-", "E18-", "E18b-"}),
     ],
 )
 def test_an_artist_control_fails_both_wrong_rules(rule: str, failing: set[str]) -> None:
@@ -421,17 +510,45 @@ def test_an_artist_control_fails_both_wrong_rules(rule: str, failing: set[str]) 
         assert outcome.passed is not expected_fail, (rule, spec.name, outcome.detail)
 
 
-def test_a_compilation_the_gate_holds_fails_if_anything_is_written() -> None:
+def test_a_compilation_left_unwritten_fails_its_control() -> None:
+    # KAMP-862: E17b is written now; the old gate's shape (nothing written,
+    # the files' own artists) fails it.
     spec = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith("E17b-"))
     record = _as_expected(spec)
     record["evidence"]["on_disk"] = _disk(
-        spec, [spec.credit(i) for i in range(1, 6)], written=True
+        spec, [spec.file_artist(i) for i in range(1, 6)], written=False
     )
     (outcome,) = [
         o for o in ev.check_evidence_controls({spec.key: record}) if o.name == spec.name
     ]
     assert not outcome.passed and "artists on disk" in outcome.detail
     assert "release ids on disk" in outcome.detail
+
+
+@pytest.mark.parametrize(
+    ("name", "change", "problem"),
+    [
+        # mutant-rank-by-search: searches before the lookup.
+        (
+            "E15-",
+            {"mb_calls": ["search_recordings", "get_release_by_id"]},
+            "release lookups only",
+        ),
+        ("E15-", {"mb_calls": []}, "0 release lookups"),
+        ("E15-", {"decided_by": "child"}, "no decision of its own"),
+        ("E21-", {"http_codes": []}, "http_codes []"),
+    ],
+)
+def test_a_claimed_control_fails_on_its_lookup(
+    name: str, change: dict[str, Any], problem: str
+) -> None:
+    spec = next(s for s in ev.EVIDENCE_CONTROLS if s.name.startswith(name))
+    record = _as_expected(spec)
+    record["evidence"].update(change)
+    (outcome,) = [
+        o for o in ev.check_evidence_controls({spec.key: record}) if o.name == spec.name
+    ]
+    assert not outcome.passed and problem in outcome.detail
 
 
 def test_an_evidence_proposal_of_the_album_artist_fails_its_control() -> None:

@@ -97,6 +97,8 @@ class KampMusicBrainzTagger(BaseTagger):
         self,
         tracks: list[TrackMetadata],
         copy_keys: Sequence[str] | None = None,
+        *,
+        claimed_mbids: Sequence[str] | None = None,
     ) -> Resolution:
         """Choose a release for *tracks*, pair them with it, and apply it.
 
@@ -104,13 +106,22 @@ class KampMusicBrainzTagger(BaseTagger):
         this call's ``enriched``. ``choose_release`` is read through the
         module at call time, so the tag-compare evidence child's spy on it
         (and ``tests/mb_stubs.stub_choose``) fire.
+
+        KAMP-862: *claimed_mbids* (the release MBIDs the files carry, when
+        every readable file carries one) ranks those releases with
+        ``tagger.rank_by_mbid`` instead, one lookup per distinct MBID and no
+        search; also read through the module.
         """
         # Lazy import: probe runs at module import time; keep module-level clean.
         from kamp_daemon import tagger
 
-        # Let TaggingError propagate — the host (pipeline_impl.py) is responsible
-        # for deciding whether to quarantine on lookup failure.
-        choice = tagger.choose_release(observed_tracks(tracks))
+        # Let TaggingError propagate — the host (pipeline_impl.py) decides
+        # what a lookup failure means (KAMP-862: a hold).
+        observed = observed_tracks(tracks)
+        if claimed_mbids is not None:
+            choice = tagger.rank_by_mbid(observed, list(claimed_mbids))
+        else:
+            choice = tagger.choose_release(observed)
         release = choice.release
         matches = match_release_tracks(tracks, release, copy_keys)
         enriched = [_apply_release(t, release, m) for t, m in zip(tracks, matches)]

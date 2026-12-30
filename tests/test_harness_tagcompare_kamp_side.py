@@ -76,11 +76,12 @@ def test_the_pipeline_tags_and_moves_an_album_in_a_guarded_child(
     # KAMP-836: the missing totals become the file count (4) before the lookup.
     # KAMP-76: the child records the scored choice. Four files: the
     # four-track edition beats the six-track one on track count alone (the
-    # fake MP3s have no length, so duration is unknown).
+    # fake MP3s have no length, so duration is unknown). KAMP-862: unknown
+    # durations are never confident, so the match is written and flagged.
     assert result.outcomes == [
         {
             "item": ITEM,
-            "outcome": "tagged",
+            "outcome": "fixed-and-flagged",
             "error": "",
             "local_repair": "4",
             "release_score": {

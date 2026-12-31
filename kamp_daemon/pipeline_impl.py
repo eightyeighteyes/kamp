@@ -592,6 +592,8 @@ class _Decided:
     #: What this import wrote that undo can't restore (NOT_UNDOABLE names);
     #: the artwork step adds ``artwork`` when the Cover Art Archive's was used.
     not_undoable: list[str] = field(default_factory=list)
+    #: The top ranked releases for the review (KAMP-845, evidence version 2).
+    candidates: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _lookup_outcome(exc: BaseException) -> "LookupOutcome":
@@ -750,7 +752,44 @@ def _tag_by_evidence(
         rg_mbid=rg_mbid,
         title=title or directory.name,
         not_undoable=list(not_undoable),
+        candidates=(
+            _candidates(resolution.choice, ranking)
+            if resolution is not None and ranking is not None
+            else []
+        ),
     )
+
+
+def _candidates(choice: Any, ranking: Any) -> list[dict[str, Any]]:
+    """The ranked releases the review keeps (KAMP-845), best first.
+
+    Each with its KAMP-76 score and its values, so the Review API can show
+    and re-diff any of them without a MusicBrainz request. A choice built
+    without ``top_raws`` (a hand-built one) keeps its best release only.
+    Never raises: a candidate list is bookkeeping, like the review.
+    """
+    from kamp_core.curation_proposal import candidates_json  # noqa: PLC0415
+
+    try:
+        scores = {c.mbid: c for c in ranking.ranked}
+        raws = list(choice.top_raws) or [choice.best_raw]
+        ranked = []
+        for raw in raws:
+            if not raw:
+                continue
+            score = scores.get(str(raw.get("id", "")))
+            ranked.append(
+                (
+                    album_evidence.release_values(raw),
+                    str(raw.get("country") or (score.country if score else "")),
+                    score.score if score else None,
+                    score.evidence if score else None,
+                )
+            )
+        return candidates_json(ranked)
+    except Exception:
+        logger.warning("Recording the review's candidates failed", exc_info=True)
+        return []
 
 
 def _write_decision(
@@ -858,6 +897,7 @@ def _pending_review(
             "evidence": cr.to_jsonable(decided.evidence),
             "not_undoable": list(decided.not_undoable),
             "candidate_mbid": decided.mbid,
+            "candidates": list(decided.candidates),
         }
         return index.add_pending_review(payload, members, changes)
     except Exception:

@@ -5213,6 +5213,10 @@ class LibraryIndex:
         evidence = {
             "album": payload.get("evidence"),
             "not_undoable": list(payload.get("not_undoable", [])),
+            # KAMP-845 (evidence version 2): the import's top ranked
+            # releases. A row an older pipeline left has none, and reads as
+            # a version 1 row would (the best release in the evidence).
+            "candidates": list(payload.get("candidates", [])),
         }
         try:
             self._conn.execute("BEGIN IMMEDIATE")

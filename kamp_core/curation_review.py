@@ -256,6 +256,23 @@ CLAIM_UNDO = "undo"
 CLAIM_ACCEPT = "accept"
 
 
+class ReleaseUnavailable(Exception):
+    """MusicBrainz could not answer a release fetch (KAMP-845).
+
+    Raised by the daemon's fetch for the Review API, so ``kamp_core``
+    never imports the tagger. *retry_after* is the server's Retry-After in
+    seconds when one was visible (an in-process 429/503), else None.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class ReleaseNotFound(Exception):
+    """MusicBrainz has no release with that MBID (a 404, or a 400/401)."""
+
+
 def claim_refusal(kind: str | None) -> ProposalCheck:
     """The refusal for a claim another writer holds (undo unless said)."""
     return refuse(ACCEPT_IN_PROGRESS if kind == CLAIM_ACCEPT else UNDO_IN_PROGRESS)

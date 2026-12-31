@@ -718,25 +718,27 @@ test('the still frame is the same whatever the clock, the seed, the track or the
     createLazerfaceState(1),
     frame({ atRest: true, still: true, elapsed: 37 })
   )
+  // Stroke across a beam of the still frame itself, then hold, so a pulse the
+  // rest frame let through would have a frame to show on (mutation pass).
+  const rest = stillFrame()
+  const p0 = toDom(onBeam(rest, 3, 0.8, -0.02))
+  const p1 = toDom(onBeam(rest, 3, 0.8, 0.02))
   const st = createLazerfaceState(2)
-  const [p0, p1] = strokeAcross(2, 500, 3, 0.8)
-  lazerfaceUniforms(
-    st,
-    frame({ atRest: true, still: true, elapsed: 500, pointerAt: p0, pointerActive: 1 })
-  )
-  const b = lazerfaceUniforms(
-    st,
-    frame({
-      atRest: true,
-      still: true,
-      elapsed: 500,
-      trackChanges: 9,
-      pointerAt: p1,
-      pointerActive: 1
-    })
-  )
-  assert.deepEqual(a, b)
-  assert.ok(allOff(b.pulses), 'reduced motion ignores the cursor')
+  for (const at of [p0, p1, p1]) {
+    const b = lazerfaceUniforms(
+      st,
+      frame({
+        atRest: true,
+        still: true,
+        elapsed: 500,
+        trackChanges: 9,
+        pointerAt: at,
+        pointerActive: 1
+      })
+    )
+    assert.ok(allOff(b.pulses), 'reduced motion ignores the cursor')
+    assert.deepEqual(a, b)
+  }
   assert.deepEqual(stillFrame(), stillFrame())
 })
 

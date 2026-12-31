@@ -241,9 +241,9 @@ def test_the_evidence_proposes_no_artist_without_a_credit() -> None:
     assert [t.artist for t in values.media[0].tracks] == ["", "", ""]
     assert values.album_artist == LEAD
     track = values.media[0].tracks[0]
-    # _track_values drops "", so no artist is proposed for the track at all.
-    assert "artist" not in ae._track_values(values, track)
-    assert ae._track_values(values, track)["album_artist"] == LEAD
+    # track_values drops "", so no artist is proposed for the track at all.
+    assert "artist" not in ae.track_values(values, track)
+    assert ae.track_values(values, track)["album_artist"] == LEAD
 
 
 # ---------------------------------------------------- through the pipeline

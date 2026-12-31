@@ -261,7 +261,7 @@ class ReleaseTrack:
     position: int
     title: str
     #: The track's own credit; "" when the body has none (never the album
-    #: artist, KAMP-866), which ``_track_values`` then leaves unproposed.
+    #: artist, KAMP-866), which ``track_values`` then leaves unproposed.
     artist: str
     recording_mbid: str
     #: Seconds, 0.0 when MusicBrainz has no length.
@@ -371,6 +371,79 @@ def release_values(raw: Mapping[str, Any]) -> ReleaseValues:
         original_date=str(group.get("first-release-date", "") or ""),
         label=next((name for name in labels if name), ""),
         release_group_mbid=str(group.get("id", "") or ""),
+        media=tuple(media),
+    )
+
+
+def release_values_to_json(values: ReleaseValues) -> dict[str, Any]:
+    """*values* as plain JSON (KAMP-845 stores the top candidates' values)."""
+    return {
+        "mbid": values.mbid,
+        "title": values.title,
+        "album_artist": values.album_artist,
+        "date": values.date,
+        "original_date": values.original_date,
+        "label": values.label,
+        "release_group_mbid": values.release_group_mbid,
+        "media": [
+            {
+                "position": m.position,
+                "format": m.format,
+                "track_count": m.track_count,
+                "tracks": [
+                    {
+                        "disc": t.disc,
+                        "position": t.position,
+                        "title": t.title,
+                        "artist": t.artist,
+                        "recording_mbid": t.recording_mbid,
+                        "length": t.length,
+                    }
+                    for t in m.tracks
+                ],
+            }
+            for m in values.media
+        ],
+    }
+
+
+def release_values_from_json(data: Mapping[str, Any]) -> ReleaseValues:
+    """The inverse of :func:`release_values_to_json`.
+
+    Also reads the ``to_jsonable`` form the evidence has stored since
+    KAMP-862 (``evidence.album.match.release``): the same keys, so a pre-845
+    review's best release is usable without a MusicBrainz request. A
+    missing key reads as empty, never raises: stored rows outlive builds.
+    """
+    media = []
+    for m in data.get("media") or []:
+        tracks = tuple(
+            ReleaseTrack(
+                disc=int(t.get("disc") or 0),
+                position=int(t.get("position") or 0),
+                title=str(t.get("title") or ""),
+                artist=str(t.get("artist") or ""),
+                recording_mbid=str(t.get("recording_mbid") or ""),
+                length=float(t.get("length") or 0.0),
+            )
+            for t in m.get("tracks") or []
+        )
+        media.append(
+            ReleaseMedium(
+                position=int(m.get("position") or 0),
+                format=str(m.get("format") or ""),
+                track_count=int(m.get("track_count") or len(tracks)),
+                tracks=tracks,
+            )
+        )
+    return ReleaseValues(
+        mbid=str(data.get("mbid") or ""),
+        title=str(data.get("title") or ""),
+        album_artist=str(data.get("album_artist") or ""),
+        date=str(data.get("date") or ""),
+        original_date=str(data.get("original_date") or ""),
+        label=str(data.get("label") or ""),
+        release_group_mbid=str(data.get("release_group_mbid") or ""),
         media=tuple(media),
     )
 
@@ -846,8 +919,12 @@ def _user_owned(evidence: AlbumEvidence, rel: str, name: str) -> bool:
     return source is not None and not mb_may_overwrite(parse_source(source))
 
 
-def _track_values(release: ReleaseValues, track: ReleaseTrack) -> dict[str, MbValue]:
-    """What MusicBrainz writes on one track (empty values are never written)."""
+def track_values(release: ReleaseValues, track: ReleaseTrack) -> dict[str, MbValue]:
+    """What MusicBrainz writes on one track (empty values are never written).
+
+    Public since KAMP-845: the Review API proposes exactly what the import
+    would have written, so both read this one rule.
+    """
     medium = next(m for m in release.media if m.position == track.disc)
     values: dict[str, MbValue] = {
         "title": track.title,
@@ -869,7 +946,7 @@ def _track_values(release: ReleaseValues, track: ReleaseTrack) -> dict[str, MbVa
     return {k: v for k, v in values.items() if v != "" and k in MB_OVERWRITE}
 
 
-def _release_level_values(release: ReleaseValues) -> dict[str, MbValue]:
+def release_level_values(release: ReleaseValues) -> dict[str, MbValue]:
     """What MusicBrainz writes on a track it can't place on the release.
 
     The album-level values only, as the live writer always gave an
@@ -909,9 +986,9 @@ def _mb_values(
         track = release.track_at(*place) if place is not None else None
         # KAMP-862: an unpaired track still gets the release-level values.
         proposed = (
-            _track_values(release, track)
+            track_values(release, track)
             if track is not None
-            else _release_level_values(release)
+            else release_level_values(release)
         )
         for name, value in proposed.items():
             # TrackTags has no label, so a user label is never known equal.

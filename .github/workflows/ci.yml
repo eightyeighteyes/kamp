@@ -136,12 +136,17 @@ jobs:
       - name: Run macOS sandbox tests
         run: poetry run pytest tests/test_extension_sandbox_macos.py tests/test_extension_sandbox_common.py -v --no-cov
 
-      # The harness guard tests (KAMP-815). Only macOS can show the keychain
-      # block doing anything: on Linux macos_keychain never loads, so the
-      # darwin positive control (the module loads without the harness) runs
-      # here or nowhere. The e2e tests stay deselected (no mpv on runners).
+      # The harness keychain guard (KAMP-815), narrowed to what only macOS can
+      # show (KAMP-872). On Linux macos_keychain never loads, so `_mac_kc is
+      # None` holds trivially: the two guard tests below (probe, direct import)
+      # prove the block only where the module could otherwise load, and the
+      # darwin control proves it does load without the harness. All three run
+      # here or nowhere. The rest of tests/test_harness_*.py is platform-neutral
+      # and already runs in the Linux `python` job. Node ids are pinned so a
+      # rename fails here instead of selecting nothing; tests/test_ci_macos_gate.py
+      # checks that each id exists.
       - name: Run harness guard tests
-        run: poetry run pytest tests/test_harness_*.py -v --no-cov
+        run: poetry run pytest tests/test_harness_site.py::test_keychain_modules_are_unreachable_under_the_harness tests/test_harness_site.py::test_direct_keychain_import_raises_under_the_harness tests/test_harness_site.py::test_darwin_control_keychain_loads_without_the_harness -v --no-cov
 
   # Ends the run early when sandbox-macos never gets a macOS runner (KAMP-870).
   # GitHub has no per-job queue timeout and cannot re-run one job from inside

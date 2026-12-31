@@ -29,6 +29,8 @@ export type ReviewEntry = {
   /** A refresh was asked for during a pick, and still has to run. */
   queued: boolean
   note: string
+  /** Why the last action on this album did not go through (KAMP-847). */
+  problem: string
   /** When the MusicBrainz state arrived (Unix seconds), for its countdown. */
   receivedAt: number
 }
@@ -43,6 +45,7 @@ export const EMPTY_ENTRY: ReviewEntry = {
   refused: null,
   queued: false,
   note: '',
+  problem: '',
   receivedAt: 0
 }
 
@@ -79,7 +82,8 @@ export const startPick = (e: ReviewEntry, seq: number, mbid: string): ReviewEntr
   seq,
   picking: mbid,
   failed: false,
-  note: ''
+  note: '',
+  problem: ''
 })
 
 const settled = { loading: false, failed: false, picking: null, refused: null, queued: false }
@@ -141,6 +145,46 @@ export function landFailure(e: ReviewEntry, seq: number): ReviewEntry {
   if (seq !== e.seq) return e
   return { ...e, ...settled, refused: e.refused, failed: true }
 }
+
+// ---------------------------------------------------------------- accept (KAMP-847)
+// An accept takes a sequence number too: a read sent before it describes the
+// album before the write, and must not land over the reply.
+
+export const startAccept = (e: ReviewEntry, seq: number): ReviewEntry => ({
+  ...e,
+  seq,
+  loading: false,
+  queued: false,
+  note: '',
+  problem: ''
+})
+
+/** Some tracks failed. The item's default release is the one that was written,
+ * so nothing is picked any more and a retry stays on it. */
+export function landPartial(
+  e: ReviewEntry,
+  seq: number,
+  item: ReviewItem,
+  now: number
+): ReviewEntry {
+  if (seq !== e.seq) return e
+  return { ...e, ...settled, item, picked: null, receivedAt: now }
+}
+
+/** Nothing was written: *item* is the new difference for the same release. */
+export function landChanged(
+  e: ReviewEntry,
+  seq: number,
+  item: ReviewItem,
+  problem: string,
+  now: number
+): ReviewEntry {
+  if (seq !== e.seq) return e
+  return { ...e, ...settled, item, problem, receivedAt: now }
+}
+
+export const landProblem = (e: ReviewEntry, seq: number, problem: string): ReviewEntry =>
+  seq !== e.seq ? e : { ...e, ...settled, refused: e.refused, problem }
 
 /**
  * Whether *c* can be chosen now. A stored release always can. One that must be

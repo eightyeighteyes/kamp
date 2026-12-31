@@ -71,6 +71,12 @@ export type ReviewTrackProposal = {
   matches: string[]
 }
 
+export type ReviewTrackResult = {
+  track_id: number
+  status: string
+  message: string
+}
+
 export type ReviewItem = ReviewRow & {
   tracks: ReviewTrack[]
   candidates: ReviewCandidate[]
@@ -90,7 +96,8 @@ export type ReviewItem = ReviewRow & {
     undoable: boolean
   }[]
   not_undoable: string[]
-  last_apply: unknown
+  /** What the last accept did, per track; null when none is standing. */
+  last_apply: ReviewTrackResult[] | null
   last_undo: unknown
   musicbrainz: { available: boolean; retry_after: number }
   check?: { ok: boolean; code: string | null; message: string | null }
@@ -415,6 +422,26 @@ export function unplacedTracks(item: ReviewItem): string[] {
   const name = namer(item)
   const unplaced = item.proposal.tracks.filter((t) => !t.placed)
   return inAlbumOrder(item, unplaced, (t) => t.track_id).map((t) => name(t.track_id))
+}
+
+/**
+ * The tracks the last accept could not write (KAMP-847). *total* is the tracks
+ * it tried. From the review itself, so it is still there after a restart.
+ */
+export function failedTracks(item: ReviewItem): {
+  total: number
+  failed: { id: number; name: string; message: string }[]
+} {
+  const results = item.last_apply ?? []
+  const name = namer(item)
+  return {
+    total: results.length,
+    failed: inAlbumOrder(
+      item,
+      results.filter((r) => r.status === 'failed'),
+      (r) => r.track_id
+    ).map((r) => ({ id: r.track_id, name: name(r.track_id), message: r.message }))
+  }
 }
 
 // ---------------------------------------------------------------- candidates

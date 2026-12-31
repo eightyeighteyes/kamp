@@ -18,6 +18,7 @@ import {
   reviewPaneState,
   selectionAfter,
   stepSelection,
+  failedTracks,
   unplacedTracks
 } from './reviewView.ts'
 import type {
@@ -511,4 +512,28 @@ test('the viewed candidate is the one the shown difference belongs to', () => {
   const two = item({ candidates: [candidate('a'), candidate('b')], selected_mbid: 'b' })
   assert.equal(candidateIndex(two), 1)
   assert.equal(candidateIndex(item({ selected_mbid: '' })), -1)
+})
+
+test('the tracks an accept could not write are named in album order, with the count tried', () => {
+  const result = (track_id: number, status: string, message = ''): object => ({
+    track_id,
+    status,
+    message
+  })
+  const partial = item({
+    tracks: [track(9, { track_number: 1 }), track(2), track(3, { track_number: 3 })],
+    last_apply: [
+      result(3, 'failed', 'Writing the file failed.'),
+      result(2, 'written'),
+      result(9, 'failed', 'The file is gone.')
+    ] as ReviewItem['last_apply']
+  })
+  assert.deepEqual(failedTracks(partial), {
+    total: 3,
+    failed: [
+      { id: 9, name: 'Track 1', message: 'The file is gone.' },
+      { id: 3, name: 'Track 3', message: 'Writing the file failed.' }
+    ]
+  })
+  assert.deepEqual(failedTracks(item()), { total: 0, failed: [] })
 })

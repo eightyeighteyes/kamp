@@ -113,7 +113,10 @@ export async function createReviewPage(app, { until, giveUp, realClick, exists }
         ),
         asking: !!el?.querySelector('.review-candidate[aria-busy="true"]'),
         limited: limited
-          ? { left: Number(limited.dataset.retryIn), disabled: limited.getAttribute('aria-disabled') === 'true' }
+          ? {
+              left: Number(limited.dataset.retryIn),
+              disabled: limited.getAttribute('aria-disabled') === 'true'
+            }
           : null
       }
     }, DETAIL)

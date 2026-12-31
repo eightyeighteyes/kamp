@@ -1,6 +1,6 @@
 """Run one renderer driver on the branch and on its controls.
 
-What the KAMP-844, 846 and 847 examples share: a synthetic library per tree, an
+What the KAMP-844, 846, 847 and 884 examples share: a synthetic library per tree, an
 :class:`ElectronRun`, one driver, mutants of the renderer, and the check that
 each tree failed exactly what it must.
 """
@@ -11,15 +11,22 @@ import argparse
 import json
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .controls import ControlMismatch, Outcome, check_controls, mutant, summarize
+from .daemon import IsolatedDaemon
 from .electron import ElectronRun, find_node, linked_node_modules
 from .isolation import REPO_ROOT, HarnessIsolationError
 from .media import SyntheticLibrary
 
 Results = dict[str, list[Outcome]]
+
+
+#: Makes a tree's daemon, as ``ElectronRun(daemon_factory=)`` calls it.
+DaemonFactory = Callable[..., Any]
 
 
 @dataclass(frozen=True)
@@ -42,17 +49,29 @@ class UiExample:
     prepare: Callable[[ElectronRun, str], None] = lambda run, label: None
     #: Extra arguments for the driver.
     driver_args: Callable[[SyntheticLibrary], list[str]] = lambda lib: []
+    #: (the tree's scratch dir) -> what its daemon is made with, and whatever
+    #: that daemon talks to, for as long as the tree runs (KAMP-884).
+    daemon: Callable[[Path], AbstractContextManager[DaemonFactory]] = (
+        lambda scratch: nullcontext(IsolatedDaemon)
+    )
 
     def run_tree(
         self, label: str, ui_dir: Path, scratch: Path, *, build: bool
     ) -> list[Outcome]:
         print(f"[{label}] renderer {ui_dir}", flush=True)
         lib = self.build_fixture(scratch, label)
-        with ElectronRun(
-            scratch / label / "run", ui_dir=ui_dir, seed=lib, build=build
-        ) as run:
-            self.prepare(run, label)
-            result = run.drive([find_node(), str(self.driver), *self.driver_args(lib)])
+        with self.daemon(scratch / label) as factory:
+            with ElectronRun(
+                scratch / label / "run",
+                ui_dir=ui_dir,
+                seed=lib,
+                build=build,
+                daemon_factory=factory,
+            ) as run:
+                self.prepare(run, label)
+                result = run.drive(
+                    [find_node(), str(self.driver), *self.driver_args(lib)]
+                )
         run.report_teardown()
         if not run.teardown_ok:
             bad = [name for name, ok, _ in run.teardown if not ok]

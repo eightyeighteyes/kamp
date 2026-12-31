@@ -10,6 +10,7 @@ import { trackArtPath } from '../../../shared/wishlistTrack'
 import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
 import type { RecheckPlan, RecheckResult } from '../../../shared/recheck'
+import type { ReviewFilter, ReviewItem, ReviewList } from '../../../shared/reviewView'
 
 // One way to obtain a track's bytes (KAMP-537). A track has one row per
 // delivery — a local file and/or a bandcamp stream.
@@ -207,13 +208,17 @@ function _authHeaders(extra?: Record<string, string>): Record<string, string> {
   return token ? { 'X-Kamp-Token': token, ...extra } : { ...extra }
 }
 
-async function post<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
+function _sendPost(path: string, body?: unknown): Promise<Response> {
+  return fetch(`${BASE_URL}${path}`, {
     method: 'POST',
     headers:
       body !== undefined ? _authHeaders({ 'Content-Type': 'application/json' }) : _authHeaders(),
     body: body !== undefined ? JSON.stringify(body) : undefined
   })
+}
+
+async function post<T>(path: string, body?: unknown): Promise<T> {
+  const res = await _sendPost(path, body)
   if (!res.ok) throw new Error(`${res.status} ${res.statusText} — ${path}`)
   return res.json() as Promise<T>
 }
@@ -222,12 +227,7 @@ async function post<T>(path: string, body?: unknown): Promise<T> {
 // post() has ~30 call sites and throws a bare "409 Conflict — <path>", which
 // loses the one thing worth telling the user (KAMP-650).
 async function postWithDetail<T>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    method: 'POST',
-    headers:
-      body !== undefined ? _authHeaders({ 'Content-Type': 'application/json' }) : _authHeaders(),
-    body: body !== undefined ? JSON.stringify(body) : undefined
-  })
+  const res = await _sendPost(path, body)
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`
     try {
@@ -241,6 +241,17 @@ async function postWithDetail<T>(path: string, body?: unknown): Promise<T> {
     throw err
   }
   return res.json() as Promise<T>
+}
+
+// For a route whose refusals carry data the caller shows (KAMP-846: a Review
+// API 503 says when MusicBrainz may be asked again). Any answer resolves; only
+// a request that got none, or a body that isn't JSON, rejects.
+async function postForReply<T>(
+  path: string,
+  body?: unknown
+): Promise<{ ok: boolean; status: number; body: T }> {
+  const res = await _sendPost(path, body)
+  return { ok: res.ok, status: res.status, body: (await res.json()) as T }
 }
 
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -549,7 +560,8 @@ const ACTIVE_VIEWS = [
   'now-playing',
   'downloads',
   'crate',
-  'wishlist'
+  'wishlist',
+  'review'
 ] as const
 export type ActiveView = (typeof ACTIVE_VIEWS)[number]
 
@@ -1363,6 +1375,34 @@ export async function patchTrackMeta(trackId: number, mbRecordingId: string): Pr
     throw new Error(message)
   }
   return res.json() as Promise<Track>
+}
+
+// ---------------------------------------------------------------------------
+// Needs Review (KAMP-845/846)
+// ---------------------------------------------------------------------------
+
+export const getReviews = (status: ReviewFilter): Promise<ReviewList> =>
+  get(`/api/v1/reviews?status=${status}`)
+
+export const getReviewCount = (): Promise<{ open: number }> => get('/api/v1/reviews/count')
+
+export const getReview = (id: number): Promise<ReviewItem> => get(`/api/v1/reviews/${id}`)
+
+export type ReviewPickReply =
+  | { kind: 'item'; item: ReviewItem }
+  | { kind: 'limited'; retryAfter: number; item: ReviewItem | null }
+
+// Compare against another release; writes nothing. MusicBrainz being limited or
+// offline is an answer ('limited'), any other refusal an error.
+export async function pickReviewRelease(id: number, mbid: string): Promise<ReviewPickReply> {
+  const { ok, status, body } = await postForReply<
+    ReviewItem & { code?: string; retry_after?: number; item?: ReviewItem }
+  >(`/api/v1/reviews/${id}/pick`, { release_mbid: mbid })
+  if (ok) return { kind: 'item', item: body }
+  if (status === 503 && body.code === 'musicbrainz_unavailable') {
+    return { kind: 'limited', retryAfter: body.retry_after ?? 0, item: body.item ?? null }
+  }
+  throw new Error(`${status} for a review pick`)
 }
 
 // ---------------------------------------------------------------------------

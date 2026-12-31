@@ -42,9 +42,11 @@ uniform float uArtShown;
 ${GLSL_TITLE_MASK}
 ${GLSL_ART_SKIP}
 
-// The origins sit at least ORIGIN_MARGIN below the pane, so a beam has already
-// travelled 0.15-0.4 pane heights where it enters: spread and fade are tuned for
-// that (wider beams, a longer fade, so they aren't dimmer than the first build's).
+// The origins sit off-screen on a side arc (at least ORIGIN_MARGIN from the pane),
+// so a beam has already travelled 0.15 pane heights or more where it enters, and
+// crosses the pane from the side: spread and fade are tuned for that (wider beams,
+// a longer fade, so they aren't dimmer than the first build's). uOrigin arrives
+// already resolved for this aspect (x over the aspect, as uv).
 const float BEAM_W = 0.0022;       // beam core width at the origin, pane heights
 const float BEAM_SPREAD = 0.006;   // extra core width per pane height travelled
 const float BEAM_GLOW = 0.012;     // halo radius, pane heights

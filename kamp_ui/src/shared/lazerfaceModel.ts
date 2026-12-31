@@ -1,6 +1,6 @@
 // KAMP-867: the pure model behind "Lazerface", a Now Playing background in the
-// style of a laser-portrait photo backdrop: two fans of crisp beams from the
-// bottom corners over a slowly turning grid, on a dark field. Framework-free so `node --test` covers it; the shader in
+// style of a laser-portrait photo backdrop: two fans of crisp beams, one from
+// each side of the pane, over a slowly turning grid, on a dark field. Framework-free so `node --test` covers it; the shader in
 // components/nowplaying/lazerface/lazerfaceSpec.ts only reads what this returns.
 //
 // Rules carried over from the other shader backgrounds (KAMP-774/765/781):
@@ -47,29 +47,60 @@ export const MAX_SIZE_RATE = 0.05
  */
 export const COLOUR_PHASES: readonly number[] = [0, 0.5, 0.25]
 
+// --- origins ------------------------------------------------------------------------
+//
+// Each fan's origin lies off-screen on a circle around the pane centre, on its own
+// side: the left fan anywhere on a 120 degree arc centred on the left direction
+// (upper-left through middle-left to lower-left), the right fan on the mirror arc.
+// The circle is in pane-height space, so where the origin sits in uv depends on
+// the aspect. The state therefore stores the arc angle and the clearance, and
+// `originPane` resolves them with the aspect at frame time (the frame carries it).
+// Blending (re-seed morph) is done on those two numbers, so a morph slides an
+// origin along the arc and never cuts a chord across the pane.
+
+/** Half the arc, rad: the origin's angle from its side's outward direction is within +-this. */
+export const ORIGIN_ARC_HALF = Math.PI / 3
 /**
- * How far below the pane (uv, pane heights) every fan origin sits. Off the pane
- * by construction, so a fan's convergence point is never seen: beams enter from
- * the bottom edge as wide beams.
+ * The least distance (pane heights) any origin sits from the pane, at any aspect
+ * and at any point of the arc, so a fan's convergence point is never seen.
  */
 export const ORIGIN_MARGIN = 0.15
+// The circle's radius is the pane's half-diagonal plus a clearance: the pane lies
+// inside the circle of its half-diagonal, so every point of the arc is at least
+// the clearance away from it, at any aspect, with no per-angle case analysis.
+const ORIGIN_CLEARANCE: [number, number] = [ORIGIN_MARGIN, 0.25]
+// The arc angle drifts by +-ORIGIN_DRIFT on its own slow wave; the base angle leaves
+// room for it, so the origin stays inside the arc at every moment.
+const ORIGIN_DRIFT: [number, number] = [0.06, 0.12]
 
-// The left fan's origin (the right fan mirrors it): below the pane, near the
-// corner. Origins don't move, and a morph blends two points in this box, which
-// stays in it.
-const ORIGIN_X: [number, number] = [0.04, 0.15]
-const ORIGIN_Y: [number, number] = [-0.3, -ORIGIN_MARGIN]
-// The left fan's beam angles (rad, CCW from +x). Each beam lies within
-// centre +- (spread / 2 + 0.02 jitter + 0.16 sweep), here 0.39..1.69 rad. From
-// any origin in the box above that still enters the pane through its bottom edge
-// at every aspect >= 1: a beam reaches y = 0 at x = X + |Y| cot(angle), which is
-// >= 0 while angle <= pi/2 + atan(0.04 / 0.3) = 1.70, and <= the width while
-// angle >= atan(0.3 / 0.85) = 0.34. A test sweeps seeds, times and aspects.
-const FAN_CENTRE: [number, number] = [0.3 * Math.PI, 0.36 * Math.PI]
-const FAN_SPREAD: [number, number] = [0.18 * Math.PI, 0.24 * Math.PI]
+// --- beams ----------------------------------------------------------------------------
+//
+// A beam's angle is stored as a fraction `u` of the fan's window: -1..1 across
+// the angular extent of the pane as seen from the origin, measured from the
+// direction of the pane centre (the "aim"). Resolved with the aspect in
+// `beamAngles`. From an origin on the side arc the pane's window narrows as the
+// pane gets wider (half-width, worst origin on the arc and clearance: 0.47 rad at
+// aspect 0.75, 0.55 at 1, 0.41 at 16:9, 0.33 at 2.5, 0.24 at 3.5), so a fixed
+// angle range that crosses the pane when narrow misses it when wide: a fan of
+// the first build's 0.2-0.34 pi spread, or this build's sweep alone, would not
+// fit at 2.5. A fraction can't miss, and a fan simply narrows on a wide pane. Each
+// beam's |u| is bounded: spread / 2 (0.6) + aim (0.06) + jitter (0.03) + sweep
+// (0.3) < 1, and the window is then shrunk by WINDOW_FILL, so every beam crosses
+// the pane at every aspect, seed and time. A test checks this with a ray-rectangle
+// intersection, including aspects 0.75 and 3.5.
+/** Fan width as a fraction of the window (beam 0 to beam 6, before jitter and sweep). */
+const FAN_SPREAD: [number, number] = [0.9, 1.2]
+/** Where the fan as a whole points, as a fraction of the window about the centre aim. */
+const FAN_AIM: [number, number] = [-0.06, 0.06]
+/** Per-beam sweep amplitude, as a fraction of the window. */
+const SWEEP_AMP: [number, number] = [0.2, 0.3]
+/** The part of the window the beams may use: a beam at |u| = 1 still crosses the pane. */
+const WINDOW_FILL = 0.95
 
 // The rest frame's layout, used for reduced motion.
-const STILL_SEED = 867
+// Chosen so the left fan sits in the upper half of its arc and the right fan in the
+// lower half: a still frame that shows the origins aren't pinned to a corner.
+const STILL_SEED = 863
 const STILL_T = 37
 
 // --- layout --------------------------------------------------------------------------
@@ -81,10 +112,12 @@ interface Wave {
 }
 
 interface Fan {
-  x: number
-  y: number
-  centre: number
-  /** Per beam: the offset from the fan's centre, then its own sweep. */
+  /** The origin's base angle on the arc (rad, up is positive), and its slow drift. */
+  arc: number
+  drift: Wave
+  /** How far outside the pane's circumscribed circle the origin sits (pane heights). */
+  clearance: number
+  /** Per beam: the offset from the fan's aim (window fractions), then its own sweep. */
   beams: { offset: number; sweep: Wave }[]
 }
 
@@ -103,25 +136,25 @@ export function makeLayout(seed: number): Layout {
     phase: TAU * rng()
   })
 
-  // Angles are drawn for the left fan (up and to the right); the right fan is its
-  // mirror, applied in elementState. See FAN_CENTRE for why every beam crosses
-  // the pane from an origin below it.
+  // Fan 0 is the left one; fan 1 is drawn the same way and mirrored when it is
+  // resolved (originPane, beamAngles). Every beam crosses the pane: see "beams".
   const fans: Fan[] = []
   for (let f = 0; f < FANS; f++) {
     const spread = range(FAN_SPREAD[0], FAN_SPREAD[1])
+    const aim = range(FAN_AIM[0], FAN_AIM[1])
+    const driftWave = wave(ORIGIN_DRIFT[0], ORIGIN_DRIFT[1])
+    // The base angle leaves room for the drift, so the origin never leaves the arc.
+    const room = ORIGIN_ARC_HALF - ORIGIN_DRIFT[1]
+    const arc = range(-room, room)
+    const clearance = range(ORIGIN_CLEARANCE[0], ORIGIN_CLEARANCE[1])
     const beams: Fan['beams'] = []
     for (let j = 0; j < BEAMS_PER_FAN; j++) {
       beams.push({
-        offset: spread * (j / (BEAMS_PER_FAN - 1) - 0.5) + range(-0.02, 0.02),
-        sweep: wave(0.08, 0.16)
+        offset: aim + spread * (j / (BEAMS_PER_FAN - 1) - 0.5) + range(-0.03, 0.03),
+        sweep: wave(SWEEP_AMP[0], SWEEP_AMP[1])
       })
     }
-    fans.push({
-      x: range(ORIGIN_X[0], ORIGIN_X[1]),
-      y: range(ORIGIN_Y[0], ORIGIN_Y[1]),
-      centre: range(FAN_CENTRE[0], FAN_CENTRE[1]),
-      beams
-    })
+    fans.push({ arc, drift: driftWave, clearance, beams })
   }
 
   const grid = {
@@ -145,8 +178,9 @@ export function layoutSeed(salt: number, trackChanges: number): number {
 /**
  * Offsets into the flat state vector. Flat so the morph can blend it elementwise
  * and the tests can bound each kind of value:
- *   BEAMS   angle per beam (rad, uv-aspect space, CCW from +x), fan 0 then fan 1
- *   ORIGINS x, y per fan (uv, y up)
+ *   BEAMS   u per beam: its place in the fan's window, -1..1 (see "beams"), fan 0 then fan 1
+ *   ORIGINS arc angle (rad, up is positive; the same for both sides) and clearance
+ *           (pane heights) per fan; `originPane` turns them into a position
  *   GRID    angle (rad), cell (pane heights), slide x, slide y (pane heights)
  */
 export const STATE = {
@@ -156,12 +190,14 @@ export const STATE = {
   LEN: BEAMS + FANS * 2 + 4
 } as const
 
+// Beam fractions and arc angles are "angle-like": both set how a beam points.
 export const ANGLE_INDICES: readonly number[] = [
   ...Array.from({ length: BEAMS }, (_, j) => STATE.BEAMS + j),
+  ...Array.from({ length: FANS }, (_, f) => STATE.ORIGINS + f * 2),
   STATE.GRID
 ]
 export const POSITION_INDICES: readonly number[] = [
-  ...Array.from({ length: FANS * 2 }, (_, i) => STATE.ORIGINS + i),
+  ...Array.from({ length: FANS }, (_, f) => STATE.ORIGINS + f * 2 + 1),
   STATE.GRID + 2,
   STATE.GRID + 3
 ]
@@ -180,12 +216,10 @@ export function elementState(layout: Layout, t: number): Float64Array {
     // Each beam sweeps on its own wave. No fan-wide sway: two sinusoids of similar
     // period and opposite phase cancel, and the beam would barely move.
     fan.beams.forEach((b, j) => {
-      const left = fan.centre + b.offset + at(b.sweep, t)
-      // The right fan mirrors the left one about the vertical.
-      s[STATE.BEAMS + f * BEAMS_PER_FAN + j] = f === 0 ? left : Math.PI - left
+      s[STATE.BEAMS + f * BEAMS_PER_FAN + j] = b.offset + at(b.sweep, t)
     })
-    s[STATE.ORIGINS + f * 2] = f === 0 ? fan.x : 1 - fan.x
-    s[STATE.ORIGINS + f * 2 + 1] = fan.y
+    s[STATE.ORIGINS + f * 2] = fan.arc + at(fan.drift, t)
+    s[STATE.ORIGINS + f * 2 + 1] = fan.clearance
   })
 
   const g = layout.grid
@@ -195,6 +229,63 @@ export function elementState(layout: Layout, t: number): Float64Array {
   s[STATE.GRID + 3] = at(g.slideY, t)
 
   return s
+}
+
+// --- resolving the state at an aspect ----------------------------------------------------
+
+function sane(aspect: number): number {
+  return Number.isFinite(aspect) && aspect > 0 ? aspect : 1
+}
+
+/**
+ * Fan f's origin in pane-height space (x 0..aspect, y 0..1 up), on the circle
+ * around the pane centre whose radius is the pane's half-diagonal plus the
+ * clearance. Fan 0 is on the left, fan 1 is its mirror on the right.
+ */
+export function originPane(s: Float64Array, f: number, aspect: number): Vec2 {
+  const a = sane(aspect)
+  const r = Math.hypot(a / 2, 0.5) + s[STATE.ORIGINS + f * 2 + 1]
+  const arc = s[STATE.ORIGINS + f * 2]
+  const dx = r * Math.cos(arc)
+  return { x: a / 2 + (f === 0 ? -dx : dx), y: 0.5 + r * Math.sin(arc) }
+}
+
+/**
+ * Every beam's direction angle (rad, CCW from +x, pane-height space) at an
+ * aspect. A beam is the fan's aim at the pane centre plus its fraction u of the
+ * pane's angular half-window as seen from the origin (the nearer of the two
+ * sides, so it holds for an off-centre origin), shrunk by WINDOW_FILL: |u| <= 1
+ * is therefore a beam that crosses the pane. The right fan mirrors the left.
+ */
+export function beamAngles(s: Float64Array, aspect: number): Float64Array {
+  const a = sane(aspect)
+  const out = new Float64Array(BEAMS)
+  const corners = [
+    [0, 0],
+    [a, 0],
+    [0, 1],
+    [a, 1]
+  ]
+  for (let f = 0; f < FANS; f++) {
+    const o = originPane(s, f, a)
+    const aim = Math.atan2(0.5 - o.y, a / 2 - o.x)
+    let lo = 0
+    let hi = 0
+    for (const [cx, cy] of corners) {
+      let d = Math.atan2(cy - o.y, cx - o.x) - aim
+      if (d > Math.PI) d -= TAU
+      if (d < -Math.PI) d += TAU
+      lo = Math.min(lo, d)
+      hi = Math.max(hi, d)
+    }
+    const half = WINDOW_FILL * Math.min(-lo, hi)
+    for (let j = 0; j < BEAMS_PER_FAN; j++) {
+      // Mirrored, the right fan's fraction runs the other way round the aim.
+      out[f * BEAMS_PER_FAN + j] =
+        aim + (f === 0 ? 1 : -1) * s[STATE.BEAMS + f * BEAMS_PER_FAN + j] * half
+    }
+  }
+  return out
 }
 
 /** The designed rest frame for reduced motion: a fixed layout at a fixed time. */
@@ -411,13 +502,14 @@ export class PulseTracker {
     // KAMP-772: two samples are one stroke only within one epoch, or the stale
     // exit point would be joined to the next entry across the pane.
     if (this.prev && this.prevEpoch === pointer.epoch && pointer.active > 0) {
+      const angles = beamAngles(s, aspect)
+      const origins = [originPane(s, 0, aspect), originPane(s, 1, aspect)]
       for (let j = 0; j < BEAMS; j++) {
         if (this.sinceHit[j] < PULSE_REARM_S) continue
-        const f = j < BEAMS_PER_FAN ? 0 : 1
-        const a = s[STATE.BEAMS + j]
+        const a = angles[j]
         // Beams move far slower than the hit radius per frame, so one beam
         // geometry serves both ends of the stroke.
-        const o = { x: s[STATE.ORIGINS + f * 2] * aspect, y: s[STATE.ORIGINS + f * 2 + 1] }
+        const o = origins[j < BEAMS_PER_FAN ? 0 : 1]
         const along = crossingAlong(this.prev, cur, o, { x: Math.cos(a), y: Math.sin(a) })
         if (along === null) continue
         this.starts[j] = along
@@ -512,6 +604,7 @@ export function lazerfaceUniforms(state: LazerfaceState, frame: LazerfaceFrame):
   let s: Float64Array
   let t: number
   let pulses: Float32Array
+  const aspect = sane(frame.aspect)
   if (frame.atRest) {
     s = stillFrame()
     t = STILL_T
@@ -529,7 +622,6 @@ export function lazerfaceUniforms(state: LazerfaceState, frame: LazerfaceFrame):
     if (!frame.still) state.morph.tick(frame.dt)
     s = state.morph.state(frame.elapsed)
     t = frame.elapsed
-    const aspect = Number.isFinite(frame.aspect) && frame.aspect > 0 ? frame.aspect : 1
     pulses = frame.still
       ? state.pulses.snapshot()
       : state.pulses.update(
@@ -540,17 +632,25 @@ export function lazerfaceUniforms(state: LazerfaceState, frame: LazerfaceFrame):
         )
   }
 
+  const angles = beamAngles(s, aspect)
   const beamDirs = new Float32Array(BEAMS * 2)
   for (let j = 0; j < BEAMS; j++) {
-    beamDirs[j * 2] = Math.cos(s[STATE.BEAMS + j])
-    beamDirs[j * 2 + 1] = Math.sin(s[STATE.BEAMS + j])
+    beamDirs[j * 2] = Math.cos(angles[j])
+    beamDirs[j * 2 + 1] = Math.sin(angles[j])
+  }
+  // The shader takes origins in uv (x over the aspect), so it needs no aspect of its own.
+  const origins = new Float32Array(FANS * 2)
+  for (let f = 0; f < FANS; f++) {
+    const o = originPane(s, f, aspect)
+    origins[f * 2] = o.x / aspect
+    origins[f * 2 + 1] = o.y
   }
   const colours = new Float32Array(COLOUR_PHASES.length)
   COLOUR_PHASES.forEach((phase, k) => (colours[k] = colourPos(t, phase)))
 
   return {
     beamDirs,
-    origins: Float32Array.from(s.subarray(STATE.ORIGINS, STATE.ORIGINS + FANS * 2)),
+    origins,
     grid: Float32Array.from(s.subarray(STATE.GRID, STATE.GRID + 4)),
     colours,
     pulses

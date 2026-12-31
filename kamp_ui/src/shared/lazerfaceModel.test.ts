@@ -14,6 +14,7 @@ import {
   MAX_POS_RATE,
   MAX_SIZE_RATE,
   MORPH_S,
+  ORIGIN_ARC_HALF,
   ORIGIN_MARGIN,
   PERIOD_RANGE_S,
   POSITION_INDICES,
@@ -27,6 +28,7 @@ import {
   PulseTracker,
   SIZE_INDICES,
   STATE,
+  beamAngles,
   colourPos,
   createLazerfaceState,
   crossingAlong,
@@ -35,6 +37,7 @@ import {
   layoutSeed,
   lazerfaceUniforms,
   makeLayout,
+  originPane,
   pulseIntensity,
   stillFrame
 } from './lazerfaceModel.ts'
@@ -83,48 +86,34 @@ test('a new track change value gives a new layout; the same value the same one',
   assert.notEqual(layoutSeed(7, 3), layoutSeed(8, 3))
 })
 
-test('beams fan inward and upward from the bottom corners', () => {
-  for (let seed = 0; seed < 200; seed++) {
-    const s = elementState(makeLayout(seed), seed * 13.7)
-    const half = BEAMS / 2
-    let leanLeft = 0
-    let leanRight = 0
-    for (let j = 0; j < BEAMS; j++) {
-      const a = s[STATE.BEAMS + j]
-      // Always pointing up into the pane, never down off the bottom edge.
-      assert.ok(Math.sin(a) > 0.05, `seed ${seed} beam ${j} angle ${a}`)
-      if (j < half) leanLeft += Math.cos(a)
-      else leanRight += Math.cos(a)
-    }
-    // The left fan leans right into the pane and the right fan leans left.
-    assert.ok(leanLeft > 0 && leanRight < 0, `seed ${seed}`)
-    const x0 = s[STATE.ORIGINS]
-    const x1 = s[STATE.ORIGINS + 2]
-    assert.ok(x0 < 0.25 && x1 > 0.75, `origins ${x0}, ${x1}`)
-    assert.ok(s[STATE.ORIGINS + 1] < 0.2 && s[STATE.ORIGINS + 3] < 0.2)
-  }
-})
+/** Aspects the origin and crossing tests sweep: tall-ish through ultrawide. */
+const ASPECTS = [0.75, 1, 16 / 9, 2, 2.5, 3.5]
 
-/** How far a uv point lies outside the unit pane (0 or less: inside or on it). */
-function outside(x: number, y: number): number {
-  return Math.max(-x, x - 1, -y, y - 1)
+/** Distance (pane heights) from a point to the pane [0, aspect] x [0, 1]; 0 if inside. */
+function distToPane(p: Vec2, aspect: number): number {
+  return Math.hypot(Math.max(0, -p.x, p.x - aspect), Math.max(0, -p.y, p.y - 1))
 }
 
-function originsOffscreen(s: Float64Array, label: string): void {
+function originsOffscreen(s: Float64Array, aspect: number, label: string): void {
   for (let f = 0; f < 2; f++) {
-    const x = s[STATE.ORIGINS + f * 2]
-    const y = s[STATE.ORIGINS + f * 2 + 1]
-    assert.ok(outside(x, y) >= ORIGIN_MARGIN - 1e-12, `${label} fan ${f} origin (${x}, ${y})`)
+    const p = originPane(s, f, aspect)
+    assert.ok(
+      distToPane(p, aspect) >= ORIGIN_MARGIN - 1e-12,
+      `${label} aspect ${aspect} fan ${f} origin (${p.x}, ${p.y})`
+    )
   }
 }
 
-test('fan origins are always off the pane, by at least ORIGIN_MARGIN', () => {
+test('fan origins are always off the pane, by at least ORIGIN_MARGIN, at every aspect', () => {
   assert.ok(ORIGIN_MARGIN >= 0.1, 'far enough that the convergence point is never seen')
-  for (let seed = 0; seed < 500; seed++) {
+  for (let seed = 0; seed < 300; seed++) {
     const layout = makeLayout(seed)
-    for (let i = 0; i < 100; i++) originsOffscreen(elementState(layout, i * 37.1), `seed ${seed}`)
+    for (let i = 0; i < 60; i++) {
+      const s = elementState(layout, i * 37.1)
+      for (const aspect of ASPECTS) originsOffscreen(s, aspect, `seed ${seed}`)
+    }
   }
-  originsOffscreen(stillFrame(), 'still frame')
+  for (const aspect of ASPECTS) originsOffscreen(stillFrame(), aspect, 'still frame')
 })
 
 test('fan origins stay off the pane through a re-seed morph', () => {
@@ -135,9 +124,96 @@ test('fan origins stay off the pane through a re-seed morph', () => {
     for (let i = 0; i < Math.ceil(MORPH_S / DT) + 2; i++) {
       m.tick(DT)
       t += DT
-      originsOffscreen(m.state(t), `seed ${seed} morph frame ${i}`)
+      for (const aspect of [1, 16 / 9, 3.5]) {
+        originsOffscreen(m.state(t), aspect, `seed ${seed} morph frame ${i}`)
+      }
     }
   }
+})
+
+/** An origin's angle about the pane centre, measured from its side's outward direction (up +). */
+function arcAngle(p: Vec2, aspect: number, f: number): number {
+  const dx = p.x - aspect / 2
+  return Math.atan2(p.y - 0.5, f === 0 ? -dx : dx)
+}
+
+test('each fan sits on its own side, within the 120 degree arc, at all times', () => {
+  assert.ok(Math.abs(ORIGIN_ARC_HALF - Math.PI / 3) < 1e-12, 'the arc is 120 degrees')
+  for (let seed = 0; seed < 300; seed++) {
+    const layout = makeLayout(seed)
+    for (let i = 0; i < 60; i++) {
+      const s = elementState(layout, i * 53.3)
+      for (const aspect of [0.75, 16 / 9, 3.5]) {
+        for (let f = 0; f < 2; f++) {
+          const p = originPane(s, f, aspect)
+          // Left fan on the left, right fan on the right: on its own half of the pane
+          // (at 60 degrees on a wide pane it is above the pane's side, not beyond it).
+          assert.ok(f === 0 ? p.x < aspect / 2 : p.x > aspect / 2, `seed ${seed} fan ${f} x ${p.x}`)
+          const a = arcAngle(p, aspect, f)
+          assert.ok(Math.abs(a) <= ORIGIN_ARC_HALF + 1e-9, `seed ${seed} fan ${f} angle ${a}`)
+        }
+      }
+    }
+  }
+})
+
+test('the right fan mirrors the left: same arc angle, mirrored about the pane centre line', () => {
+  const s = new Float64Array(STATE.LEN)
+  s.set([0.5, 0.2, 0.5, 0.2], STATE.ORIGINS)
+  for (const aspect of [1, 2.5]) {
+    const l = originPane(s, 0, aspect)
+    const r = originPane(s, 1, aspect)
+    assert.ok(Math.abs(l.x + r.x - aspect) < 1e-12 && Math.abs(l.y - r.y) < 1e-12)
+    assert.ok(l.x < 0 && r.x > aspect && l.y > 0.5, 'up-left and up-right for a positive angle')
+  }
+  s.set([-0.5, 0.2, -0.5, 0.2], STATE.ORIGINS)
+  assert.ok(
+    originPane(s, 0, 1).y < 0.5 && originPane(s, 1, 1).y < 0.5,
+    'negative is the lower half'
+  )
+})
+
+test('origins are spread along the arc, not clustered at the lower corners', () => {
+  const seeds = 500
+  const angles: number[][] = [[], []]
+  for (let seed = 0; seed < seeds; seed++) {
+    const s = elementState(makeLayout(seed), 0)
+    for (let f = 0; f < 2; f++) angles[f].push(s[STATE.ORIGINS + f * 2])
+  }
+  for (const list of angles) {
+    assert.ok(Math.min(...list) < -0.85 * ORIGIN_ARC_HALF, `lowest ${Math.min(...list)}`)
+    assert.ok(Math.max(...list) > 0.85 * ORIGIN_ARC_HALF, `highest ${Math.max(...list)}`)
+    // Away from the lowest sixth of the arc, i.e. not in the corner.
+    const awayFromCorner = list.filter((a) => a > -ORIGIN_ARC_HALF + ORIGIN_ARC_HALF / 3)
+    assert.ok(awayFromCorner.length / seeds > 0.7, `away from the corner: ${awayFromCorner.length}`)
+    const upper = list.filter((a) => a > 0).length / seeds
+    assert.ok(upper > 0.35 && upper < 0.65, `share in the upper half: ${upper}`)
+    // Every sixth of the arc is used.
+    for (let k = 0; k < 6; k++) {
+      const lo = -ORIGIN_ARC_HALF + (k * ORIGIN_ARC_HALF) / 3
+      const n = list.filter((a) => a >= lo && a < lo + ORIGIN_ARC_HALF / 3).length
+      assert.ok(n > seeds / 20, `sixth ${k} holds only ${n}`)
+    }
+  }
+})
+
+test('the two fans of a layout are drawn independently', () => {
+  let same = 0
+  for (let seed = 0; seed < 200; seed++) {
+    const s = elementState(makeLayout(seed), 0)
+    if (Math.abs(s[STATE.ORIGINS] - s[STATE.ORIGINS + 2]) < 0.05) same++
+  }
+  assert.ok(same < 40, `${same} of 200 layouts have both fans at the same arc angle`)
+})
+
+test('the origin drifts slowly along the arc, and still moves', () => {
+  const layout = makeLayout(11)
+  const a = elementState(layout, 0)
+  let most = 0
+  for (let t = 0; t <= 300; t++) {
+    most = Math.max(most, Math.abs(elementState(layout, t)[STATE.ORIGINS] - a[STATE.ORIGINS]))
+  }
+  assert.ok(most > 0.03, `the origin drifted only ${most} rad in five minutes`)
 })
 
 /** Does the ray from `o` along `d` (pane-height space) touch the pane [0, aspect] x [0, 1]? */
@@ -167,26 +243,51 @@ test('rayHitsPane: positive and negative controls', () => {
   assert.ok(rayHitsPane(0.1, -0.3, 0.995, 0.1, 4), 'the same ray reaches a wide pane')
 })
 
-test('with the origins off the pane, every beam still crosses it, at any aspect', () => {
+test('with the origins on the sides, every beam still crosses the pane, at any aspect', () => {
   for (let seed = 0; seed < 200; seed++) {
     const layout = makeLayout(seed)
     for (let i = 0; i < 40; i++) {
       const s = elementState(layout, i * 15.3)
-      for (const aspect of [1, 16 / 9, 2, 2.5]) {
+      for (const aspect of ASPECTS) {
+        const angles = beamAngles(s, aspect)
         for (let j = 0; j < BEAMS; j++) {
-          const a = s[STATE.BEAMS + j]
-          assert.ok(Math.sin(a) > 0, 'beams fan upward')
-          const f = j < BEAMS / 2 ? 0 : 1
-          const ox = s[STATE.ORIGINS + f * 2] * aspect
-          const oy = s[STATE.ORIGINS + f * 2 + 1]
+          const f = j < BEAMS_PER_FAN ? 0 : 1
+          const o = originPane(s, f, aspect)
+          const a = angles[j]
           assert.ok(
-            rayHitsPane(ox, oy, Math.cos(a), Math.sin(a), aspect),
+            rayHitsPane(o.x, o.y, Math.cos(a), Math.sin(a), aspect),
             `seed ${seed} t=${i * 15.3} aspect ${aspect} beam ${j} angle ${a}`
           )
         }
       }
     }
   }
+})
+
+test('beams point back across the pane: left fan leans right, right fan leans left', () => {
+  for (let seed = 0; seed < 200; seed++) {
+    const s = elementState(makeLayout(seed), seed * 13.7)
+    for (const aspect of [1, 16 / 9, 3.5]) {
+      const angles = beamAngles(s, aspect)
+      for (let j = 0; j < BEAMS; j++) {
+        const lean = Math.cos(angles[j])
+        assert.ok(j < BEAMS_PER_FAN ? lean > 0 : lean < 0, `seed ${seed} beam ${j}`)
+      }
+    }
+  }
+})
+
+test('the fans keep real variety: a fan spans a good part of the pane as seen from its origin', () => {
+  // Fan width in rad at 16:9, averaged over seeds: not a hair-thin bundle.
+  let total = 0
+  for (let seed = 0; seed < 100; seed++) {
+    const a = Array.from(beamAngles(elementState(makeLayout(seed), 0), 16 / 9)).slice(
+      0,
+      BEAMS_PER_FAN
+    )
+    total += Math.max(...a) - Math.min(...a)
+  }
+  assert.ok(total / 100 > 0.3, `mean fan width ${total / 100} rad`)
 })
 
 test('motion is slow: every period is at least two minutes', () => {
@@ -455,11 +556,8 @@ function toDom(q: Vec2, aspect = ASPECT): Vec2 {
 /** Beam j's origin and unit direction in pane-height space, as the shader draws it. */
 function beam(s: Float64Array, j: number, aspect = ASPECT): { o: Vec2; d: Vec2 } {
   const f = j < BEAMS_PER_FAN ? 0 : 1
-  const a = s[STATE.BEAMS + j]
-  return {
-    o: { x: s[STATE.ORIGINS + f * 2] * aspect, y: s[STATE.ORIGINS + f * 2 + 1] },
-    d: { x: Math.cos(a), y: Math.sin(a) }
-  }
+  const a = beamAngles(s, aspect)[j]
+  return { o: originPane(s, f, aspect), d: { x: Math.cos(a), y: Math.sin(a) } }
 }
 
 /** A point `along` beam j from its origin, `side` pane heights off it (left of travel). */
@@ -469,16 +567,16 @@ function onBeam(s: Float64Array, j: number, along: number, side: number): Vec2 {
 }
 
 /**
- * A hand-made state with well separated beams: fan 0 at 0.5 + 0.12 j rad, fan 1
- * its mirror, origins below the bottom corners. Real layouts let beams cross.
+ * A hand-made state with well separated beams: each fan's beams at window
+ * fractions -0.75 + 0.25 j, origins 0.3 rad up each side. Real layouts let beams cross.
  */
 function synthState(): Float64Array {
   const s = new Float64Array(STATE.LEN)
   for (let j = 0; j < BEAMS_PER_FAN; j++) {
-    s[STATE.BEAMS + j] = 0.5 + 0.12 * j
-    s[STATE.BEAMS + BEAMS_PER_FAN + j] = Math.PI - (0.5 + 0.12 * j)
+    s[STATE.BEAMS + j] = -0.75 + 0.25 * j
+    s[STATE.BEAMS + BEAMS_PER_FAN + j] = -0.75 + 0.25 * j
   }
-  s.set([0.1, -0.2, 0.9, -0.2], STATE.ORIGINS)
+  s.set([0.3, 0.2, 0.3, 0.2], STATE.ORIGINS)
   s[STATE.GRID + 1] = 0.1
   return s
 }
@@ -602,11 +700,16 @@ test('PulseTracker: a stroke across one beam lights exactly that beam, from the 
 test('PulseTracker: a sweep across three neighbouring beams lights all three', () => {
   const s = synthState()
   const { o } = beam(s, 0)
+  const angles = beamAngles(s, ASPECT)
   const at = (a: number): Vec2 => ({ x: o.x + 0.5 * Math.cos(a), y: o.y + 0.5 * Math.sin(a) })
   const t = new PulseTracker()
-  t.update(s, ASPECT, ptr(at(s[STATE.BEAMS + 2] - 0.06)), DT)
-  const out = t.update(s, ASPECT, ptr(at(s[STATE.BEAMS + 4] + 0.06)), DT)
-  assert.deepEqual(lit(out), [2, 3, 4])
+  t.update(s, ASPECT, ptr(at(angles[2] - 0.04)), DT)
+  const out = t.update(s, ASPECT, ptr(at(angles[4] + 0.04)), DT)
+  // Fan 0 only: the right fan's rays, extended, cross this stroke too.
+  assert.deepEqual(
+    lit(out).filter((j) => j < BEAMS_PER_FAN),
+    [2, 3, 4]
+  )
 })
 
 test('PulseTracker: a re-cross within PULSE_REARM_S is ignored; after it, it restarts', () => {
@@ -810,7 +913,8 @@ test('a track change re-seeds the layout through the morph', () => {
     u = lazerfaceUniforms(s, frame({ elapsed: t, trackChanges: 1 }))
   }
   const expected = elementState(makeLayout(layoutSeed(1, 1)), t)
-  assert.ok(Math.abs(u.origins[0] - expected[STATE.ORIGINS]) < 1e-6)
+  assert.ok(Math.abs(u.origins[0] - originPane(expected, 0, ASPECT).x / ASPECT) < 1e-6)
+  assert.ok(Math.abs(u.origins[1] - originPane(expected, 0, ASPECT).y) < 1e-6)
 })
 
 test('a track change while stopped lands before the pane is seen again', () => {
@@ -819,7 +923,8 @@ test('a track change while stopped lands before the pane is seen again', () => {
   lazerfaceUniforms(s, frame({ elapsed: 10, still: true, dt: 0, trackChanges: 1 }))
   const u = lazerfaceUniforms(s, frame({ elapsed: 10 + DT, trackChanges: 1 }))
   const expected = elementState(makeLayout(layoutSeed(1, 1)), 10 + DT)
-  assert.ok(Math.abs(u.origins[0] - expected[STATE.ORIGINS]) < 1e-6)
+  assert.ok(Math.abs(u.origins[0] - originPane(expected, 0, ASPECT).x / ASPECT) < 1e-6)
+  assert.ok(Math.abs(u.origins[1] - originPane(expected, 0, ASPECT).y) < 1e-6)
 })
 
 test('uniforms are always finite', () => {

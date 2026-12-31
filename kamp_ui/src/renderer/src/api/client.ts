@@ -10,6 +10,8 @@ import { trackArtPath } from '../../../shared/wishlistTrack'
 import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
 import type { RecheckPlan, RecheckResult } from '../../../shared/recheck'
+import type { ActionReply } from '../../../shared/reviewActions'
+import type { ReviewAction, ReviewPickReply } from '../../../shared/reviewSession'
 import type { ReviewFilter, ReviewItem, ReviewList } from '../../../shared/reviewView'
 
 // One way to obtain a track's bytes (KAMP-537). A track has one row per
@@ -1388,10 +1390,6 @@ export const getReviewCount = (): Promise<{ open: number }> => get('/api/v1/revi
 
 export const getReview = (id: number): Promise<ReviewItem> => get(`/api/v1/reviews/${id}`)
 
-export type ReviewPickReply =
-  | { kind: 'item'; item: ReviewItem }
-  | { kind: 'limited'; retryAfter: number; item: ReviewItem | null }
-
 // Compare against another release; writes nothing. MusicBrainz being limited or
 // offline is an answer ('limited'), any other refusal an error.
 export async function pickReviewRelease(id: number, mbid: string): Promise<ReviewPickReply> {
@@ -1404,6 +1402,15 @@ export async function pickReviewRelease(id: number, mbid: string): Promise<Revie
   }
   throw new Error(`${status} for a review pick`)
 }
+
+// Every action answers with what it did, or a refusal that says why; both are
+// for shared/reviewActions.ts to read. Rejects only when there was no answer,
+// so the caller knows the write may still have happened (KAMP-847).
+export const actOnReview = (
+  id: number,
+  action: ReviewAction,
+  body?: Record<string, unknown>
+): Promise<ActionReply> => postForReply(`/api/v1/reviews/${id}/${action}`, body)
 
 // ---------------------------------------------------------------------------
 // WebSocket state stream

@@ -16,6 +16,9 @@ name: Harness (Electron)
 # library, a run with none of them, and two mutants (no refresh on
 # library.changed, keys stopped) that must each fail only their own checks.
 #
+# KAMP-847 adds the review actions driver: real tag writes to synthetic
+# files, and seven mutants that must each fail only their own checks.
+#
 # Not a required check. The paths filter covers the harness and the drivers,
 # not kamp_ui/src, so a renderer change that breaks a run is only caught
 # by workflow_dispatch or the next harness change.
@@ -27,6 +30,7 @@ on:
       - "scripts/drive_playlists_view.mjs"
       - "scripts/drive_mb_dialog.mjs"
       - "scripts/drive_needs_review.mjs"
+      - "scripts/drive_review_actions.mjs"
       - ".github/workflows/harness-electron.yml"
   workflow_dispatch:
 
@@ -39,9 +43,10 @@ env:
 jobs:
   playlists-control:
     runs-on: ubuntu-latest
-    # Eight renderer builds now (KAMP-795: two trees, KAMP-844: three,
-    # KAMP-846: three; its empty-store run reuses the branch's build).
-    timeout-minutes: 60
+    # Sixteen renderer builds now (KAMP-795: two trees, KAMP-844: three,
+    # KAMP-846: three, its empty-store run reuses the branch's build,
+    # KAMP-847: eight).
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -96,6 +101,12 @@ jobs:
           xvfb-run -a poetry run python -m scripts.harness.examples.kamp846_needs_review
           --controls --scratch "$RUNNER_TEMP/kamp-846"
 
+      - name: KAMP-847 driver, branch and seven mutants
+        if: success() || failure()
+        run: >
+          xvfb-run -a poetry run python -m scripts.harness.examples.kamp847_review_actions
+          --controls --scratch "$RUNNER_TEMP/kamp-847"
+
       - name: Upload harness logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
@@ -121,3 +132,9 @@ jobs:
             ${{ runner.temp }}/kamp-846/**/electron.pid
             ${{ runner.temp }}/kamp-846/**/logs/daemon.log
             ${{ runner.temp }}/kamp-846/results.json
+            ${{ runner.temp }}/kamp-847/**/harness-logs/**
+            ${{ runner.temp }}/kamp-847/**/results.jsonl
+            ${{ runner.temp }}/kamp-847/**/handoff.json
+            ${{ runner.temp }}/kamp-847/**/electron.pid
+            ${{ runner.temp }}/kamp-847/**/logs/daemon.log
+            ${{ runner.temp }}/kamp-847/results.json

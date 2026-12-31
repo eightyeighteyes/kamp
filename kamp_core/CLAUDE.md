@@ -212,6 +212,13 @@ Retagging one side of a split album (two album-artist spellings) moves its track
 - **A schema bump breaks every literal `== 68`.** Assert `_SCHEMA_VERSION`. A v69 failure (no backup) makes the store unavailable (`_curation_tables_present` needs the columns), never the scans.
 - **The MusicBrainz cooldown is per process.** The broker keeps no rate-limit state the API could read, and can't take a per-call budget, so `MusicBrainzGate` holds the cooldown and a 20 s client-side deadline itself. A refused click never moves the cooldown.
 
+## Undoing one accept, and only that — KAMP-847
+`POST /reviews/{id}/undo` with no body reverts everything Kamp ever wrote to the album, the import's fix included. The Needs Review view must not: its user undid one accept.
+- **`{"return_to_list": true}` scopes the undo to the accept and leaves the review `open`.** What the accept wrote is in `last_apply_json` (`StoredAccept`: its writes, and the release it named), because the changes table merges an accept into the import's row and can't tell them apart afterwards.
+- **`POST /reviews/{id}/reopen` takes back an accept that wrote nothing.** It touches no file, and refuses with `tags_written` when there was something to undo.
+- **A retry after a partial failure adds to the same stored accept,** so one undo takes back both tries, and the retry keeps the release that was accepted even when it was not the default one.
+- **Any path that ends a review `open` must re-baseline its hashes,** or the open sweep reads Kamp's own write as an outside change and marks it stale.
+
 ## Re-check decides by evidence — KAMP-863
 `plan_unit(unit, lookup)` decides like an import (`album_evidence.decide`, no provenance passed: the user lets Re-check overwrite `user` fields, and the server marks those changes `user: true`). `lookup=None` is the KAMP-838 local plan, byte for byte (its token too), for `--local-only` and the tag-compare stage. The apply re-plans from the same `RecheckLookup`, so the token proves the preview and the write agree.
 - **Apply never asks MusicBrainz again.** The server caches each preview by its token (`recheck_cache.py`, two pools: a CLI run can't evict a UI preview); a miss is `409 preview_expired`, never a silent re-plan, which could pick another release. The client never sends the lookup back (KAMP-554).

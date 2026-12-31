@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -351,7 +352,8 @@ _SCHEMA_VERSION = 69
 #:   display, never keys. undo_claimed_at is the cross-process write
 #:   claim, shared by undo and accept (KAMP-845) so they can't write one
 #:   album at once; write_claim says which holds it. last_apply_json is
-#:   the last accept's per-track results (v69).
+#:   the last accept's per-track results (v69), its release and how to
+#:   undo it (curation_review.StoredAccept; a bare list is v69's own).
 #: - curation_review_tracks: the review's identity, the SET of its tracks.
 #:   ON DELETE CASCADE on tracks: a removed track leaves the review short
 #:   of track_count, which reads stale. A KAMP-552 style rebuild of tracks
@@ -4735,7 +4737,7 @@ class LibraryIndex:
             last_undo=load(row["last_undo_json"], None),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            last_apply=load(row["last_apply_json"], None),
+            accept=cr.StoredAccept.from_json(load(row["last_apply_json"], None)),
         )
 
     def get_review(self, review_id: int) -> cr.Review | None:
@@ -4785,6 +4787,10 @@ class LibraryIndex:
                 reasons = json.loads(row["reasons_json"] or "[]")
             except ValueError:
                 evidence, reasons = {}, []
+            try:
+                applied = json.loads(row["last_apply_json"] or "null")
+            except ValueError:
+                applied = None
             out.append(
                 cr.Review(
                     id=row["id"],
@@ -4803,6 +4809,8 @@ class LibraryIndex:
                     last_undo=None,
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
+                    # The row is diffed against the release a retry writes.
+                    accept=cr.StoredAccept.from_json(applied),
                 )
             )
         return out
@@ -4947,11 +4955,19 @@ class LibraryIndex:
         review of the tracks is superseded in the same transaction (its
         un-undone changes carried forward, so undo still restores the state
         before both), because Re-check's write has just made them stale.
+
+        Except a dismissed review of these tracks whose tags have not moved:
+        a dismissed album is not flagged again until its tags change
+        (KAMP-847), so its id comes back and nothing is stored.
         """
         self._require_store()
         ids = list(dict.fromkeys(int(t) for t in track_ids))
         try:
             self._conn.execute("BEGIN IMMEDIATE")
+            dismissed = self._unmoved_dismissed_review(ids)
+            if dismissed is not None:
+                self._conn.commit()
+                return dismissed
             replaces = sorted({m["review_id"] for m in self._active_memberships(ids)})
             rid = self._save_review_locked(
                 ids,
@@ -4969,6 +4985,41 @@ class LibraryIndex:
         self._review_changed()
         self._flush_review_notice()
         return rid
+
+    def _unmoved_dismissed_review(self, track_ids: list[int]) -> int | None:
+        """The dismissed review that holds all of *track_ids*, unchanged.
+
+        Re-check indexes what it wrote before it saves a review, so an album
+        it changed reads as moved here and is flagged.
+        """
+        members = self._active_memberships(track_ids)
+        ids = {m["review_id"] for m in members}
+        if len(ids) != 1 or {m["track_id"] for m in members} != set(track_ids):
+            return None
+        (rid,) = ids
+        row = self._review_row(rid)
+        if row is None or cr.parse_status(row["status"]) != cr.DISMISSED:
+            return None
+        return None if self._review_moved(row) else int(rid)
+
+    def _review_moved(self, row: sqlite3.Row) -> bool:
+        """Whether a review's album is not the one it was stored for: a track
+        gone, a tag changed, or more tracks in the album."""
+        rid = row["id"]
+        members = self._review_members(rid)
+        stored = {
+            r[0]: r[1]
+            for r in self._conn.execute(
+                "SELECT track_id, state_hash FROM curation_review_tracks"
+                " WHERE review_id = ?",
+                (rid,),
+            )
+        }
+        return (
+            len(members) < row["track_count"]
+            or self._current_track_hashes(members) != stored
+            or bool(self._grown_reviews([rid]))
+        )
 
     def claim_reviews_for_recheck(self, track_ids: "Iterable[int]") -> list[int] | None:
         """Take the write claim of every active review of *track_ids*.
@@ -5466,21 +5517,7 @@ class LibraryIndex:
             raise KeyError(review_id)
         if cr.parse_status(row["status"]) != cr.DISMISSED:
             return self._review_from_row(row).status
-        members = self._review_members(review_id)
-        stored = {
-            r[0]: r[1]
-            for r in self._conn.execute(
-                "SELECT track_id, state_hash FROM curation_review_tracks"
-                " WHERE review_id = ?",
-                (review_id,),
-            )
-        }
-        moved = (
-            len(members) < row["track_count"]
-            or self._current_track_hashes(members) != stored
-            or bool(self._grown_reviews([review_id]))
-        )
-        target = cr.STALE if moved else cr.OPEN
+        target = cr.STALE if self._review_moved(row) else cr.OPEN
         self._set_review_status(review_id, target, allowed=(cr.DISMISSED,))
         return target
 
@@ -5604,13 +5641,19 @@ class LibraryIndex:
     def resolve_review(self, review_id: int) -> cr.ProposalCheck:
         """Accept an open proposal: resolved, accepted. Refused if it went stale.
 
-        The check runs inside this call's transaction (review F9).
+        The check runs inside this call's transaction (review F9). Nothing
+        is written, so an earlier accept's failures are no longer true, but
+        what it wrote stays undoable.
         """
         self._require_store()
 
         def body() -> cr.ProposalCheck:
             check = self._check_proposal_locked(review_id)
             if check.ok:
+                self._store_accept(
+                    review_id,
+                    dataclasses.replace(self._accept_of(review_id), results=()),
+                )
                 self._conn.execute(
                     "UPDATE curation_reviews SET status = ?, resolution = ?,"
                     " updated_at = ? WHERE id = ?",
@@ -5622,11 +5665,113 @@ class LibraryIndex:
         check: cr.ProposalCheck = self._in_write_txn(body)
         return check
 
+    def _accept_of(self, review_id: int) -> cr.StoredAccept:
+        """The review's stored accept; an empty one when it has none."""
+        row = self._review_row(review_id)
+        raw = row["last_apply_json"] if row is not None else None
+        try:
+            stored = cr.StoredAccept.from_json(json.loads(raw) if raw else None)
+        except ValueError:
+            stored = None
+        return stored or cr.StoredAccept()
+
+    def _store_accept(self, review_id: int, accept: cr.StoredAccept) -> None:
+        """Write last_apply_json; an accept with nothing left in it clears it."""
+        empty = not accept.results and not accept.writes
+        self._conn.execute(
+            "UPDATE curation_reviews SET last_apply_json = ? WHERE id = ?",
+            (None if empty else json.dumps(accept.to_json()), review_id),
+        )
+
+    def _return_to_list(self, row: sqlite3.Row) -> "tuple[str, str | None]":
+        """Make a review ``open`` on the album's current tags. In a txn.
+
+        (status, why not). The current tags become the baseline, so the next
+        read does not drop an album the user was just told is back. Not for
+        an album that lost a track or grew, which the stored evidence no
+        longer describes: ``stale``.
+        """
+        rid = row["id"]
+        members = self._review_members(rid)
+        dropped = None
+        if len(members) < row["track_count"]:
+            dropped = cr.TRACKS_MISSING
+        elif self._grown_reviews([rid]):
+            dropped = cr.REVIEW_STALE
+        if dropped is None:
+            self._conn.executemany(
+                "UPDATE curation_review_tracks SET state_hash = ?"
+                " WHERE review_id = ? AND track_id = ?",
+                [
+                    (h, rid, tid)
+                    for tid, h in self._current_track_hashes(members).items()
+                ],
+            )
+            self._refresh_review_hashes([rid])
+        status = cr.OPEN if dropped is None else cr.STALE
+        if (row["status"], row["resolution"]) != (status, None):
+            self._conn.execute(
+                "UPDATE curation_reviews SET status = ?, resolution = NULL,"
+                " updated_at = ? WHERE id = ?",
+                (status, _time.time(), rid),
+            )
+            self._review_changed()
+        return status, dropped
+
+    def _held_by_another(self, review_id: int) -> bool:
+        """Whether another active review holds any of this review's tracks."""
+        return any(
+            m["review_id"] != review_id
+            for m in self._active_memberships(self._review_members(review_id))
+        )
+
+    def reopen_accepted(self, review_id: int) -> cr.ProposalCheck:
+        """Take back an accept that wrote nothing: ``open`` again. Commits.
+
+        KAMP-847: accepting an album whose fix already landed only files it,
+        so its undo must not go through :meth:`undo_review`, which would
+        revert the fix. No file is read or written. Unlike
+        :meth:`reopen_review`, which re-diffs a review still waiting, this
+        takes only ``resolved``/``accepted``. Refused, with nothing changed,
+        when that accept wrote tags, a newer review holds a track, another
+        writer holds the claim, or the album lost a track or grew.
+        """
+        self._require_store()
+
+        def body() -> cr.ProposalCheck:
+            row = self._review_row(review_id)
+            if row is None:
+                raise KeyError(review_id)
+            if (row["status"], row["resolution"]) != (cr.RESOLVED, cr.ACCEPTED):
+                return cr.refuse(cr.REVIEW_NOT_OPEN)
+            if any(r.get("written") for r in self._accept_of(review_id).results):
+                return cr.refuse(cr.TAGS_WRITTEN)
+            claimed = row["undo_claimed_at"]
+            if claimed is not None and claimed >= _time.time() - UNDO_CLAIM_TTL:
+                return cr.claim_refusal(row["write_claim"])
+            if self._held_by_another(review_id):
+                return cr.refuse(cr.REVIEW_SUPERSEDED)
+            if len(self._review_members(review_id)) < row["track_count"]:
+                return cr.refuse(cr.TRACKS_MISSING)
+            if self._grown_reviews([review_id]):
+                return cr.refuse(cr.REVIEW_STALE)
+            self._return_to_list(row)
+            return cr.PROPOSAL_OK
+
+        check: cr.ProposalCheck = self._in_write_txn(body)
+        return check
+
     # ---- undo, in three phases (KAMP-838: whole-album tag I/O stays out of
     # the API process; KAMP-845 runs phase two, write_undo, in a spawn child)
 
-    def plan_undo(self, review_id: int) -> "cr.UndoPlan | cr.ProposalCheck":
+    def plan_undo(
+        self, review_id: int, *, accept_only: bool = False
+    ) -> "cr.UndoPlan | cr.ProposalCheck":
         """Phase one: decide what to write, claim the review, leave pending rows.
+
+        With *accept_only* (KAMP-847) the plan covers only the fields the
+        user's accept wrote, each back to its value just before that accept,
+        so the import's own fix stays; ``nothing_to_undo`` when it wrote none.
 
         Allowed from open, dismissed, stale and accepted (review F1/F14): a
         user edit must not make a fix un-undoable. Safety is per field: a
@@ -5643,7 +5788,7 @@ class LibraryIndex:
         """
         self._require_store()
         result: cr.UndoPlan | cr.ProposalCheck = self._in_write_txn(
-            lambda: self._plan_undo_locked(review_id)
+            lambda: self._plan_undo_locked(review_id, accept_only)
         )
         return result
 
@@ -5662,13 +5807,21 @@ class LibraryIndex:
             ).rowcount
         )
 
-    def _plan_undo_locked(self, review_id: int) -> "cr.UndoPlan | cr.ProposalCheck":
+    def _plan_undo_locked(
+        self, review_id: int, accept_only: bool
+    ) -> "cr.UndoPlan | cr.ProposalCheck":
         row = self._review_row(review_id)
         if row is None:
             raise KeyError(review_id)
         if row["resolution"] == cr.SUPERSEDED:
             return cr.refuse(cr.REVIEW_SUPERSEDED)
-        todo = [c for c in self._review_changes(review_id) if c.undone_at is None]
+        if accept_only:
+            todo = [
+                cr.ReviewChange(w.track_id, w.field, w.before, w.after, w.source)
+                for w in self._accept_of(review_id).writes
+            ]
+        else:
+            todo = [c for c in self._review_changes(review_id) if c.undone_at is None]
         if row["resolution"] == cr.UNDONE or not todo:
             return cr.refuse(cr.NOTHING_TO_UNDO)
         if not self._take_write_claim(review_id, cr.CLAIM_UNDO):
@@ -5738,7 +5891,12 @@ class LibraryIndex:
                 for f in p.writes
             ]
         )
-        return cr.UndoPlan(review_id=review_id, tracks=tuple(plans), missing=missing)
+        return cr.UndoPlan(
+            review_id=review_id,
+            tracks=tuple(plans),
+            missing=missing,
+            accept_only=accept_only,
+        )
 
     def finish_undo(
         self,
@@ -5752,6 +5910,9 @@ class LibraryIndex:
         those) and returned them as ``reread``. All tracks restored or already
         right -> resolved / undone. Anything else -> open (stale if a member's
         tags moved), with the failures in last_undo_json; never resolved.
+
+        An ``accept_only`` plan's album goes back on the list instead (see
+        :meth:`_finish_accept_undo_locked`).
         """
         self._require_store()
         by_track = {r.track_id: r for r in results}
@@ -5769,16 +5930,24 @@ class LibraryIndex:
 
         def body() -> str:
             now = _time.time()
-            self._conn.executemany(
-                "UPDATE curation_review_changes SET undone_at = ?"
-                " WHERE review_id = ? AND track_id = ? AND field = ?"
-                " AND undone_at IS NULL",
-                [
-                    (now, review_id, r.track_id, f)
-                    for r in results
-                    for f in (*r.restored, *r.already)
-                ],
-            )
+            if plan.accept_only:
+                self._take_back_accepted_writes(review_id, results)
+            else:
+                self._conn.executemany(
+                    "UPDATE curation_review_changes SET undone_at = ?"
+                    " WHERE review_id = ? AND track_id = ? AND field = ?"
+                    " AND undone_at IS NULL",
+                    [
+                        (now, review_id, r.track_id, f)
+                        for r in results
+                        for f in (*r.restored, *r.already)
+                    ],
+                )
+                # Those rows are what the accept's own undo would restore.
+                self._store_accept(
+                    review_id,
+                    dataclasses.replace(self._accept_of(review_id), writes=()),
+                )
             written = [r.track_id for r in results if r.reread is not None]
             current = self._current_track_hashes(written)
             self._conn.executemany(
@@ -5800,7 +5969,17 @@ class LibraryIndex:
             row = self._review_row(review_id)
             assert row is not None
             resolution = row["resolution"]
-            if cr.undo_complete(results) and not left:
+            if plan.accept_only:
+                if self._held_by_another(review_id):
+                    # A newer review has the album: this one can't be listed
+                    # beside it. With something left, it stays accepted.
+                    status = cr.RESOLVED
+                    if not self._accept_of(review_id).writes:
+                        resolution = cr.UNDONE
+                else:
+                    status, _dropped = self._return_to_list(row)
+                    resolution = None
+            elif cr.undo_complete(results) and not left:
                 status, resolution = cr.RESOLVED, cr.UNDONE
             else:
                 members = self._review_members(review_id)
@@ -5836,6 +6015,54 @@ class LibraryIndex:
         status: str = self._in_write_txn(body)
         return status
 
+    def _take_back_accepted_writes(
+        self, review_id: int, results: "Sequence[cr.UndoTrackResult]"
+    ) -> None:
+        """Record what an ``accept_only`` undo put back. In a txn.
+
+        Each field's change row becomes what it was before the accept (the
+        import's own record, or none). With every write back, the stored
+        accept goes too, so its failures and its release don't outlive it.
+        """
+        accept = self._accept_of(review_id)
+        back = {(r.track_id, f) for r in results for f in (*r.restored, *r.already)}
+        left = tuple(w for w in accept.writes if (w.track_id, w.field) not in back)
+        for w in accept.writes:
+            if (w.track_id, w.field) not in back:
+                continue
+            if w.row is None:
+                self._conn.execute(
+                    "DELETE FROM curation_review_changes WHERE review_id = ?"
+                    " AND track_id = ? AND field = ?",
+                    (review_id, w.track_id, w.field),
+                )
+            else:
+                self._put_review_change(review_id, w.row)
+        if left:
+            self._store_accept(review_id, dataclasses.replace(accept, writes=left))
+            return
+        self._store_accept(review_id, cr.StoredAccept())
+        self._conn.execute(
+            "UPDATE curation_reviews SET candidate_mbid = ? WHERE id = ?",
+            (accept.candidate_mbid, review_id),
+        )
+
+    def _put_review_change(self, review_id: int, change: cr.ReviewChange) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO curation_review_changes (review_id,"
+            " track_id, field, previous_json, new_json, previous_source,"
+            " undone_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                review_id,
+                change.track_id,
+                change.field,
+                json.dumps(cr.to_jsonable(change.previous)),
+                json.dumps(cr.to_jsonable(change.new)),
+                change.previous_source,
+                change.undone_at,
+            ),
+        )
+
     def release_undo(self, review_id: int, plan: cr.UndoPlan) -> None:
         """Give up an undo before its write: drop the pending rows and the claim."""
         self._require_store()
@@ -5861,10 +6088,13 @@ class LibraryIndex:
         self,
         review_id: int,
         *,
+        accept_only: bool = False,
         write: "Callable[[cr.UndoPlan], list[cr.UndoTrackResult]] | None" = None,
         before_write: "Callable[[list[str]], None] | None" = None,
     ) -> "list[cr.UndoTrackResult] | cr.ProposalCheck":
         """Plan, write, finish. Returns the per-track results, or the refusal.
+
+        *accept_only*: see :meth:`plan_undo`.
 
         *write* defaults to ``curation_undo.write_undo`` in this process,
         which is right for tests and the CLI. The server must pass a writer
@@ -5873,7 +6103,7 @@ class LibraryIndex:
         KAMP-845's obligation. Undo restores tag values only, never file
         paths: a fix that renamed files leaves them where the fix put them.
         """
-        plan = self.plan_undo(review_id)
+        plan = self.plan_undo(review_id, accept_only=accept_only)
         if isinstance(plan, cr.ProposalCheck):
             return plan
         if write is None:
@@ -6001,6 +6231,8 @@ class LibraryIndex:
         review_id: int,
         plan: cr.ApplyPlan,
         results: "Sequence[cr.AcceptTrackResult]",
+        *,
+        release: "Mapping[str, Any] | None" = None,
     ) -> str:
         """Phase three of accept: index the re-reads, record the changes.
 
@@ -6014,6 +6246,11 @@ class LibraryIndex:
         accepted; otherwise the review stays open (stale if another member
         moved) with the failures in ``last_apply_json``, and a retry's
         proposal holds only what failed. Returns the status.
+
+        *release* is the accepted release as a stored-candidate entry
+        (``curation_proposal.candidate_entry``), kept so a retry proposes
+        the same one. Each write is also stored with its value and change
+        row from before it, for the undo of the accept alone (KAMP-847).
         """
         self._require_store()
         by_track = {r.track_id: r for r in results}
@@ -6040,10 +6277,23 @@ class LibraryIndex:
                 tid: dict(zip(TAG_FIELDS, v))
                 for tid, v in self._tag_values([r.track_id for r in landed]).items()
             }
+            earlier = self._accept_of(review_id)
+            wrote = {(w.track_id, w.field): w for w in earlier.writes}
             for r in landed:
                 p = plans[r.track_id]
                 for name in r.written:
                     old = existing.get((r.track_id, name))
+                    first = wrote.get((r.track_id, name)) or cr.AcceptedWrite(
+                        track_id=r.track_id,
+                        field=name,
+                        before=p.previous.get(name),
+                        after=None,
+                        source=p.previous_source.get(name, "import"),
+                        row=old,
+                    )
+                    wrote[(r.track_id, name)] = dataclasses.replace(
+                        first, after=values.get(r.track_id, {}).get(name)
+                    )
                     if old is not None and old.undone_at is None:
                         previous, source = old.previous, old.previous_source
                     else:
@@ -6058,18 +6308,9 @@ class LibraryIndex:
                             (review_id, r.track_id, name),
                         )
                         continue
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO curation_review_changes (review_id,"
-                        " track_id, field, previous_json, new_json, previous_source,"
-                        " undone_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                        (
-                            review_id,
-                            r.track_id,
-                            name,
-                            json.dumps(cr.to_jsonable(previous)),
-                            json.dumps(cr.to_jsonable(new)),
-                            source,
-                        ),
+                    self._put_review_change(
+                        review_id,
+                        cr.ReviewChange(r.track_id, name, previous, new, source),
                     )
             written = [r.track_id for r in results if r.reread is not None]
             current = self._current_track_hashes(written)
@@ -6109,7 +6350,18 @@ class LibraryIndex:
                 (
                     status,
                     resolution,
-                    json.dumps([_accept_result_json(r) for r in results]),
+                    json.dumps(
+                        cr.StoredAccept(
+                            results=tuple(_accept_result_json(r) for r in results),
+                            release=release,
+                            candidate_mbid=(
+                                earlier.candidate_mbid
+                                if earlier.release is not None
+                                else row["candidate_mbid"]
+                            ),
+                            writes=tuple(wrote.values()),
+                        ).to_json()
+                    ),
                     plan.release_mbid or row["candidate_mbid"],
                     now,
                     review_id,
@@ -6149,6 +6401,7 @@ class LibraryIndex:
         release_mbid: str,
         hashes: "Mapping[int, str]",
         writes: "Mapping[int, Mapping[str, Any]]",
+        release: "Mapping[str, Any] | None" = None,
         write: "Callable[[cr.ApplyPlan], list[cr.AcceptTrackResult]] | None" = None,
         before_write: "Callable[[list[str]], None] | None" = None,
     ) -> "tuple[list[cr.AcceptTrackResult], str] | cr.ProposalCheck":
@@ -6174,7 +6427,7 @@ class LibraryIndex:
         except BaseException:
             self.release_apply(review_id, plan)
             raise
-        return results, self.finish_apply(review_id, plan, results)
+        return results, self.finish_apply(review_id, plan, results, release=release)
 
     def reopen_review(self, review_id: int) -> "tuple[str, str | None]":
         """Re-diff an open or stale review: (status afterwards, dropped reason).
@@ -6202,28 +6455,7 @@ class LibraryIndex:
                 return cr.RESOLVED, cr.REVIEW_NOT_OPEN
             if stored_status == cr.DISMISSED:
                 return cr.DISMISSED, None
-            members = self._review_members(review_id)
-            if len(members) < row["track_count"]:
-                self._mark_reviews_stale([review_id])
-                return cr.STALE, cr.TRACKS_MISSING
-            if self._grown_reviews([review_id]):
-                self._mark_reviews_stale([review_id])
-                return cr.STALE, cr.REVIEW_STALE
-            current = self._current_track_hashes(members)
-            self._conn.executemany(
-                "UPDATE curation_review_tracks SET state_hash = ?"
-                " WHERE review_id = ? AND track_id = ?",
-                [(h, review_id, tid) for tid, h in current.items()],
-            )
-            self._refresh_review_hashes([review_id])
-            if stored_status != cr.OPEN:
-                self._conn.execute(
-                    "UPDATE curation_reviews SET status = ?, updated_at = ?"
-                    " WHERE id = ?",
-                    (cr.OPEN, _time.time(), review_id),
-                )
-                self._review_changed()
-            return cr.OPEN, None
+            return self._return_to_list(row)
 
         out: tuple[str, str | None] = self._in_write_txn(body)
         return out

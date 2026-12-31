@@ -1,7 +1,8 @@
 // What a renderer driver needs on top of electron.mjs: real mouse and key
 // input, waits that say what the page looked like when they gave up, a stub
-// for the renderer's own requests, and key spies. Extracted from KAMP-844's
-// driver for KAMP-846's (scripts/drive_mb_dialog.mjs, drive_needs_review.mjs).
+// for the renderer's own requests, and key spies. Shared by the drivers of
+// KAMP-844, 846 and 847; the Needs Review view's own helpers are in
+// reviewPage.mjs.
 
 import { check, sleep } from './electron.mjs'
 
@@ -143,11 +144,25 @@ export async function createPage(app, { targets = [], stubState = () => null } =
     return false
   }
 
-  const press = async (k) => {
-    const s = keySpec(k)
-    await app.send('Input.dispatchKeyEvent', { type: s.text ? 'keyDown' : 'rawKeyDown', ...s })
-    const { text: _text, ...up } = s
-    await app.send('Input.dispatchKeyEvent', { type: 'keyUp', ...up })
+  /**
+   * One key press. *held* adds that many auto-repeat keydowns before the
+   * keyup, *every* ms apart (Chromium marks them `repeat`, as a real held key).
+   */
+  const press = async (k, { ctrl = false, shift = false, held = 0, every = 60 } = {}) => {
+    const { text: typed, ...spec } = keySpec(k)
+    const key = {
+      ...spec,
+      modifiers: (spec.modifiers ?? 0) | (ctrl ? 2 : 0) | (shift ? 8 : 0)
+    }
+    // A Ctrl chord types nothing.
+    const down =
+      typed && !ctrl ? { type: 'keyDown', ...key, text: typed } : { type: 'rawKeyDown', ...key }
+    await app.send('Input.dispatchKeyEvent', down)
+    for (let i = 0; i < held; i++) {
+      await sleep(every)
+      await app.send('Input.dispatchKeyEvent', { ...down, autoRepeat: true })
+    }
+    await app.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
     await sleep(150)
   }
 
@@ -224,6 +239,8 @@ export async function createPage(app, { targets = [], stubState = () => null } =
     const measure = () =>
       app.call((s) => {
         const el = document.querySelector(s)
+        // As a user would: a row below the fold is scrolled to first.
+        el?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
         const r = el?.getBoundingClientRect()
         if (!r) return null
         const x = r.x + r.width / 2

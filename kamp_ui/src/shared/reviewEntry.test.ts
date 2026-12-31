@@ -3,12 +3,16 @@ import assert from 'node:assert/strict'
 import {
   EMPTY_ENTRY,
   canPick,
+  landChanged,
   landFailure,
   landItem,
+  landPartial,
   landPick,
+  landProblem,
   landRefusal,
   refreshPlan,
   retryPlan,
+  startAccept,
   startGet,
   startPick
 } from './reviewEntry.ts'
@@ -197,4 +201,42 @@ test('a failed re-read keeps what is shown; a failed first load shows the failur
   assert.equal(first.item, null)
   assert.equal(first.failed, true)
   assert.equal(landItem(startGet(kept, 5), 5, item('a'), 1).failed, false)
+})
+
+// ---------------------------------------------------------------- accept (KAMP-847)
+
+test('a read from before an accept can’t land over its reply', () => {
+  const reading = startGet(loaded(), 5)
+  const accepting = startAccept(reading, 6)
+  assert.equal(accepting.loading, false)
+  assert.equal(landItem(accepting, 5, item('b'), 300), accepting)
+  assert.equal(landPartial(accepting, 6, item('b'), 300).item?.selected_mbid, 'b')
+})
+
+test('a partial accept shows the item it came back with, on the release that was written', () => {
+  // The reply's default is the accepted release, a fetched one included, so
+  // a retry sends that token and release and no other.
+  const e = landPartial(startAccept(pickedFetched(), 6), 6, item('c'), 300)
+  assert.equal(e.item?.selected_mbid, 'c')
+  assert.equal(e.picked, null)
+  assert.equal(e.problem, '')
+  assert.deepEqual(refreshPlan(e), { kind: 'get' })
+})
+
+test('a refused proposal brings the new differences and says why, on the same release', () => {
+  const accepting = startAccept(pickedStored(), 6)
+  const e = landChanged(accepting, 6, item('b', { differing_fields: 3 }), 'Check them again.', 300)
+  assert.equal(e.item?.differing_fields, 3)
+  assert.equal(e.picked, 'b')
+  assert.equal(e.problem, 'Check them again.')
+  // The refresh that follows every library change must not wipe the reason.
+  assert.equal(landItem(startGet(e, 7), 7, item('b'), 301).problem, 'Check them again.')
+})
+
+test('any other refusal keeps what is shown; the next try or pick clears it', () => {
+  const e = landProblem(startAccept(loaded(), 6), 6, 'Scan, then try again.')
+  assert.equal(e.item?.selected_mbid, 'a')
+  assert.equal(e.problem, 'Scan, then try again.')
+  assert.equal(startAccept(e, 7).problem, '')
+  assert.equal(startPick(e, 7, 'b').problem, '')
 })

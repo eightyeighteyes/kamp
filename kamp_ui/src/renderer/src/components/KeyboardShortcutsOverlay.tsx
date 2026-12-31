@@ -58,7 +58,19 @@ const GROUPS: Group[] = [
         description: 'Previous album',
         note: 'Or ↑ in the list'
       },
-      { keys: ['Esc'], description: 'Close the details', note: 'Narrow window only' }
+      { keys: ['Enter'], description: 'Accept', note: 'Writes the tags and files the album' },
+      { keys: ['C'], description: 'Compare with the next release' },
+      { keys: ['E'], description: 'Edit the album yourself' },
+      { keys: ['S'], description: 'Skip to the end of the list' },
+      { keys: ['D'], description: 'Dismiss', note: 'The files stay as they are' },
+      { keys: ['R'], description: 'Restore', note: 'In the Dismissed list' },
+      { keys: [mod, 'Z'], description: 'Undo the last action' },
+      {
+        keys: ['Shift', '↓'],
+        description: 'Select several albums',
+        note: 'Or ↑, or Shift and a click; then Enter, S or D'
+      },
+      { keys: ['Esc'], description: 'Drop the selection, or close the details' }
     ]
   },
   {

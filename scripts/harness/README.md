@@ -482,9 +482,8 @@ pins the names, mutants and expectations.
 ```
 
 `scripts/drive_needs_review.mjs` records 23 checks on the review list, its
-details, keys, focus, narrow drawer and refresh. Start a new renderer driver
-from it and `scripts/harness/page.mjs`, which holds what two drivers now
-share: `createPage` (real clicks and keys, waits that dump the page when they
+details, keys, focus, narrow drawer and refresh. `scripts/harness/page.mjs`
+holds what the renderer drivers share: `createPage` (real clicks and keys, waits that dump the page when they
 give up, key spies, `ready()` after a reload) and `stubFetch`.
 
 - **Rows that must match the files are saved after the scan.** A `Path` seed
@@ -503,6 +502,44 @@ give up, key spies, `ready()` after a reload) and `stubFetch`.
   check about a review. The mutants: no refresh on `library.changed` fails the
   three checks that change a review from outside, and a `stopPropagation` in
   the view fails only the key-spy check.
+
+### Worked example: KAMP-847 review actions, with real writes
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp847_review_actions --controls
+```
+
+`scripts/drive_review_actions.mjs` records 21 checks on accepting, undoing,
+skipping, dismissing and batches. Seven mutants, each one mistake the plan's
+review named, must fail only their own checks. **Start a new renderer example
+from this one**; the pieces the three examples share are:
+
+- `ui_example.UiExample`: the trees, the mutant worktrees, `--tree`,
+  `--controls` and the comparison with the expected failures.
+- `reviews.py`: made-up releases, the reviews around them, and saving them
+  once the daemon has scanned the files.
+- `page.mjs` (`press` takes `ctrl`, `shift` and `held`, which sends real
+  auto-repeat keydowns) and `reviewPage.mjs` (the Needs Review view).
+
+What it adds:
+
+- **Read the tags from disk, in a Python child** (`kamp847_files.py`), not
+  from the page or the API. A hash shows that nothing was written; an mtime
+  shows which files a retry wrote.
+- **Each check has albums of its own,** so a check that fails under a mutant
+  can't change what the next one sees. A mutant that runs on by itself (the
+  held Enter) is checked last.
+- **To make a real 409, hold the page's reads, then change a file.** With
+  `GET /reviews` and the open item held, the renderer can't learn of the scan,
+  so it sends the old token.
+- **A mutant must fail for its own reason.** `REASONS` names the text each
+  failure has to contain, so a click that missed can't pass as a control.
+- **What is on screen may have been read ahead.** The view loads the next
+  album early, so its details show before its own read goes out, and that
+  read can land after a stubbed answer and undo it. Wait for the request,
+  not only for the details (this broke KAMP-846's refused lookup).
+- **Return early once the wrong outcome is certain.** Looking for a row the
+  mistake removed ends as "nothing to click", which says nothing.
 
 ### What is guaranteed, and how
 

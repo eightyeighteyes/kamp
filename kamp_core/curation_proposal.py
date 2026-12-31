@@ -120,17 +120,35 @@ def candidates_json(
     *ranked* is (values, country, score, evidence), best first; at most
     MAX_CANDIDATES are kept.
     """
-    out = []
-    for values, country, score, evidence in list(ranked)[:MAX_CANDIDATES]:
-        out.append(
-            {
-                "summary": candidate_summary(
-                    values, country=country, score=score, evidence=evidence
-                ).to_json(),
-                "release": ae.release_values_to_json(values),
-            }
+    return [
+        candidate_entry(
+            candidate_summary(values, country=country, score=score, evidence=evidence),
+            values,
         )
-    return out
+        for values, country, score, evidence in list(ranked)[:MAX_CANDIDATES]
+    ]
+
+
+def candidate_entry(summary: Candidate, values: ae.ReleaseValues) -> dict[str, Any]:
+    """One release as it is stored: what the item shows, and its values."""
+    return {
+        "summary": summary.to_json(),
+        "release": ae.release_values_to_json(values),
+    }
+
+
+def read_candidate_entry(
+    entry: Any,
+) -> tuple[Candidate, ae.ReleaseValues | None] | None:
+    """A :func:`candidate_entry` read back; None when it names no release."""
+    if not isinstance(entry, Mapping):
+        return None
+    summary = Candidate.from_json(entry.get("summary") or {})
+    release = entry.get("release")
+    values = (
+        ae.release_values_from_json(release) if isinstance(release, Mapping) else None
+    )
+    return (summary, values) if summary.mbid else None
 
 
 def _album(evidence: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -155,17 +173,9 @@ def stored_candidates(
     out: list[tuple[Candidate, ae.ReleaseValues | None]] = []
     if isinstance(stored, list) and stored:
         for entry in stored[:MAX_CANDIDATES]:
-            if not isinstance(entry, Mapping):
-                continue
-            summary = Candidate.from_json(entry.get("summary") or {})
-            release = entry.get("release")
-            values = (
-                ae.release_values_from_json(release)
-                if isinstance(release, Mapping)
-                else None
-            )
-            if summary.mbid:
-                out.append((summary, values))
+            read = read_candidate_entry(entry)
+            if read is not None:
+                out.append(read)
         return out
     match = _album(evidence).get("match") or {}
     release = match.get("release")

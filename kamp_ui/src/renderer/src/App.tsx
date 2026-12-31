@@ -12,6 +12,8 @@ import { DownloadsView } from './components/DownloadsView'
 import { CrateView } from './components/CrateView'
 import { WishlistView } from './components/WishlistView'
 import { NeedsReviewView } from './components/NeedsReviewView'
+import { ReviewConfirm } from './components/ReviewConfirm'
+import { ReviewToast } from './components/ReviewToast'
 import { PreferencesDialog } from './components/PreferencesDialog'
 import { QueuePanel } from './components/QueuePanel'
 import { BandcampButton } from './components/BandcampButton'
@@ -1091,6 +1093,8 @@ export default function App(): React.JSX.Element {
       {/* Phase 2 iframes live here in a hidden holding area until their panel tab is activated */}
       <SandboxedExtensionLoader extensions={phase2Extensions} />
       <StreamingLimitNudge />
+      <ReviewConfirm />
+      <ReviewToast />
       {flashToast && (
         <div
           className={`flash-toast${flashToastTone === 'error' ? ' flash-toast--error' : ''}`}

@@ -18,8 +18,10 @@ import { AlbumMetaPanel } from './AlbumMetaPanel'
 import { MusicBrainzModal } from './MusicBrainzModal'
 import type { MBApplyPayload } from './MusicBrainzModal'
 import { AlbumArtModal } from './AlbumArtModal'
+import { UndoToast } from './UndoToast'
 import { RecheckModal } from './RecheckModal'
 import { followAlbum, type AlbumKey } from '../../../shared/recheck'
+import { UNDO_TOAST_MS } from '../../../shared/toastTimes'
 import { AlbumHero, AlbumPlayControls, HERO_DEFAULT } from './AlbumHero'
 import {
   BandcampIcon,
@@ -35,8 +37,6 @@ import {
 } from './TransportIcons'
 import { downloadAlbum } from '../api/client'
 import { formatTime, formatLongDuration } from '../utils/formatTime'
-
-const TOAST_TTL = 10_000 // ms
 
 const HERO_MIN = 15
 const HERO_KEY = 'kamp:hero-height-pct'
@@ -265,7 +265,7 @@ export function TrackList(): React.JSX.Element | null {
   const showRenameToast = (toast: AlbumRenameToast): void => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
     setAlbumRenameToast(toast)
-    toastTimerRef.current = setTimeout(() => setAlbumRenameToast(null), TOAST_TTL)
+    toastTimerRef.current = setTimeout(() => setAlbumRenameToast(null), UNDO_TOAST_MS)
   }
 
   // Focus the album title heading when entering edit mode so screen readers
@@ -975,22 +975,17 @@ export function TrackList(): React.JSX.Element | null {
         />
       )}
       {albumRenameToast && (
-        <div className="album-rename-toast" role="status">
-          <span className="album-rename-toast-text">{albumRenameToast.message}</span>
-          {albumRenameToast.undo && (
-            <button
-              className="album-rename-toast-undo"
-              onClick={() => {
-                setAlbumRenameToast(null)
-                if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
-                void albumRenameToast.undo!()
-              }}
-            >
-              Undo
-            </button>
-          )}
-          <div className="album-rename-toast-bar" style={{ animationDuration: `${TOAST_TTL}ms` }} />
-        </div>
+        <UndoToast
+          text={albumRenameToast.message}
+          onUndo={
+            albumRenameToast.undo &&
+            (() => {
+              setAlbumRenameToast(null)
+              if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+              void albumRenameToast.undo!()
+            })
+          }
+        />
       )}
     </div>
   )

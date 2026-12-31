@@ -1,5 +1,11 @@
 """Review API (KAMP-845): list, accept, pick another release, dismiss, restore, undo.
 
+**Undo has two reaches (KAMP-847).** The Needs Review view sends
+``return_to_list``: only what the user's accept wrote is taken back, and the
+album is listed again. Without it every recorded change goes, the import's own
+fix included, and the review ends resolved. ``reopen`` takes back an accept
+that wrote nothing, and touches no file.
+
 Every action is one request under ``/api/v1/reviews``, keyed by the review's
 integer id: never a file path or an album name (KAMP-554), so a client can
 only name a review the store already holds. Routes are sync ``def``s, so
@@ -82,6 +88,10 @@ class AcceptRequest(BaseModel):
 
 class PickRequest(BaseModel):
     release_mbid: str
+
+
+class UndoRequest(BaseModel):
+    return_to_list: bool = False
 
 
 class CoolingDown(Exception):
@@ -291,13 +301,32 @@ def register_review_routes(
     ) -> list[tuple[cp.Candidate, ae.ReleaseValues | None]]:
         return cp.stored_candidates(review.evidence)
 
-    def _default_release(review: cr.Review) -> ae.ReleaseValues | None:
+    def _accepted(
+        review: cr.Review,
+    ) -> tuple[cp.Candidate, ae.ReleaseValues] | None:
+        """The release the last accept wrote (KAMP-847). It may be one the
+        user picked and the review never held, and a retry must write it."""
+        entry = cp.read_candidate_entry(
+            review.accept.release if review.accept else None
+        )
+        if entry is None or entry[1] is None:
+            return None
+        return entry[0], entry[1]
+
+    def _default(review: cr.Review) -> tuple[cp.Candidate, ae.ReleaseValues] | None:
         """The release a review proposes until the user picks another."""
+        accepted = _accepted(review)
+        if accepted is not None:
+            return accepted
         stored = [(c, v) for c, v in _stored(review) if v is not None]
         for c, v in stored:
             if review.candidate_mbid and c.mbid == review.candidate_mbid:
-                return v
-        return stored[0][1] if stored else None
+                return c, v
+        return stored[0] if stored else None
+
+    def _default_release(review: cr.Review) -> ae.ReleaseValues | None:
+        found = _default(review)
+        return found[1] if found else None
 
     def _release_for(
         review: cr.Review, mbid: str
@@ -309,6 +338,9 @@ def register_review_routes(
         for c, v in _stored(review):
             if c.mbid == mbid and v is not None:
                 return v, c
+        accepted = _accepted(review)
+        if accepted is not None and accepted[0].mbid == mbid:
+            return accepted[1], accepted[0]
         hit = releases.get(mbid)
         if hit is None:
             if fetch_release is None:
@@ -364,7 +396,9 @@ def register_review_routes(
     ) -> dict[str, Any]:
         """Everything the item view shows, and the token an accept needs."""
         if release is None and use_default:
-            release = _default_release(review)
+            found = _default(review)
+            if found is not None:
+                picked, release = found
         members = _members(review.id)
         proposal = cp.propose(review.id, release, members)
         item = _summary(review, proposal)
@@ -391,7 +425,13 @@ def register_review_routes(
             for c, v in _stored(review)
         ]
         if picked is not None and picked.mbid not in {c["mbid"] for c in candidates}:
-            candidates.append({**picked.to_json(), "stored": False})
+            accepted = _accepted(review)
+            candidates.append(
+                {
+                    **picked.to_json(),
+                    "stored": accepted is not None and accepted[0].mbid == picked.mbid,
+                }
+            )
         inner = review.evidence.get("evidence") or {}
         item.update(
             {
@@ -520,15 +560,18 @@ def register_review_routes(
         review = _review(review_id)
         if review.status not in (cr.OPEN, cr.STALE):
             return _refusal(409, cr.REVIEW_NOT_OPEN, item=_item(review))
-        release: ae.ReleaseValues | None
+        release: ae.ReleaseValues | None = None
+        summary: cp.Candidate | None = None
         if req.release_mbid:
             mbid = _validated_mbid(req.release_mbid)
             try:
-                release, _ = _release_for(review, mbid)
+                release, summary = _release_for(review, mbid)
             except CoolingDown as exc:
                 return _unavailable(review, exc.retry_after)
         else:
-            release = _default_release(review)
+            found = _default(review)
+            if found is not None:
+                summary, release = found
         if review.status == cr.STALE:
             status, dropped = index.reopen_review(review_id)
             if dropped is not None:
@@ -566,6 +609,11 @@ def register_review_routes(
             release_mbid=proposal.release_mbid,
             hashes=proposal.hashes,
             writes=proposal.writes,
+            release=(
+                cp.candidate_entry(summary, release)
+                if summary is not None and release is not None
+                else None
+            ),
             write=write_accept,
             before_write=before_write,
         )
@@ -606,10 +654,15 @@ def register_review_routes(
         return {"status": status}
 
     @app.post("/api/v1/reviews/{review_id}/undo")
-    def undo_review(review_id: ReviewId) -> Any:
+    def undo_review(review_id: ReviewId, req: UndoRequest | None = None) -> Any:
         """Restore the recorded previous values; per-track results."""
         _review(review_id)
-        out = index.undo_review(review_id, write=write_undo, before_write=before_write)
+        out = index.undo_review(
+            review_id,
+            accept_only=req is not None and req.return_to_list,
+            write=write_undo,
+            before_write=before_write,
+        )
         if isinstance(out, cr.ProposalCheck):
             return _refusal(409, out.code or cr.NOTHING_TO_UNDO)
         review = _review(review_id)
@@ -618,3 +671,15 @@ def register_review_routes(
             "results": [_result_json(r) for r in out],
             "item": _item(review),
         }
+
+    @app.post("/api/v1/reviews/{review_id}/reopen")
+    def reopen_review(review_id: ReviewId) -> Any:
+        """Take back an accept that wrote nothing; no file is touched."""
+        _review(review_id)
+        check = index.reopen_accepted(review_id)
+        if not check.ok:
+            if check.code in (cr.TRACKS_MISSING, cr.REVIEW_STALE):
+                return _refusal(409, cr.REVIEW_DROPPED, reason=check.code)
+            return _refusal(409, check.code or cr.REVIEW_NOT_OPEN)
+        review = _review(review_id)
+        return {"status": review.status, "item": _item(review)}

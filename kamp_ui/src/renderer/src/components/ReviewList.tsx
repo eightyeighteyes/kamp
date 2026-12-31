@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { memo } from 'react'
 import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
@@ -7,6 +7,7 @@ import {
   artistLabel,
   confidencePercent,
   differText,
+  failedTracks,
   flattenGroups,
   optionLabel,
   reasonDetail,
@@ -35,24 +36,39 @@ function Confidence({ value }: { value: number | null }): React.JSX.Element {
   )
 }
 
-function Row({
+// Memoised: every toast and countdown changes the store, and a large library
+// can list thousands.
+const Row = memo(function Row({
   row,
-  selected,
-  onSelect
+  current,
+  selected
 }: {
   row: ReviewRow
+  /** The one the detail shows, and the list's only tab stop. */
+  current: boolean
+  /** The current one, and any others in the range. */
   selected: boolean
-  onSelect: (id: number) => void
 }): React.JSX.Element {
+  const selectReview = useStore((s) => s.selectReview)
+  const selectReviewsTo = useStore((s) => s.selectReviewsTo)
+  const busy = useStore((s) => s.reviews.busy[row.id])
+  // A failure can arrive after the user has moved on, so the row shows it.
+  const failed = useStore((s) => {
+    const e = s.reviews.entries[row.id]
+    return !!e && (e.problem !== '' || (!!e.item && failedTracks(e.item).failed.length > 0))
+  })
+  const state = busy === 'writing' ? 'Saving…' : busy ? 'Waiting…' : failed ? 'Not filed' : ''
   return (
     <div
-      className={`review-row${selected ? ' review-row--selected' : ''}`}
+      className={`review-row${selected ? ' review-row--selected' : ''}${busy ? ' review-row--busy' : ''}`}
       role="option"
       aria-selected={selected}
-      aria-label={optionLabel(row)}
-      tabIndex={selected ? 0 : -1}
+      aria-disabled={busy ? true : undefined}
+      aria-label={[optionLabel(row), state].filter(Boolean).join(' ')}
+      tabIndex={current ? 0 : -1}
       data-review-id={row.id}
-      onClick={() => onSelect(row.id)}
+      data-review-row-state={busy ?? (failed ? 'failed' : undefined)}
+      onClick={(e) => (e.shiftKey ? selectReviewsTo(row.id) : selectReview(row.id, true))}
     >
       <ReviewArt row={row} className="review-row__art" />
       <span className="review-row__text">
@@ -66,20 +82,30 @@ function Row({
             </ReasonChip>
           ))}
           <span className="review-row__differ">{differText(row.differing_fields)}</span>
+          {state && (
+            <span
+              className={`review-row__state${failed && !busy ? ' review-row__state--failed' : ''}`}
+            >
+              {busy === 'writing' && <span className="review-spinner" aria-hidden="true" />}
+              {state}
+            </span>
+          )}
         </span>
       </span>
       <Confidence value={row.confidence} />
     </div>
   )
-}
+})
 
 function lastChecked(receivedAt: number): string {
   const at = new Date(receivedAt * 1000)
   return `Last checked ${at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
 }
 
-export function ReviewList({ onSelect }: { onSelect: (id: number) => void }): React.JSX.Element {
-  const { filter, groups, loaded, failed, receivedAt, selectedId } = useStore((s) => s.reviews)
+export function ReviewList(): React.JSX.Element {
+  const { filter, groups, loaded, failed, receivedAt, selectedId, range } = useStore(
+    (s) => s.reviews
+  )
   const loadReviews = useStore((s) => s.loadReviews)
   const setReviewFilter = useStore((s) => s.setReviewFilter)
   const tooltip = useTooltip()
@@ -131,7 +157,12 @@ export function ReviewList({ onSelect }: { onSelect: (id: number) => void }): Re
         </div>
       )}
       {state === 'rows' && (
-        <div className="review-list__rows" role="listbox" aria-label="Albums to review">
+        <div
+          className="review-list__rows"
+          role="listbox"
+          aria-label="Albums to review"
+          aria-multiselectable={!dismissed}
+        >
           {groups.map((g, i) => (
             <div
               key={g.reason}
@@ -143,7 +174,12 @@ export function ReviewList({ onSelect }: { onSelect: (id: number) => void }): Re
                 {g.text || 'Other'} ({g.items.length})
               </div>
               {g.items.map((row) => (
-                <Row key={row.id} row={row} selected={row.id === selectedId} onSelect={onSelect} />
+                <Row
+                  key={row.id}
+                  row={row}
+                  current={row.id === selectedId}
+                  selected={row.id === selectedId || range.includes(row.id)}
+                />
               ))}
             </div>
           ))}

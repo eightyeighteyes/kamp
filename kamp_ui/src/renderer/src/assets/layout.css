@@ -718,6 +718,7 @@ html[data-fullscreen='true'] .view-tabs {
 .mb-more__toggle:focus-visible,
 .review-candidate:focus-visible,
 .review-detail__close:focus-visible,
+.album-rename-toast-undo:focus-visible,
 .art-modal__choose-file-btn:focus-visible,
 .art-modal__cov-link:focus-visible,
 .magic-btn:focus-visible,

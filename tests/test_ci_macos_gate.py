@@ -22,6 +22,35 @@ from scripts.ci import macos_gate as gate
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "ci" / "macos_gate.py"
 
+# The shapes a release-please bump edits (KAMP-872). Each carries version-looking
+# lines in OTHER places, because the gate must tell the project version from
+# a dependency's: a `version` in another table or key is a real change.
+PYPROJECT_BASE = (
+    "[project]\n"
+    'name = "kamp"\n'
+    'version = "1.0.0"\n'
+    "\n"
+    "[tool.poetry.dependencies]\n"
+    'rumps = {version = ">=0.4", markers = "darwin"}\n'
+    'python-version = "3.11"\n'
+    "\n"
+    "[tool.poetry.group.dev.dependencies.foo]\n"
+    'version = "1"\n'
+)
+PACKAGE_BASE = (
+    "{\n"
+    '  "name": "kamp",\n'
+    '  "version": "1.0.0",\n'
+    '  "scripts": {\n'
+    '    "test": "node --test"\n'
+    "  },\n"
+    '  "dependencies": {\n'
+    '    "version": "1"\n'
+    "  }\n"
+    "}\n"
+)
+MANIFEST_BASE = '{\n  ".": "1.0.0"\n}\n'
+
 # Seeded in every base commit so renames and edits have something to act on.
 BASE_FILES = {
     "README.md": "readme\n",
@@ -29,6 +58,10 @@ BASE_FILES = {
     "kamp_daemon/ext/sandbox/_macos.py": "m = 1\n",
     "docs/a.md": "a\n",
     "other.txt": "other\n",
+    "pyproject.toml": PYPROJECT_BASE,
+    "kamp_ui/package.json": PACKAGE_BASE,
+    ".release-please-manifest.json": MANIFEST_BASE,
+    "CHANGELOG.md": "# changelog\n",
 }
 
 
@@ -64,7 +97,11 @@ def _write(repo: Path, files: dict[str, Optional[str]]) -> None:
 
 
 def build_pr_repo(
-    root: Path, pr_changes: dict[str, Optional[str]], *, merge: bool = True
+    root: Path,
+    pr_changes: dict[str, Optional[str]],
+    *,
+    merge: bool = True,
+    base_moves: Optional[dict[str, Optional[str]]] = None,
 ) -> Path:
     """A repo shaped like GitHub's pull_request checkout.
 
@@ -86,6 +123,7 @@ def build_pr_repo(
     _git(repo, "checkout", "main")
     # The base branch moved on: HEAD^1 must not be the merge-base.
     (repo / "unrelated.txt").write_text("moved on\n")
+    _write(repo, base_moves or {})
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "base moved")
     _git(repo, "merge", "--no-ff", "-m", "merge pr", "pr")
@@ -103,9 +141,12 @@ def run_gate(cwd: Path, event: str = "pull_request") -> tuple[int, str, str]:
 
 
 def decision(
-    tmp_path: Path, pr_changes: dict[str, Optional[str]], event: str = "pull_request"
+    tmp_path: Path,
+    pr_changes: dict[str, Optional[str]],
+    event: str = "pull_request",
+    base_moves: Optional[dict[str, Optional[str]]] = None,
 ) -> str:
-    repo = build_pr_repo(tmp_path, pr_changes)
+    repo = build_pr_repo(tmp_path, pr_changes, base_moves=base_moves)
     code, out, err = run_gate(repo, event)
     assert code == 0, err
     return out
@@ -205,6 +246,291 @@ def test_moving_documentation_between_documentation_paths_skips(
     assert (code, out) == (0, "macos=false")
 
 
+# --- release-please bumps (KAMP-872) -----------------------------------------
+#
+# A release PR edits one `version` line in pyproject.toml and kamp_ui/package.json,
+# plus the manifest and CHANGELOG. The two code files are read by the macOS job
+# (see the read-set tests below), so they cannot be skippable by path; the gate
+# skips them only when the diff is provably nothing but that one line.
+
+BUMPED_PYPROJECT = PYPROJECT_BASE.replace('version = "1.0.0"', 'version = "1.1.0"', 1)
+BUMPED_PACKAGE = PACKAGE_BASE.replace('"version": "1.0.0"', '"version": "1.1.0"', 1)
+BUMPED_MANIFEST = MANIFEST_BASE.replace("1.0.0", "1.1.0")
+
+
+def test_the_fixtures_really_bump_one_line() -> None:
+    # Guards the replace() calls above: a no-op replace would make every
+    # "skips" case below vacuous (an empty diff runs the job).
+    assert BUMPED_PYPROJECT != PYPROJECT_BASE
+    assert BUMPED_PACKAGE != PACKAGE_BASE
+    assert BUMPED_MANIFEST != MANIFEST_BASE
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"pyproject.toml": BUMPED_PYPROJECT},
+        {"kamp_ui/package.json": BUMPED_PACKAGE},
+        {".release-please-manifest.json": BUMPED_MANIFEST},
+        {
+            "pyproject.toml": BUMPED_PYPROJECT,
+            "kamp_ui/package.json": BUMPED_PACKAGE,
+            ".release-please-manifest.json": BUMPED_MANIFEST,
+            "CHANGELOG.md": "# changelog\n\n## 1.1.0\n",
+        },
+    ],
+    ids=["pyproject", "package", "manifest", "full-release-pr"],
+)
+def test_a_version_only_bump_skips_the_macos_job(
+    tmp_path: Path, changes: dict[str, Optional[str]]
+) -> None:
+    assert decision(tmp_path, changes) == "macos=false"
+
+
+def test_a_version_bump_is_judged_against_the_base_the_pr_merges_into(
+    tmp_path: Path,
+) -> None:
+    # The base branch edited package.json's scripts after the PR branched. The
+    # gate diffs HEAD^1..HEAD (the same two refs as changed_paths), so that
+    # edit is already in HEAD^1 and the PR is still the one version line.
+    drifted = PACKAGE_BASE.replace("node --test", "node --test x")
+    bumped = drifted.replace('"version": "1.0.0"', '"version": "1.1.0"')
+    repo = build_pr_repo(
+        tmp_path,
+        {"kamp_ui/package.json": BUMPED_PACKAGE},
+        base_moves={"kamp_ui/package.json": drifted},
+    )
+    # Resolve the merge by hand-checking what the merged file holds.
+    assert (repo / "kamp_ui/package.json").read_text() == bumped
+    code, out, err = run_gate(repo)
+    assert (code, out) == (0, "macos=false"), err
+
+
+def test_a_pr_that_edits_something_else_is_not_hidden_by_base_drift(
+    tmp_path: Path,
+) -> None:
+    # The PR's own edit of the scripts block must show even though the base
+    # also touched package.json: the diff is the PR's, not main's.
+    edited = BUMPED_PACKAGE.replace("node --test", "node --test y")
+    assert (
+        decision(
+            tmp_path,
+            {"kamp_ui/package.json": edited},
+            base_moves={"README.md": "moved\n"},
+        )
+        == "macos=true"
+    )
+
+
+def _edit(text: str, old: str, new: str) -> str:
+    assert old in text, old
+    return text.replace(old, new, 1)
+
+
+RUNS_DESPITE_A_VERSION_BUMP: dict[str, dict[str, Optional[str]]] = {
+    "package-bump-plus-scripts-edit": {
+        "kamp_ui/package.json": _edit(BUMPED_PACKAGE, "node --test", "node x")
+    },
+    "pyproject-bump-plus-dependency-edit": {
+        "pyproject.toml": _edit(BUMPED_PYPROJECT, ">=0.4", ">=0.5")
+    },
+    "bump-plus-code-edit": {
+        "pyproject.toml": BUMPED_PYPROJECT,
+        "kamp_core/y.py": "y = 1\n",
+    },
+    # A `version` key under another key is a dependency edit, not a release.
+    "package-nested-version-key": {
+        "kamp_ui/package.json": _edit(
+            PACKAGE_BASE, '    "version": "1"', '    "version": "2"'
+        )
+    },
+    "pyproject-second-top-level-version-line": {
+        "pyproject.toml": _edit(PYPROJECT_BASE, 'version = "1"', 'version = "2"')
+    },
+    "pyproject-bump-plus-second-version-line": {
+        "pyproject.toml": _edit(BUMPED_PYPROJECT, 'version = "1"', 'version = "2"')
+    },
+    "pyproject-inline-table-version": {
+        "pyproject.toml": _edit(PYPROJECT_BASE, ">=0.4", ">=0.9")
+    },
+    # `python-version` ends in "version" but is not the project version.
+    "pyproject-python-version-line": {
+        "pyproject.toml": _edit(
+            PYPROJECT_BASE, 'python-version = "3.11"', 'python-version = "3.12"'
+        )
+    },
+    # The version line replaced by a line that is not a version line.
+    "package-version-line-renamed": {
+        "kamp_ui/package.json": _edit(
+            PACKAGE_BASE, '"version": "1.0.0"', '"versions": "1.0.0"'
+        )
+    },
+    # One hunk, two removed and two added lines: not "one line changed".
+    "package-multi-line-change": {
+        "kamp_ui/package.json": _edit(
+            _edit(PACKAGE_BASE, '"version": "1.0.0"', '"version": "1.1.0"'),
+            '"name": "kamp"',
+            '"name": "kamp2"',
+        )
+    },
+    # Two hunks: the version line and a distant line.
+    "package-version-plus-distant-hunk": {
+        "kamp_ui/package.json": _edit(
+            BUMPED_PACKAGE, '    "version": "1"', '    "version": "9"'
+        )
+    },
+    "pyproject-version-line-gains-a-line": {
+        "pyproject.toml": _edit(
+            BUMPED_PYPROJECT, 'version = "1.1.0"\n', 'version = "1.1.0"\nextra = 1\n'
+        )
+    },
+    "package-version-line-deleted": {
+        "kamp_ui/package.json": _edit(PACKAGE_BASE, '  "version": "1.0.0",\n', "")
+    },
+    "package-file-deleted": {"kamp_ui/package.json": None},
+    "pyproject-file-deleted": {"pyproject.toml": None},
+    "package-moved-into-docs": {
+        "kamp_ui/package.json": None,
+        "docs/package.json": BUMPED_PACKAGE,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    RUNS_DESPITE_A_VERSION_BUMP.values(),
+    ids=RUNS_DESPITE_A_VERSION_BUMP.keys(),
+)
+def test_anything_beyond_the_one_version_line_runs_the_macos_job(
+    tmp_path: Path, changes: dict[str, Optional[str]]
+) -> None:
+    assert decision(tmp_path, changes) == "macos=true"
+
+
+def test_a_crlf_rewrite_of_a_version_file_runs(tmp_path: Path) -> None:
+    # A whole-file line-ending rewrite changes every line, not just the version.
+    crlf = BUMPED_PACKAGE.replace("\n", "\r\n")
+    assert decision(tmp_path, {"kamp_ui/package.json": crlf}) == "macos=true"
+
+
+def test_an_error_reading_the_diff_fails_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = build_pr_repo(tmp_path, {"pyproject.toml": BUMPED_PYPROJECT})
+
+    def boom(*_a: object, **_k: object) -> bool:
+        raise gate.GateError("git exploded")
+
+    monkeypatch.setattr(gate, "version_only_change", boom)
+    assert gate.decide("pull_request", repo) == (True, "git exploded")
+
+
+def test_needs_macos_stays_path_only() -> None:
+    # The read-set invariant below asks about single paths; the content rule
+    # lives in `decide`, so a bare path to a file the job reads still runs.
+    assert gate.needs_macos(["pyproject.toml"]) is True
+    assert gate.needs_macos(["kamp_ui/package.json"]) is True
+    assert gate.needs_macos([".release-please-manifest.json"]) is False
+
+
+# Positive controls: each mutation below is a plausible way to get the rule
+# wrong, and must flip a case above. They are also run by hand on the script.
+
+
+def test_positive_control_skipping_the_version_files_by_path_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gate, "version_only_change", lambda _repo, _path: True)
+    changes = RUNS_DESPITE_A_VERSION_BUMP["package-bump-plus-scripts-edit"]
+    repo = build_pr_repo(tmp_path, changes)
+    assert gate.decide("pull_request", repo) == (False, ""), "the mutant skips it"
+    # ...and the real rule does not.
+    monkeypatch.undo()
+    assert gate.decide("pull_request", repo) == (True, "")
+
+
+def test_positive_control_not_counting_removed_and_added_lines_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Mutant: drop the "exactly one removed + one added, one hunk" check. A bump
+    # plus an edit of the second top-level `version = ` line (a dependency
+    # table's) has only version-looking lines and starts at the real version
+    # line, so the line rules alone would let it through.
+    changes = RUNS_DESPITE_A_VERSION_BUMP["pyproject-bump-plus-second-version-line"]
+    repo = build_pr_repo(tmp_path, changes)
+    assert gate.decide("pull_request", repo) == (True, ""), "the real rule runs it"
+    monkeypatch.setattr(gate, "_is_single_line_swap", lambda *_a: True)
+    assert gate.decide("pull_request", repo) == (False, ""), "the mutant skips it"
+
+
+# --- the real workflow: what sandbox-macos runs ------------------------------
+
+CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+
+
+def _sandbox_macos_pytest_args() -> list[list[str]]:
+    """The arguments of every `pytest` command in the sandbox-macos job."""
+    lines = CI_YML.read_text(encoding="utf-8").splitlines()
+    start = lines.index("  sandbox-macos:")
+    block: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("  ") and not line.startswith("   "):
+            break
+        block.append(line)
+    out: list[list[str]] = []
+    for line in block:
+        if "run:" in line and "pytest" in line:
+            out.append(line.split("pytest", 1)[1].split())
+    return out
+
+
+def _pinned_node_ids() -> list[str]:
+    return [arg for args in _sandbox_macos_pytest_args() for arg in args if "::" in arg]
+
+
+def test_the_real_sandbox_macos_step_list_matches_the_tests_the_scan_reads() -> None:
+    # MACOS_JOB_TESTS is what the read-set scan derives the skip list from; if
+    # a step adds a test file the scan does not know, a file it reads could
+    # become skippable.
+    named = {
+        arg.split("::", 1)[0]
+        for args in _sandbox_macos_pytest_args()
+        for arg in args
+        if arg.startswith("tests/")
+    }
+    assert named, "the job runs pytest on named files"
+    assert named <= {p.relative_to(REPO_ROOT).as_posix() for p in MACOS_JOB_TESTS}
+
+
+def test_every_pinned_node_id_exists() -> None:
+    # A renamed test must fail here, not become "0 tests deselected, green".
+    ids = _pinned_node_ids()
+    assert ids, "the harness step pins node ids"
+    for node_id in ids:
+        file_name, test_name = node_id.split("::", 1)
+        source = (REPO_ROOT / file_name).read_text(encoding="utf-8")
+        assert re.search(rf"^def {re.escape(test_name)}\(", source, re.M), node_id
+
+
+def test_the_pinned_harness_step_keeps_the_macos_only_coverage() -> None:
+    # Only macOS can show the keychain block doing anything: on Linux
+    # macos_keychain never loads, so `_mac_kc is None` is trivially true. The
+    # two probe tests and the darwin control are the macOS-meaningful ones.
+    assert set(_pinned_node_ids()) >= {
+        "tests/test_harness_site.py::test_keychain_modules_are_unreachable_under_the_harness",
+        "tests/test_harness_site.py::test_direct_keychain_import_raises_under_the_harness",
+        "tests/test_harness_site.py::test_darwin_control_keychain_loads_without_the_harness",
+    }
+
+
+def test_sandbox_macos_keeps_its_job_id_and_has_no_name() -> None:
+    # The required check is matched by job id (KAMP-855); a `name:` or rename
+    # would leave the ruleset waiting on a check that never reports.
+    text = CI_YML.read_text(encoding="utf-8").splitlines()
+    start = text.index("  sandbox-macos:")
+    assert not text[start + 1].strip().startswith("name:")
+
+
 # --- fail open: when in doubt, run the job -----------------------------------
 
 
@@ -301,7 +627,12 @@ def test_positive_control_a_too_wide_skip_list_is_caught(
 
 # --- fixture sanity: derive what the macOS job reads from the tests ----------
 
-# `sandbox-macos` runs these two commands (see .github/workflows/ci.yml).
+# The files `sandbox-macos` runs (see .github/workflows/ci.yml). KAMP-872
+# narrowed its harness step to three tests in test_harness_site.py, but the
+# scan deliberately keeps every test_harness_*.py: the sentinels below
+# (App.tsx, panelPlacement.ts, electron.test.mjs) are read only by the other
+# harness tests, so shrinking the set drops them, and a superset only makes
+# the gate more careful. A test below checks the real step list is inside it.
 MACOS_JOB_TESTS = [
     REPO_ROOT / "tests" / "test_extension_sandbox_macos.py",
     REPO_ROOT / "tests" / "test_extension_sandbox_common.py",
@@ -372,7 +703,18 @@ def files_read_by_the_macos_job(sources: Optional[list[Path]] = None) -> set[str
     read nothing and let its paths become skippable.
     """
     if sources is None:
-        sources = [*MACOS_JOB_TESTS, *sorted((REPO_ROOT / "scripts").rglob("*.py"))]
+        # scripts/ci/ is the gate and its watchdog: they only NAME the files
+        # they skip (macos_gate.py lists the manifest), they never read them,
+        # and nothing the macOS job runs imports them.
+        ci_dir = REPO_ROOT / "scripts" / "ci"
+        sources = [
+            *MACOS_JOB_TESTS,
+            *sorted(
+                p
+                for p in (REPO_ROOT / "scripts").rglob("*.py")
+                if ci_dir not in p.parents
+            ),
+        ]
     found: set[str] = set()
     for source in sources:
         text = source.read_text(encoding="utf-8")

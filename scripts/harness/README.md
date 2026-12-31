@@ -96,11 +96,15 @@ rows deleted (copy only; the source is copied as bytes and never opened).
   boundary, or the mute gate on a refill cannot show up. Verify those on a
   real device. `IsolatedDaemon(ao_null=False)` plays through the default
   output.
-- **macOS CI runs the guard tests, not the e2e ones.** The `sandbox-macos` job
-  runs `tests/test_harness_*.py`; the `harness`-marked tests need mpv and run
-  locally only (`pytest -m harness --no-cov`). The job is skipped on PRs that
-  change only docs or prose (`scripts/ci/macos_gate.py`); a new file these
-  tests read must not be skippable there (a test checks this).
+- **macOS CI runs only the keychain guard tests.** The `sandbox-macos` job
+  runs three tests from `tests/test_harness_site.py` (the keychain probe, the
+  direct-import block and the darwin control), because only macOS shows that
+  block doing anything. The rest of `tests/test_harness_*.py` runs in the Linux
+  `python` job; the `harness`-marked tests need mpv and run locally only
+  (`pytest -m harness --no-cov`). The job is skipped on PRs that change only
+  docs or prose, or only the project version line plus the release-please
+  manifest (`scripts/ci/macos_gate.py`); a new file these tests read must not
+  be skippable there (a test checks this).
 - **Copying a live database is not atomic.** Quit Kamp before seeding from
   production when the copy must be exact.
 

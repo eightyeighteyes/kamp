@@ -16,6 +16,7 @@ skipped, and everything unknown runs the job. Every failure mode answers
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -41,13 +42,36 @@ MARKDOWN_RUNS_UNDER: tuple[str, ...] = (
 )
 
 
+# Files release-please rewrites on every release (KAMP-872). Nothing reads it.
+SKIP_FILES: frozenset[str] = frozenset({".release-please-manifest.json"})
+
+# Files the macOS job DOES read (the harness tests read kamp_ui/package.json;
+# pyproject.toml configures the test run), yet a release PR edits exactly one
+# line of each. They are NOT skippable by path: ``needs_macos`` stays
+# path-only, and ``decide`` skips one only when ``version_only_change`` proves
+# the diff is the project version line and nothing else.
+#
+# The regex is strict on purpose: pyproject's is anchored at column 0, so
+# `python-version = ...` and the inline `{version = ...}` of a dependency do
+# not match; package.json's needs the top-level two-space indent, so a nested
+# "version" key does not either. Neither is enough alone (a second table can
+# hold a column-0 `version = `), so the changed line must also be the FIRST
+# such line in the file, which is the project's.
+VERSION_LINE: dict[str, re.Pattern[str]] = {
+    "pyproject.toml": re.compile(r'^version = "[^"\n]*"$'),
+    "kamp_ui/package.json": re.compile(r'^  "version": "[^"\n]*",?$'),
+}
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 class GateError(Exception):
     """The diff could not be trusted; the caller must run the job."""
 
 
 def is_skippable(path: str) -> bool:
     """True only if the macOS job provably cannot read ``path``."""
-    if path.startswith(SKIP_PREFIXES):
+    if path in SKIP_FILES or path.startswith(SKIP_PREFIXES):
         return True
     return path.endswith(".md") and not path.startswith(MARKDOWN_RUNS_UNDER)
 
@@ -80,6 +104,70 @@ def changed_paths(repo: Path) -> list[str]:
     return [p.decode("utf-8", "surrogateescape") for p in diff.stdout.split(b"\0") if p]
 
 
+def _is_single_line_swap(
+    hunks: list[str], removed: list[str], added: list[str]
+) -> bool:
+    """One hunk that removes exactly one line and adds exactly one."""
+    return len(hunks) == 1 and len(removed) == 1 and len(added) == 1
+
+
+def _first_line_number(text: str, pattern: re.Pattern[str]) -> int | None:
+    for number, line in enumerate(text.split("\n"), start=1):
+        if pattern.match(line):
+            return number
+    return None
+
+
+def _show(repo: Path, rev: str, path: str) -> str:
+    shown = _git(repo, "show", f"{rev}:{path}")
+    if shown.returncode != 0:
+        raise GateError(f"git show {rev}:{path} failed")
+    return shown.stdout.decode("utf-8", "replace")
+
+
+def version_only_change(repo: Path, path: str) -> bool:
+    """True only if the PR's whole change to ``path`` is its project version line.
+
+    Uses the same two refs as ``changed_paths`` (HEAD^1, the base the PR merges
+    into, and HEAD), so base-branch drift cannot hide an unrelated edit. Added,
+    deleted or renamed files give an empty diff here and so answer False.
+    """
+    pattern = VERSION_LINE[path]
+    diff = _git(
+        repo,
+        "diff",
+        "-U0",
+        "--no-renames",
+        "--diff-filter=M",
+        "HEAD^1",
+        "HEAD",
+        "--",
+        path,
+    )
+    if diff.returncode != 0:
+        raise GateError(f"git diff failed: {diff.stderr.decode(errors='replace')}")
+    lines = diff.stdout.decode("utf-8", "replace").split("\n")
+    # Everything before the first hunk is the file header (---/+++ lines).
+    first = next((i for i, line in enumerate(lines) if line.startswith("@@")), None)
+    if first is None:
+        return False
+    body = lines[first:]
+    hunks = [line for line in body if line.startswith("@@")]
+    removed = [line[1:] for line in body if line.startswith("-")]
+    added = [line[1:] for line in body if line.startswith("+")]
+    if not _is_single_line_swap(hunks, removed, added):
+        return False
+    if not all(pattern.match(line) for line in (*removed, *added)):
+        return False
+    header = _HUNK.match(hunks[0])
+    if header is None:
+        return False
+    old_at, new_at = int(header.group(1)), int(header.group(2))
+    return old_at == _first_line_number(
+        _show(repo, "HEAD^1", path), pattern
+    ) and new_at == _first_line_number(_show(repo, "HEAD", path), pattern)
+
+
 def decide(event: str, repo: Path) -> tuple[bool, str]:
     """(run the macOS job?, why it was a fail-open decision, or "")."""
     if event == "push":
@@ -91,7 +179,21 @@ def decide(event: str, repo: Path) -> tuple[bool, str]:
     if event != "pull_request":
         return True, f"event {event!r} always runs the macOS job"
     try:
-        return needs_macos(changed_paths(repo)), ""
+        paths = changed_paths(repo)
+        if not paths:
+            return True, ""
+        # Every path must still pass is_skippable (docs, project/, markdown
+        # outside scripts/ and tests/, the manifest) UNLESS it is a version
+        # file whose whole diff is the one version line. The content rule can
+        # only ever remove a path from the list, never make an unknown path
+        # skippable, and an error in it fails open below.
+        remaining = [
+            p for p in paths if not (p in VERSION_LINE and version_only_change(repo, p))
+        ]
+        if not remaining:
+            # Every changed path was a version-only bump.
+            return False, ""
+        return needs_macos(remaining), ""
     except Exception as exc:  # fail open: a wrong "skip" removes the gate
         return True, str(exc)
 

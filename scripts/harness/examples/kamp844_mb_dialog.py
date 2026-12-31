@@ -100,7 +100,7 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
     ),
     # The dialog's key listener no longer stops keys reaching App.
     "mutant-nostop": (
-        "kamp_ui/src/renderer/src/components/MusicBrainzModal.tsx",
+        "kamp_ui/src/renderer/src/hooks/useDialogKeys.ts",
         "e.stopPropagation() // KAMP-844: no key reaches App while the dialog is open",
         "// mutant: the stop is removed",
     ),

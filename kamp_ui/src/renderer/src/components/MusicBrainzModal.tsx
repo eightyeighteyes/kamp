@@ -26,11 +26,11 @@ import {
   moreExpanded,
   moreFieldsSummary,
   trackCountMismatch,
-  trapFocus,
   visibleMoreRows,
   visibleTrackRows
 } from '../../../shared/mbDialogState'
 import type { DialogRow, SelGroup } from '../../../shared/mbDialogState'
+import { useDialogKeys } from '../hooks/useDialogKeys'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
 import { BulkChoice } from './BulkChoice'
@@ -83,8 +83,6 @@ type Props = {
 type MoreOverride = { album: boolean | null; tracks: boolean | null }
 
 const NO_MORE_OVERRIDE: MoreOverride = { album: null, tracks: null }
-
-const FOCUSABLE = 'button:not([disabled]), [href], input, select, textarea, [tabindex="0"]'
 
 export function MusicBrainzModal({
   candidates,
@@ -221,50 +219,23 @@ export function MusicBrainzModal({
     if (release) onApply({ album: sel.album, tracks: buildApplyTracks(release), release })
   }
 
-  // Keys. One document listener for the dialog's life, reading the latest
-  // render through a ref. It stops EVERY key: App's window shortcuts would
-  // otherwise skip tracks on the arrows and toggle playback on Space, and App
-  // blocking Space's default would stop a focused button activating. The
-  // focus-modality tracker is a window capture listener, so it has already
-  // seen the key (KAMP-791 key order).
-  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {})
-  useEffect(() => {
-    onKeyRef.current = (e: KeyboardEvent): void => {
-      e.stopPropagation() // KAMP-844: no key reaches App while the dialog is open
-      const dialog = dialogRef.current
-      if (!dialog) return
-      if (e.key === 'Tab') {
-        const focusables = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)]
-        const at = focusables.indexOf(document.activeElement as HTMLElement)
-        const to = trapFocus(at, focusables.length, e.shiftKey)
-        if (to !== null) {
-          e.preventDefault()
-          focusables[to].focus()
-        }
-        return
-      }
-      const action = dialogKeyAction(e, {
-        onContainer: document.activeElement === dialog,
-        applyEnabled: isHydrated,
-        bulkEnabled: isHydrated,
-        index: candidateIndex,
-        count: candidates.length
-      })
-      if (!action) return
-      e.preventDefault()
-      if (action === 'close') onClose()
-      else if (action === 'prev') setCandidateIndex(candidateIndex - 1)
-      else if (action === 'next') setCandidateIndex(candidateIndex + 1)
-      else if (action === 'all-local') chooseAll(pageRows, 'local')
-      else if (action === 'all-mb') chooseAll(pageRows, 'mb')
-      else if (action === 'apply') apply()
-    }
+  useDialogKeys(dialogRef, (e, dialog) => {
+    const action = dialogKeyAction(e, {
+      onContainer: document.activeElement === dialog,
+      applyEnabled: isHydrated,
+      bulkEnabled: isHydrated,
+      index: candidateIndex,
+      count: candidates.length
+    })
+    if (!action) return
+    e.preventDefault()
+    if (action === 'close') onClose()
+    else if (action === 'prev') setCandidateIndex(candidateIndex - 1)
+    else if (action === 'next') setCandidateIndex(candidateIndex + 1)
+    else if (action === 'all-local') chooseAll(pageRows, 'local')
+    else if (action === 'all-mb') chooseAll(pageRows, 'mb')
+    else if (action === 'apply') apply()
   })
-  useEffect(() => {
-    const handler = (e: KeyboardEvent): void => onKeyRef.current(e)
-    document.addEventListener('keydown', handler)
-    return () => document.removeEventListener('keydown', handler)
-  }, [])
 
   // Focus the dialog on open and give focus back on close. The opener is
   // read in the same effect, before focusing: StrictMode mounts twice in dev.

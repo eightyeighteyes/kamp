@@ -44,6 +44,8 @@ def test_registration_order_puts_playlists_after_library() -> None:
     assert main == [
         "kamp.base-kamp",
         "kamp.library",
+        # KAMP-846 put Needs Review between the two.
+        "kamp.review",
         "kamp.playlists",
         "kamp.now-playing",
         "kamp.downloads",
@@ -53,10 +55,14 @@ def test_registration_order_puts_playlists_after_library() -> None:
 
 
 def test_mutant_failing_the_legacy_check_another_way_is_a_mismatch() -> None:
-    wrong = [Outcome(ex.LEGACY, "FAIL", "Base Kamp | Playlists | Library")]
+    wrong = [Outcome(ex.LEGACY, "FAIL", "Base Kamp | Playlists | Needs Review")]
     with pytest.raises(ControlMismatch):
         ex.check_mutant_reason(wrong)
     right = [
-        Outcome(ex.LEGACY, "FAIL", "Base Kamp | Library | Now Playing | Playlists")
+        Outcome(
+            ex.LEGACY,
+            "FAIL",
+            "Base Kamp | Library | Now Playing | Needs Review | Playlists",
+        )
     ]
     ex.check_mutant_reason(right)

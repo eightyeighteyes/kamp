@@ -13,7 +13,6 @@
 //   has no release, and would blank a difference the user can still read.
 
 import type { ReviewCandidate, ReviewItem } from './reviewView.ts'
-import { retrySecondsLeft } from './wishlistView.ts'
 
 export type ReviewEntry = {
   seq: number
@@ -146,11 +145,11 @@ export function landFailure(e: ReviewEntry, seq: number): ReviewEntry {
 /**
  * Whether *c* can be chosen now. A stored release always can. One that must be
  * fetched waits for the running fetch (the daemon takes one at a time) and for
- * the cooldown.
+ * the cooldown, of which *cooldownLeft* seconds remain.
  */
-export function canPick(e: ReviewEntry, c: ReviewCandidate, now: number): boolean {
+export function canPick(e: ReviewEntry, c: ReviewCandidate, cooldownLeft: number): boolean {
   if (c.stored) return true
   if (e.picking !== null) return false
   const mb = e.item?.musicbrainz
-  return !mb || mb.available || retrySecondsLeft(mb.retry_after, e.receivedAt, now) <= 0
+  return !mb || mb.available || cooldownLeft <= 0
 }

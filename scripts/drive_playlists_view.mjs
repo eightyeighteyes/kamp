@@ -10,7 +10,8 @@
 
 import { withKamp, check, finish, sleep } from './harness/electron.mjs'
 
-// A main slot as saved by a build before Playlists existed.
+// A main slot as saved by a build before Playlists (and KAMP-846's Needs
+// Review) existed.
 const LEGACY_MAIN = ['kamp.base-kamp', 'kamp.library', 'kamp.now-playing', 'kamp.downloads', 'kamp.crate']
 
 const TABS = "[...document.querySelectorAll('.view-tabs__group--left button')]"
@@ -45,23 +46,25 @@ await withKamp(async (app) => {
 
   // 1. An existing user's saved layout, from before Playlists. Remove the panel
   // wherever it is and write the legacy main slot, then reload.
-  await app.call((legacyMain) => {
+  await app.call((legacyMain, LATER) => {
     const raw = localStorage.getItem('kamp:panel-layout')
     const l = raw ? JSON.parse(raw) : { version: 1, slots: { left: [], right: [], bottom: [], main: [] }, hidden: [] }
-    for (const s of Object.keys(l.slots)) l.slots[s] = l.slots[s].filter((id) => id !== 'kamp.playlists')
-    l.hidden = l.hidden.filter((id) => id !== 'kamp.playlists')
+    for (const s of Object.keys(l.slots)) l.slots[s] = l.slots[s].filter((id) => !LATER.includes(id))
+    l.hidden = l.hidden.filter((id) => !LATER.includes(id))
     l.slots.main = legacyMain
     localStorage.setItem('kamp:panel-layout', JSON.stringify(l))
     return true
-  }, LEGACY_MAIN)
+  }, LEGACY_MAIN, ['kamp.playlists', 'kamp.review'])
   await app.reload({
     afterLoad: () => app.waitFor(`${TABS}.some((b) => b.textContent.trim() === 'Playlists')`, 'a Playlists tab', 30000)
   })
   const titles = await tabTitles()
   const at = (t) => titles.indexOf(t)
   check(
-    at('Playlists') === at('Library') + 1 && at('Now Playing') === at('Playlists') + 1,
-    'legacy saved layout: Playlists sits between Library and Now Playing',
+    at('Needs Review') === at('Library') + 1 &&
+      at('Playlists') === at('Needs Review') + 1 &&
+      at('Now Playing') === at('Playlists') + 1,
+    'legacy saved layout: Needs Review and Playlists sit between Library and Now Playing',
     titles.join(' | ')
   )
 

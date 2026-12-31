@@ -46,6 +46,22 @@ const GROUPS: Group[] = [
     shortcuts: [{ keys: ['Shift', 'click'], description: 'Range select in Next Up' }]
   },
   {
+    label: 'Needs Review',
+    shortcuts: [
+      {
+        keys: ['J'],
+        description: 'Next album',
+        note: 'Or ↓ in the list'
+      },
+      {
+        keys: ['K'],
+        description: 'Previous album',
+        note: 'Or ↑ in the list'
+      },
+      { keys: ['Esc'], description: 'Close the details', note: 'Narrow window only' }
+    ]
+  },
+  {
     label: 'Crate',
     shortcuts: [
       {

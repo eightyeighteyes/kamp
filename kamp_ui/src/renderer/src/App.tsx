@@ -11,6 +11,7 @@ import { NowPlayingView } from './components/NowPlayingView'
 import { DownloadsView } from './components/DownloadsView'
 import { CrateView } from './components/CrateView'
 import { WishlistView } from './components/WishlistView'
+import { NeedsReviewView } from './components/NeedsReviewView'
 import { PreferencesDialog } from './components/PreferencesDialog'
 import { QueuePanel } from './components/QueuePanel'
 import { BandcampButton } from './components/BandcampButton'
@@ -37,6 +38,7 @@ import { useExtensionState } from './hooks/useExtensionState'
 import type { UnifiedPanel } from './hooks/usePanelLayout'
 import type { ExtensionInfo } from '../../shared/kampAPI'
 import type { ActiveView } from './api/client'
+import { badgeText } from '../../shared/reviewView'
 
 // Top-level views that need a Bandcamp account: panel id → active view. With no
 // account there is nothing in them, so their tabs leave the strip and the
@@ -87,6 +89,15 @@ registerBuiltInPanel({
   defaultSlot: 'main',
   compatibleSlots: ['main'],
   component: LibraryView
+})
+// KAMP-846: right after Library, whose albums it is about. Always listed, even
+// with nothing to review; the tab's badge says how many are waiting.
+registerBuiltInPanel({
+  id: 'kamp.review',
+  title: 'Needs Review',
+  defaultSlot: 'main',
+  compatibleSlots: ['main'],
+  component: NeedsReviewView
 })
 // KAMP-795: registered between Library and Now Playing, which is where it
 // shows, both on a fresh install and in an existing saved layout
@@ -199,6 +210,7 @@ export default function App(): React.JSX.Element {
   const pressTransport = useStore((s) => s.pressTransport)
   const searchQuery = useStore((s) => s.searchQuery)
   const setSearchQuery = useStore((s) => s.setSearchQuery)
+  const openReviews = useStore((s) => s.reviews.openCount)
   const loadQueue = useStore((s) => s.loadQueue)
   const queueVisible = useStore((s) => s.queueVisible)
   const toggleQueuePanel = useStore((s) => s.toggleQueuePanel)
@@ -339,6 +351,7 @@ export default function App(): React.JSX.Element {
       libraryReloadAt = Date.now()
       void loadLibrary().then(() => refreshOpenAlbum())
       void loadQueue()
+      void useStore.getState().refreshReviews() // KAMP-846
     }
 
     const onLibraryChanged = (): void => {
@@ -384,6 +397,7 @@ export default function App(): React.JSX.Element {
           void useStore.getState().loadCrate() // KAMP-650: seed the Crate
           void useStore.getState().loadPreview() // KAMP-651: seed the preview
           void useStore.getState().loadWishlist() // KAMP-807: seed the Wishlist
+          void useStore.getState().refreshReviews() // KAMP-846: seed the badge
           // Reconcile pip state in case deferred_op.completed was missed
           // while the WS was disconnected.
           void getDeferredOps().then((ops) => {
@@ -800,6 +814,7 @@ export default function App(): React.JSX.Element {
     if (activeExtPanel) return panel.id === activeExtPanel
     if (panel.kind === 'builtin' && panel.id === 'kamp.base-kamp') return activeView === 'home'
     if (panel.kind === 'builtin' && panel.id === 'kamp.library') return activeView === 'library'
+    if (panel.kind === 'builtin' && panel.id === 'kamp.review') return activeView === 'review'
     if (panel.kind === 'builtin' && panel.id === 'kamp.playlists') return activeView === 'playlists'
     if (panel.kind === 'builtin' && panel.id === 'kamp.now-playing')
       return activeView === 'now-playing'
@@ -821,6 +836,15 @@ export default function App(): React.JSX.Element {
       setActiveExtPanel(null)
       const { selectedArtist, selectedAlbum } = useStore.getState().library
       if (selectedArtist !== null || selectedAlbum !== null) selectArtist(null)
+    } else if (panel.kind === 'builtin' && panel.id === 'kamp.review') {
+      // Same rule as Playlists: a click on the tab you are already on goes back
+      // to the plain list, and Ctrl+Tab cycling past leaves it as it was.
+      if (fromTabClick && wasCurrent) {
+        useStore.getState().closeReviewDrawer()
+        useStore.getState().setReviewFilter('open')
+      }
+      void setActiveView('review')
+      setActiveExtPanel(null)
     } else if (panel.kind === 'builtin' && panel.id === 'kamp.playlists') {
       const { selectPlaylist, loadPlaylists, library } = useStore.getState()
       // Clicking the tab you are already on returns to the grid. Only a click:
@@ -904,6 +928,7 @@ export default function App(): React.JSX.Element {
     // (.view-pane--active) so it has no layout box of its own.
     const isHomePane = !searchQuery && !activeExtPanel && activeView === 'home'
     const isLibraryPane = !searchQuery && !activeExtPanel && activeView === 'library'
+    const isReviewPane = !searchQuery && !activeExtPanel && activeView === 'review'
     const isPlaylistsPane = !searchQuery && !activeExtPanel && activeView === 'playlists'
     const isNowPlayingPane = !searchQuery && !activeExtPanel && activeView === 'now-playing'
     const isDownloadsPane = !searchQuery && !activeExtPanel && activeView === 'downloads'
@@ -920,6 +945,9 @@ export default function App(): React.JSX.Element {
         </div>
         <div className={isLibraryPane ? 'view-pane view-pane--active' : 'view-pane'}>
           <LibraryView />
+        </div>
+        <div className={isReviewPane ? 'view-pane view-pane--active' : 'view-pane'}>
+          <NeedsReviewView active={isReviewPane} />
         </div>
         <div className={isPlaylistsPane ? 'view-pane view-pane--active' : 'view-pane'}>
           <PlaylistsView />
@@ -967,8 +995,17 @@ export default function App(): React.JSX.Element {
               key={panel.id}
               className={isActiveMain(panel) && !searchQuery ? 'active' : ''}
               onClick={() => activateMain(panel, true)}
+              // The name keeps the visible title first (WCAG 2.5.3).
+              aria-label={
+                panel.id === 'kamp.review' && openReviews > 0
+                  ? `${panel.title}, ${openReviews} waiting`
+                  : undefined
+              }
             >
               {panel.title}
+              {panel.id === 'kamp.review' && openReviews > 0 && (
+                <span className="view-tab__badge">{badgeText(openReviews)}</span>
+              )}
             </button>
           ))}
         </div>

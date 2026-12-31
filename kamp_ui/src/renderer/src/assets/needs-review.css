@@ -1,0 +1,469 @@
+/* Needs Review (KAMP-846): a list and a detail that scroll separately. The
+   comparison rows, chips and candidate arrows are mb-compare.css's.
+
+   Text is --text or --mb-warning, never --text-dim, which fails 4.5:1 on
+   --surface in some palettes (contrast.test.ts). */
+
+.review-view {
+  container-type: inline-size;
+  height: 100%;
+  min-height: 0;
+  /* Focusable only so a click inside keeps J and K working. */
+  outline: none;
+}
+
+.review-view__panes {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(300px, 2fr) minmax(0, 3fr);
+  gap: 16px;
+  height: 100%;
+  min-height: 0;
+}
+
+/* List --------------------------------------------------------------------- */
+
+.review-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.review-list__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 8px 8px;
+  flex-shrink: 0;
+}
+
+.review-list__title {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.review-list__note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 8px;
+  font-size: 12px;
+}
+
+.review-list__rows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+/* Opaque: rows scroll underneath it. */
+.review-group__label {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 8px;
+}
+
+.review-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  /* Room for the sticky label, or a row scrolled to from below hides under it. */
+  scroll-margin: 28px 0 4px;
+  /* A large library can flag thousands: draw only what is on screen. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 46px;
+}
+
+.review-row:hover {
+  background: var(--surface-hover);
+}
+
+.review-row--selected,
+.review-row--selected:hover {
+  background: var(--surface-hover);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.review-art {
+  display: block;
+  flex-shrink: 0;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-hover);
+}
+
+.review-art img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.review-row__art {
+  width: 34px;
+  height: 34px;
+}
+
+.review-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.review-row__name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.review-row__facts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.review-row__facts .mb-reason-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 7px;
+}
+
+.review-row__differ {
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.review-row__confidence {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  width: 40px;
+  flex-shrink: 0;
+}
+
+.review-row__percent {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-row__bar {
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.review-row__fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* Detail ------------------------------------------------------------------- */
+
+.review-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.review-detail__header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.review-detail__art {
+  width: 72px;
+  height: 72px;
+}
+
+.review-detail__names {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.review-detail__album {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 2px;
+}
+
+.review-detail__facts {
+  width: fit-content;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+/* Only a drawer can be closed. */
+.review-detail__close {
+  display: none;
+  background: none;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 6px;
+  border-radius: 4px;
+}
+
+.review-detail__close:hover {
+  background: var(--surface-hover);
+}
+
+.review-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.review-banner button {
+  flex-shrink: 0;
+}
+
+.review-reasons {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.review-reasons li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.review-reasons .mb-reason-chip {
+  flex-shrink: 0;
+}
+
+.review-section {
+  margin-top: 16px;
+}
+
+.review-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+}
+
+.review-section__title {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.review-section__note {
+  font-size: 12px;
+  margin: 4px 0 0;
+}
+
+.review-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.review-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.review-candidate:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.review-candidate[aria-pressed='true'] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  cursor: default;
+}
+
+.review-candidate:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* The one being looked up is busy, not unavailable. */
+.review-candidate[aria-busy='true']:disabled {
+  opacity: 1;
+}
+
+.review-candidate__title {
+  font-weight: 600;
+}
+
+.review-candidate__foot {
+  font-size: 11px;
+}
+
+.review-rows {
+  margin-top: 4px;
+}
+
+/* No Local / MB buttons here, so the row is two columns, and the label has
+   room to say which tracks it is about. */
+.review-rows .mb-cmp-row {
+  grid-template-columns: minmax(96px, 150px) 1fr;
+}
+
+.review-rows .mb-cmp-row__label {
+  color: var(--text);
+  white-space: normal;
+  padding-top: 5px;
+}
+
+.review-rows .mb-cmp-row__local {
+  color: var(--text);
+}
+
+.review-rows .mb-cmp-row__local,
+.review-rows .mb-cmp-row__mb {
+  line-height: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.review-matching {
+  display: grid;
+  grid-template-columns: minmax(96px, 150px) 1fr;
+  gap: 4px 12px;
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+
+.review-matching dt {
+  font-size: 11px;
+}
+
+.review-matching dd {
+  margin: 0;
+  color: var(--mb-safe);
+  overflow-wrap: anywhere;
+}
+
+/* Empty, failed, loading --------------------------------------------------- */
+
+.review-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 16px;
+  text-align: center;
+}
+
+.review-empty__title {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.review-empty__text {
+  font-size: 12px;
+  margin: 0;
+}
+
+.review-skeleton {
+  border-radius: 4px;
+  background: var(--surface-hover);
+}
+
+.review-skeleton--row {
+  height: 40px;
+  margin: 0 8px 6px;
+}
+
+.review-skeleton--line {
+  height: 20px;
+  margin-top: 14px;
+}
+
+/* Tab badge ---------------------------------------------------------------- */
+
+.view-tab__badge {
+  display: inline-block;
+  min-width: 16px;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Narrow ------------------------------------------------------------------- */
+
+/* The list takes the pane and the detail is a drawer over its right side. The
+   list stays visible beside it, so moving with J keeps its place. Shown and
+   hidden by `display`, never animated (kamp_ui/CLAUDE.md). */
+@container (max-width: 860px) {
+  .review-view__panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .review-detail {
+    display: none;
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(100%, max(70%, 360px));
+    z-index: 2;
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.4);
+  }
+
+  .review-view__panes[data-detail-open='true'] .review-detail {
+    display: block;
+  }
+
+  .review-detail__close {
+    display: block;
+  }
+}

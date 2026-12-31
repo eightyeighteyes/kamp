@@ -177,16 +177,16 @@ test('while MusicBrainz is limited only stored releases can be picked', () => {
     { retryAfter: 60, item: null },
     150
   )
-  assert.equal(canPick(limited, candidate('b'), 151), true)
-  assert.equal(canPick(limited, candidate('c', false), 151), false)
+  assert.equal(canPick(limited, candidate('b'), 59), true)
+  assert.equal(canPick(limited, candidate('c', false), 59), false)
   // The cooldown ran out.
-  assert.equal(canPick(limited, candidate('c', false), 211), true)
+  assert.equal(canPick(limited, candidate('c', false), 0), true)
 })
 
 test('one MusicBrainz fetch at a time, and a stored pick is not blocked by it', () => {
   const picking = startPick(loaded(), 2, 'c')
-  assert.equal(canPick(picking, candidate('d', false), 100), false)
-  assert.equal(canPick(picking, candidate('b'), 100), true)
+  assert.equal(canPick(picking, candidate('d', false), 0), false)
+  assert.equal(canPick(picking, candidate('b'), 0), true)
 })
 
 test('a failed re-read keeps what is shown; a failed first load shows the failure', () => {

@@ -143,6 +143,44 @@ jobs:
       - name: Run harness guard tests
         run: poetry run pytest tests/test_harness_*.py -v --no-cov
 
+  # Ends the run early when sandbox-macos never gets a macOS runner (KAMP-870).
+  # GitHub has no per-job queue timeout and cannot re-run one job from inside
+  # its run, so this cancels the whole run once the job has been queued for
+  # 8 min, and ci-rerun-macos.yml re-runs the failed jobs once. Its `if:` is
+  # sandbox-macos's plus "a PR from this repo" (a fork's token cannot cancel).
+  # Nothing may `need` this job, and its script exits 0 on every error: it must
+  # never gate, delay or skip the required check. The cancel step's name is
+  # the marker the re-run looks for, so keep it in step with macos_watchdog.py.
+  macos-watchdog:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.macos == 'true') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    # The only job in this workflow that may write: `gh run cancel`.
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Wait for a macOS runner
+        id: watch
+        run: python3 scripts/ci/macos_watchdog.py watch --repo "$GH_REPO" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT"
+
+      # Re-reads the job first: a runner granted since the last poll is kept.
+      - name: Cancel the run (runner not acquired)
+        if: steps.watch.outputs.stuck == 'true'
+        run: python3 scripts/ci/macos_watchdog.py cancel --repo "$GH_REPO" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT"
+
   ui:
     runs-on: ubuntu-latest
 

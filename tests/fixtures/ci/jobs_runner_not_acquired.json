@@ -1,0 +1,39 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 163012768258,
+      "run_id": 52674300854,
+      "run_attempt": 1,
+      "name": "changes",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-12-30T03:51:30Z",
+      "started_at": "2026-12-30T03:51:36Z",
+      "completed_at": "2026-12-30T03:51:40Z",
+      "runner_id": 1000020204,
+      "runner_name": "GitHub Actions 1000020204",
+      "labels": ["ubuntu-latest"],
+      "steps": [
+        {"name": "Set up job", "status": "completed", "conclusion": "success", "number": 1},
+        {"name": "Decide whether the macOS job is needed", "status": "completed", "conclusion": "success", "number": 3},
+        {"name": "Complete job", "status": "completed", "conclusion": "success", "number": 7}
+      ]
+    },
+    {
+      "id": 163012843452,
+      "run_id": 52674300854,
+      "run_attempt": 1,
+      "name": "sandbox-macos",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "created_at": "2026-12-30T03:51:40Z",
+      "started_at": "2026-12-30T03:51:40Z",
+      "completed_at": "2026-12-30T04:06:41Z",
+      "runner_id": 0,
+      "runner_name": "",
+      "labels": ["macos-latest"],
+      "steps": []
+    }
+  ]
+}

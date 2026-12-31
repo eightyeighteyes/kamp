@@ -1,0 +1,47 @@
+name: CI re-run (macOS runner not acquired)
+
+# The second hop of KAMP-870. ci.yml's macos-watchdog cancels a run whose
+# sandbox-macos sat queued with no macOS runner; a job can only be re-run once
+# its run has finished, so this workflow does that re-run, once.
+#
+# workflow_run loads from the default branch and runs with a write token, so:
+# it checks out the default branch only (never PR code), passes nothing from
+# the event into a shell (the script reads $GITHUB_EVENT_PATH), and
+# macos_watchdog.py re-checks every condition below before acting. Attempt 1
+# only: the re-run is attempt 2, which this refuses, so the two hops can never
+# loop. Only runs named CI from ci.yml trigger it; never release-please.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  rerun:
+    if: >-
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Re-run a run the watchdog cancelled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/ci/macos_watchdog.py rerun --repo "$GH_REPO" --event-path "$GITHUB_EVENT_PATH"

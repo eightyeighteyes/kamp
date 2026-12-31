@@ -59,6 +59,7 @@ import {
 import type { RequestPlan, ReviewEntry } from './reviewEntry.ts'
 import { albumLabel, failedTracks, flattenGroups, selectionAfter } from './reviewView.ts'
 import type { ReviewFilter, ReviewGroup, ReviewItem, ReviewList } from './reviewView.ts'
+import { MESSAGE_TOAST_MS, UNDO_TOAST_MS } from './toastTimes.ts'
 import { retrySecondsLeft } from './wishlistView.ts'
 
 export type ReviewAction = 'accept' | 'dismiss' | 'restore' | 'undo' | 'reopen'
@@ -169,10 +170,6 @@ export type ReviewSession = {
   cancelBatch: () => void
   confirmBatch: () => void
 }
-
-/** How long a toast stays: long enough to reach its button, as the album page's. */
-export const UNDO_TOAST_MS = 10_000
-export const MESSAGE_TOAST_MS = 6_000
 
 const UNCONFIRMED = 'Kamp couldn’t confirm this. Check the album before you try again.'
 

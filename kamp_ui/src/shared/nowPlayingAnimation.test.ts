@@ -107,3 +107,19 @@ test('castalia is a known id that survives a reload (KAMP-773)', () => {
   assert.equal(resolveNowPlayingAnimation('castalia', 'false'), 'castalia')
   assert.equal(legacyGlowValue('castalia'), 'true')
 })
+
+test('lazerface is a known id that survives a reload (KAMP-867)', () => {
+  assert.ok(NOW_PLAYING_ANIMATION_IDS.includes('lazerface'))
+  assert.equal(resolveNowPlayingAnimation('lazerface', 'false'), 'lazerface')
+  assert.equal(legacyGlowValue('lazerface'), 'true')
+})
+
+test('lazerface sorts alphabetically after off in the picker (KAMP-867)', () => {
+  // The registry's shipped labels for the neighbours around 'lazerface'.
+  const order = pickerOrder(labels({ none: 'off', tannhauser: 'tannhäuser' }))
+  assert.equal(order[0], 'none')
+  const i = order.indexOf('lazerface')
+  assert.ok(i > 0, 'lazerface is listed')
+  assert.equal(order[i - 1], 'halation')
+  assert.equal(order[i + 1], 'sparks')
+})

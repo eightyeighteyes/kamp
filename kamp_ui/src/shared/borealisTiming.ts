@@ -8,6 +8,7 @@
 // Node's strip-only TS mode: no parameter properties or enums in this file.
 
 import { clampDt, poissonGap, smoothstep } from './rareSchedule.ts'
+import { ART_SIDE_STRIPS, stripX } from './sideStrips.ts'
 
 const TAU = Math.PI * 2
 
@@ -203,10 +204,7 @@ export interface Flicker {
 export const CURTAINS = 3
 
 /** Side strips beside the art (normalised x). A flicker behind the art is wasted. */
-export const FLICKER_STRIPS: [number, number][] = [
-  [0.04, 0.22],
-  [0.78, 0.96]
-]
+export const FLICKER_STRIPS = ART_SIDE_STRIPS
 
 export class FlickerEvents {
   static readonly GAP_FLOOR_S = 75
@@ -291,7 +289,8 @@ export class FlickerEvents {
 
   private pickX(artShown: number): number {
     if (artShown < 0.5) return 0.1 + 0.8 * this.rng()
-    const [lo, hi] = FLICKER_STRIPS[this.rng() < 0.5 ? 0 : 1]
-    return lo + (hi - lo) * this.rng()
+    // Two draws in this order (side, then position), as before the extraction.
+    const side = this.rng()
+    return stripX(side, this.rng())
   }
 }

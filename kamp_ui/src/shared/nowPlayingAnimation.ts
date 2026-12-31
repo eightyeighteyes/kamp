@@ -14,7 +14,8 @@ export const NOW_PLAYING_ANIMATION_IDS = [
   'tannhauser',
   'sparks',
   'wintermute',
-  'castalia'
+  'castalia',
+  'lazerface'
 ] as const
 export type NowPlayingAnimationId = (typeof NOW_PLAYING_ANIMATION_IDS)[number]
 

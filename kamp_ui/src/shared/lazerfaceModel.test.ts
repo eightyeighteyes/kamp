@@ -14,7 +14,6 @@ import {
   MAX_SIZE_RATE,
   MORPH_S,
   POSITION_INDICES,
-  SHARDS,
   SIZE_INDICES,
   STATE,
   colourPos,
@@ -45,22 +44,24 @@ function allIndices(): number[] {
 
 test('the same seed always gives the same layout', () => {
   assert.deepEqual(makeLayout(1234), makeLayout(1234))
-  const a = elementState(makeLayout(99), 17.5, 1)
-  const b = elementState(makeLayout(99), 17.5, 1)
+  const a = elementState(makeLayout(99), 17.5)
+  const b = elementState(makeLayout(99), 17.5)
   assert.deepEqual(a, b)
 })
 
 test('different seeds give different layouts', () => {
-  const a = elementState(makeLayout(1), 10, 1)
-  const b = elementState(makeLayout(2), 10, 1)
+  const a = elementState(makeLayout(1), 10)
+  const b = elementState(makeLayout(2), 10)
   assert.ok(maxDiff(a, b, allIndices()) > 0.05)
 })
 
 test('the state vector covers every element exactly once', () => {
   const kinds = [...ANGLE_INDICES, ...POSITION_INDICES, ...SIZE_INDICES].sort((x, y) => x - y)
   assert.deepEqual(kinds, allIndices())
-  assert.equal(STATE.LEN, STATE.SHARDS + SHARDS * 4)
+  // Beams, origins and the grid only: no shards, no starburst.
+  assert.equal(STATE.LEN, STATE.GRID + 4)
   assert.equal(STATE.ORIGINS, BEAMS)
+  assert.equal(COLOUR_PHASES.length, 3)
 })
 
 test('a new track change value gives a new layout; the same value the same one', () => {
@@ -71,7 +72,7 @@ test('a new track change value gives a new layout; the same value the same one',
 
 test('beams fan inward and upward from the bottom corners', () => {
   for (let seed = 0; seed < 200; seed++) {
-    const s = elementState(makeLayout(seed), seed * 13.7, 1)
+    const s = elementState(makeLayout(seed), seed * 13.7)
     const half = BEAMS / 2
     let leanLeft = 0
     let leanRight = 0
@@ -91,51 +92,12 @@ test('beams fan inward and upward from the bottom corners', () => {
   }
 })
 
-test('with the art shown, shards and the starburst sit beside the art, not behind it', () => {
-  for (let seed = 0; seed < 200; seed++) {
-    const s = elementState(makeLayout(seed), seed * 3.1, 1)
-    for (let i = 0; i < SHARDS; i++) {
-      const x = s[STATE.SHARDS + i * 4]
-      assert.ok(x < 0.3 || x > 0.7, `seed ${seed} shard ${i} x=${x}`)
-    }
-    const bx = s[STATE.BURST]
-    assert.ok(bx < 0.3 || bx > 0.7, `seed ${seed} burst x=${bx}`)
-  }
-})
-
-test('with the art hidden, shards spread across the whole pane', () => {
-  let middle = 0
-  for (let seed = 0; seed < 200; seed++) {
-    const s = elementState(makeLayout(seed), 0, 0)
-    for (let i = 0; i < SHARDS; i++) {
-      const x = s[STATE.SHARDS + i * 4]
-      assert.ok(x > 0 && x < 1)
-      if (x > 0.35 && x < 0.65) middle++
-    }
-  }
-  assert.ok(middle > 100, `only ${middle} shards in the middle third`)
-})
-
-test('every element stays inside the pane over an hour of motion', () => {
-  const layout = makeLayout(42)
-  for (let t = 0; t < 3600; t += 7.3) {
-    for (const shown of [0, 1]) {
-      const s = elementState(layout, t, shown)
-      for (let i = 0; i < SHARDS; i++) {
-        const x = s[STATE.SHARDS + i * 4]
-        const y = s[STATE.SHARDS + i * 4 + 1]
-        assert.ok(x > 0 && x < 1 && y > 0 && y < 1, `t=${t} shard ${i} (${x}, ${y})`)
-      }
-    }
-  }
-})
-
 test('motion is continuous and calm: no element moves faster than the calm bound', () => {
   for (const seed of [1, 2, 3, 4, 5]) {
     const layout = makeLayout(seed)
-    let prev = elementState(layout, 0, 1)
+    let prev = elementState(layout, 0)
     for (let t = DT; t < 600; t += DT) {
-      const s = elementState(layout, t, 1)
+      const s = elementState(layout, t)
       assert.ok(maxDiff(prev, s, ANGLE_INDICES) <= CALM_ANGLE_RATE * DT + 1e-12, `t=${t}`)
       assert.ok(maxDiff(prev, s, POSITION_INDICES) <= CALM_POS_RATE * DT + 1e-12, `t=${t}`)
       prev = s
@@ -145,14 +107,14 @@ test('motion is continuous and calm: no element moves faster than the calm bound
 
 test('beams do sweep: over a couple of minutes every beam moves visibly', () => {
   const layout = makeLayout(11)
-  const a = elementState(layout, 0, 1)
+  const a = elementState(layout, 0)
   let moved = Infinity
   for (let j = 0; j < BEAMS; j++) {
     let most = 0
     for (let t = 0; t < 150; t += 1) {
       most = Math.max(
         most,
-        Math.abs(elementState(layout, t, 1)[STATE.BEAMS + j] - a[STATE.BEAMS + j])
+        Math.abs(elementState(layout, t)[STATE.BEAMS + j] - a[STATE.BEAMS + j])
       )
     }
     moved = Math.min(moved, most)
@@ -160,30 +122,11 @@ test('beams do sweep: over a couple of minutes every beam moves visibly', () => 
   assert.ok(moved > 0.08, `the stillest beam moved only ${moved} rad`)
 })
 
-test('shards drift: each one moves within a couple of minutes', () => {
-  const layout = makeLayout(5)
-  const a = elementState(layout, 0, 1)
-  for (let i = 0; i < SHARDS; i++) {
-    let most = 0
-    for (let t = 0; t < 150; t += 1) {
-      const s = elementState(layout, t, 1)
-      most = Math.max(
-        most,
-        Math.hypot(
-          s[STATE.SHARDS + i * 4] - a[STATE.SHARDS + i * 4],
-          s[STATE.SHARDS + i * 4 + 1] - a[STATE.SHARDS + i * 4 + 1]
-        )
-      )
-    }
-    assert.ok(most > 0.01, `shard ${i} moved ${most}`)
-  }
-})
-
 test('the motion stays accurate after ten hours (float64 on the CPU)', () => {
   const layout = makeLayout(8)
   const t = 36000
-  const a = elementState(layout, t, 1)
-  const b = elementState(layout, t + DT, 1)
+  const a = elementState(layout, t)
+  const b = elementState(layout, t + DT)
   assert.ok(maxDiff(a, b, ANGLE_INDICES) <= CALM_ANGLE_RATE * DT + 1e-9)
 })
 
@@ -286,22 +229,22 @@ test('elements start at different points of the cycle', () => {
 test('a retarget while running eases to the new layout instead of popping', () => {
   const m = new LayoutMorph(1)
   const t0 = 50
-  const before = m.state(t0, 1)
-  m.retarget(2, t0, 1, true)
-  assert.ok(maxDiff(before, m.state(t0, 1), allIndices()) < 1e-12, 'no jump at the retarget')
-  let prev = m.state(t0, 1)
+  const before = m.state(t0)
+  m.retarget(2, t0, true)
+  assert.ok(maxDiff(before, m.state(t0), allIndices()) < 1e-12, 'no jump at the retarget')
+  let prev = m.state(t0)
   let t = t0
   for (let i = 0; i < Math.ceil(MORPH_S / DT) + 10; i++) {
     m.tick(DT)
     t += DT
-    const s = m.state(t, 1)
+    const s = m.state(t)
     assert.ok(maxDiff(prev, s, ANGLE_INDICES) <= MAX_ANGLE_RATE * DT, `angle step at ${i}`)
     assert.ok(maxDiff(prev, s, POSITION_INDICES) <= MAX_POS_RATE * DT, `position step at ${i}`)
     assert.ok(maxDiff(prev, s, SIZE_INDICES) <= MAX_SIZE_RATE * DT, `size step at ${i}`)
     prev = s
   }
   assert.ok(m.settled)
-  assert.ok(maxDiff(m.state(t, 1), elementState(makeLayout(2), t, 1), allIndices()) < 1e-12)
+  assert.ok(maxDiff(m.state(t), elementState(makeLayout(2), t), allIndices()) < 1e-12)
 })
 
 test('the morph bound holds across many seeds and frame rates', () => {
@@ -309,12 +252,12 @@ test('the morph bound holds across many seeds and frame rates', () => {
     for (const dt of [1 / 60, 1 / 15, 0.1, 0.5]) {
       const m = new LayoutMorph(seed)
       let t = 10 + seed
-      m.retarget(seed + 1000, t, 1, true)
-      let prev = m.state(t, 1)
+      m.retarget(seed + 1000, t, true)
+      let prev = m.state(t)
       for (let i = 0; i < 80; i++) {
         m.tick(dt)
         t += dt
-        const s = m.state(t, 1)
+        const s = m.state(t)
         // A long frame is clamped, so the eased blend never moves more than MAX_DT allows.
         const step = Math.min(dt, LayoutMorph.MAX_DT)
         const slack = dt - step // natural motion still runs at the real dt
@@ -329,59 +272,59 @@ test('the morph bound holds across many seeds and frame rates', () => {
 
 test('the morph eases in and out: its first and last frames barely move', () => {
   const t = 20
-  const from = elementState(makeLayout(3), t, 1)
-  const to = elementState(makeLayout(4), t, 1)
+  const from = elementState(makeLayout(3), t)
+  const to = elementState(makeLayout(4), t)
   const span = maxDiff(from, to, ANGLE_INDICES)
   const m = new LayoutMorph(3)
-  m.retarget(4, t, 1, true)
+  m.retarget(4, t, true)
   // Hold t still so only the blend moves.
   m.tick(DT)
-  const first = maxDiff(from, m.state(t, 1), ANGLE_INDICES)
+  const first = maxDiff(from, m.state(t), ANGLE_INDICES)
   assert.ok(first < 0.01 * span, `first frame moved ${first} of ${span}`)
   const m2 = new LayoutMorph(3)
-  m2.retarget(4, t, 1, true)
+  m2.retarget(4, t, true)
   // Ticks are clamped to MAX_DT, so walk there a frame at a time.
   for (let i = 0; i < Math.round(MORPH_S / DT) - 1; i++) m2.tick(DT)
   assert.ok(!m2.settled, 'still on the last frame of the morph')
-  const last = maxDiff(to, m2.state(t, 1), ANGLE_INDICES)
+  const last = maxDiff(to, m2.state(t), ANGLE_INDICES)
   assert.ok(last < 0.01 * span, `last frame left ${last} of ${span}`)
 })
 
 test('a skip mid-morph starts from the current blend, with no jump', () => {
   const m = new LayoutMorph(1)
   let t = 30
-  m.retarget(2, t, 1, true)
+  m.retarget(2, t, true)
   for (let i = 0; i < Math.round(MORPH_S / 2 / DT); i++) {
     m.tick(DT)
     t += DT
   }
-  const mid = m.state(t, 1)
+  const mid = m.state(t)
   // Halfway: visibly neither the old nor the new layout.
-  assert.ok(maxDiff(mid, elementState(makeLayout(2), t, 1), allIndices()) > 0.01)
-  m.retarget(3, t, 1, true)
-  assert.ok(maxDiff(mid, m.state(t, 1), allIndices()) < 1e-12, 'no jump at the skip')
-  let prev = m.state(t, 1)
+  assert.ok(maxDiff(mid, elementState(makeLayout(2), t), allIndices()) > 0.01)
+  m.retarget(3, t, true)
+  assert.ok(maxDiff(mid, m.state(t), allIndices()) < 1e-12, 'no jump at the skip')
+  let prev = m.state(t)
   for (let i = 0; i < Math.ceil(MORPH_S / DT) + 5; i++) {
     m.tick(DT)
     t += DT
-    const s = m.state(t, 1)
+    const s = m.state(t)
     assert.ok(maxDiff(prev, s, ANGLE_INDICES) <= MAX_ANGLE_RATE * DT)
     prev = s
   }
-  assert.ok(maxDiff(m.state(t, 1), elementState(makeLayout(3), t, 1), allIndices()) < 1e-12)
+  assert.ok(maxDiff(m.state(t), elementState(makeLayout(3), t), allIndices()) < 1e-12)
 })
 
 test('a retarget while stopped lands directly (KAMP-779)', () => {
   const m = new LayoutMorph(1)
-  m.retarget(2, 40, 1, false)
+  m.retarget(2, 40, false)
   assert.ok(m.settled)
-  assert.ok(maxDiff(m.state(40, 1), elementState(makeLayout(2), 40, 1), allIndices()) < 1e-12)
+  assert.ok(maxDiff(m.state(40), elementState(makeLayout(2), 40), allIndices()) < 1e-12)
 })
 
 // --- frames and uniforms --------------------------------------------------------------------
 
 function frame(over: Partial<LazerfaceFrame>): LazerfaceFrame {
-  return { atRest: false, still: false, dt: DT, elapsed: 10, trackChanges: 0, artShown: 1, ...over }
+  return { atRest: false, still: false, dt: DT, elapsed: 10, trackChanges: 0, ...over }
 }
 
 test('the still frame is the same whatever the clock, the seed or the track', () => {
@@ -394,7 +337,7 @@ test('the still frame is the same whatever the clock, the seed or the track', ()
     frame({ atRest: true, still: true, elapsed: 500, trackChanges: 9 })
   )
   assert.deepEqual(a, b)
-  assert.deepEqual(stillFrame(1), stillFrame(1))
+  assert.deepEqual(stillFrame(), stillFrame())
 })
 
 test('running frames do move with the clock', () => {
@@ -416,7 +359,7 @@ test('a track change re-seeds the layout through the morph', () => {
     t += DT
     u = lazerfaceUniforms(s, frame({ elapsed: t, trackChanges: 1 }))
   }
-  const expected = elementState(makeLayout(layoutSeed(1, 1)), t, 1)
+  const expected = elementState(makeLayout(layoutSeed(1, 1)), t)
   assert.ok(Math.abs(u.origins[0] - expected[STATE.ORIGINS]) < 1e-6)
 })
 
@@ -425,7 +368,7 @@ test('a track change while stopped lands before the pane is seen again', () => {
   lazerfaceUniforms(s, frame({ elapsed: 10 }))
   lazerfaceUniforms(s, frame({ elapsed: 10, still: true, dt: 0, trackChanges: 1 }))
   const u = lazerfaceUniforms(s, frame({ elapsed: 10 + DT, trackChanges: 1 }))
-  const expected = elementState(makeLayout(layoutSeed(1, 1)), 10 + DT, 1)
+  const expected = elementState(makeLayout(layoutSeed(1, 1)), 10 + DT)
   assert.ok(Math.abs(u.origins[0] - expected[STATE.ORIGINS]) < 1e-6)
 })
 
@@ -436,7 +379,7 @@ test('uniforms are always finite', () => {
     t += i % 50 === 0 ? 0.5 : DT
     const u = lazerfaceUniforms(
       s,
-      frame({ elapsed: t, trackChanges: Math.floor(i / 70), artShown: (i % 90) / 90 })
+      frame({ elapsed: t, trackChanges: Math.floor(i / 70) })
     )
     for (const arr of Object.values(u)) {
       for (const v of arr) assert.ok(Number.isFinite(v))

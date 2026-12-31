@@ -1,10 +1,9 @@
 // KAMP-867: "Lazerface", a Now Playing background in the style of a laser-portrait
 // photo backdrop, built on the shared WebGL base (KAMP-780).
 //
-// Four layers on a dark field, from the back: a slowly turning grid, a starburst
-// of fine rays, two fans of crisp beams from the bottom corners, and a few
-// geometric shards with a bright edge and a faint faceted fill. Every element's
-// colour cycles slowly through the album palette (cyclePalette below, mirrored by
+// Two layers on a dark field, from the back: a slowly turning grid, then two fans
+// of crisp beams rising from below the bottom corners. Every element's colour
+// cycles slowly through the album palette (cyclePalette below, mirrored by
 // cycleSample in shared/lazerfaceModel.ts).
 //
 // All positions, angles and cycle positions come from the CPU model; this file
@@ -18,9 +17,7 @@ import {
   lazerfaceUniforms,
   BEAMS,
   BEAMS_PER_FAN,
-  BURST_RAYS,
-  FANS,
-  SHARDS
+  FANS
 } from '../../../../../shared/lazerfaceModel'
 import type { LazerfaceState } from '../../../../../shared/lazerfaceModel'
 import { GLSL_ART_SKIP, setArtUniform } from '../webgl/artMask'
@@ -32,16 +29,10 @@ const FRAG = `${GLSL_HEADER}${GLSL_NOISE}${GLSL_DITHER}
 uniform vec2 uBeamDir[${BEAMS}]; // cos, sin per beam (pane-height space)
 uniform vec4 uOrigin;          // fan origins: x0, y0, x1, y1 (uv, y up)
 uniform vec4 uGrid;            // angle, cell (pane heights), slide x, slide y
-uniform vec3 uBurst;           // x, y (uv), rotation
-uniform vec4 uShard[${SHARDS}];  // x, y (uv), apothem (pane heights), rotation
-uniform vec4 uCol;             // cycle positions: fan 0, fan 1, grid, starburst
-uniform float uShardCol[${SHARDS}];
+uniform vec3 uCol;             // cycle positions: fan 0, fan 1, grid
 uniform float uArtShown;
 ${GLSL_TITLE_MASK}
 ${GLSL_ART_SKIP}
-
-const float TAU = 6.2831853;
-const float RAYS = ${BURST_RAYS.toFixed(1)};
 
 const float BEAM_W = 0.0022;       // beam core width at the origin, pane heights
 const float BEAM_SPREAD = 0.002;   // extra core width per pane height travelled
@@ -53,14 +44,6 @@ const float BEAM_COL_STEP = 0.18;  // palette slots between neighbouring beams i
 
 const float GRID_W = 0.0012;       // grid line width, pane heights
 const float GRID_A = 0.16;         // grid opacity at the bottom; fades upward
-
-const float BURST_A = 0.38;        // ray opacity
-const float BURST_R = 0.45;        // ray fade length, pane heights
-const float BURST_CORE = 0.35;     // centre glow opacity
-
-const float SHARD_EDGE_A = 0.75;
-const float SHARD_FILL_A = 0.16;
-const float SHARD_EDGE_W = 0.0025; // pane heights
 
 const float TITLE_QUIET = 0.8;     // pull toward uBg behind the title text
 
@@ -127,21 +110,6 @@ void main() {
     col = mix(col, tint(cyclePalette(uCol.z), 0.0, light), a * alphaK);
   }
 
-  // Starburst: fine rays that widen and fade with distance, around a soft core.
-  {
-    vec2 v = q - vec2(uBurst.x * aspect, uBurst.y);
-    float r = length(v);
-    // RAYS is a whole number, so the repeat is seamless across atan's +-pi wrap.
-    float k = (atan(v.y, v.x + 1e-6) - uBurst.z) * RAYS / TAU;
-    float d = abs(fract(k + 0.5) - 0.5) * (TAU / RAYS) * r; // arc distance to a ray
-    // Alternate rays reach half as far, like a printed starburst.
-    float reach = mod(floor(k + 0.5), 2.0) < 0.5 ? BURST_R : 0.5 * BURST_R;
-    float rays = lineMask(d, max(0.0015 + 0.006 * r, px), aa) * exp(-r / reach);
-    float core = BURST_CORE * exp(-r * r / 0.0008);
-    float a = clamp(BURST_A * rays + core, 0.0, 0.9);
-    col = mix(col, tint(cyclePalette(uCol.w), 0.3 + 0.5 * core, light), a * alphaK);
-  }
-
   // Beams: two fans of crisp lines with a soft halo, fading with distance.
   for (int f = 0; f < ${FANS}; f++) {
     vec2 o = f == 0 ? uOrigin.xy : uOrigin.zw;
@@ -161,27 +129,6 @@ void main() {
       vec3 hue = cyclePalette(base + float(j) * BEAM_COL_STEP);
       col = mix(col, tint(hue, 0.45 * core, light), a * alphaK);
     }
-  }
-
-  // Shards: regular polygons (3 + i mod 3 sides, as SHARD_SIDES) with a bright
-  // edge and a faint fill that brightens across the face, like cut glass.
-  for (int i = 0; i < ${SHARDS}; i++) {
-    vec4 s = uShard[i];
-    vec2 p = q - vec2(s.x * aspect, s.y);
-    float R = s.z;
-    // A triangle's corners reach 2x its apothem.
-    float reach = 2.1 * R + 0.01;
-    if (dot(p, p) > reach * reach) continue;
-    float n = 3.0 + mod(float(i), 3.0);
-    p = rot(p, -s.w);
-    float an = TAU / n;
-    float ang = atan(p.x, p.y + 1e-6);
-    float d = cos(floor(0.5 + ang / an) * an - ang) * length(p) - R;
-    float edge = lineMask(abs(d), max(SHARD_EDGE_W, px), aa);
-    float fill = 1.0 - smoothstep(-aa, aa, d);
-    float facet = 0.55 + 0.45 * clamp(dot(p / max(R, 1e-4), vec2(0.6, 0.8)), -1.0, 1.0);
-    float a = max(SHARD_EDGE_A * edge, SHARD_FILL_A * fill * facet);
-    col = mix(col, tint(cyclePalette(uShardCol[i]), 0.35 * edge, light), a * alphaK);
   }
 
   // Keep the title legible: pull everything back toward the background behind
@@ -207,10 +154,7 @@ export const LAZERFACE_SPEC: ShaderSpec<void, LazerfaceState> = {
     gl.uniform2fv(quad.u('uBeamDir[0]'), u.beamDirs)
     gl.uniform4fv(quad.u('uOrigin'), u.origins)
     gl.uniform4fv(quad.u('uGrid'), u.grid)
-    gl.uniform3fv(quad.u('uBurst'), u.burst)
-    gl.uniform4fv(quad.u('uShard[0]'), u.shards)
-    gl.uniform4fv(quad.u('uCol'), u.colours)
-    gl.uniform1fv(quad.u('uShardCol[0]'), u.shardColours)
+    gl.uniform3fv(quad.u('uCol'), u.colours)
     gl.uniform1f(quad.u('uArtShown'), frame.artShown)
     setTitleUniform(gl, quad, frame)
     setArtUniform(gl, quad, frame)

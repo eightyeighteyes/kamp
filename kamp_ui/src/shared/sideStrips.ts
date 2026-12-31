@@ -1,7 +1,8 @@
 // KAMP-867: the strips beside the album art where a background's detail stays
-// visible while the art is shown. Pulled out of Borealis's flicker placement
-// (KAMP-765) so Lazerface places its shards in the same strips without a copy.
-// Framework-free so `node --test` covers it.
+// visible while the art is shown, used by Borealis's flicker placement
+// (KAMP-765). A shared module so the next background that places detail beside
+// the art reuses these strips instead of copying them. Framework-free so
+// `node --test` covers it.
 
 /** Side strips beside the art, as normalised x ranges: left, then right. */
 export const ART_SIDE_STRIPS: readonly [number, number][] = [

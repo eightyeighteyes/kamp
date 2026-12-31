@@ -639,6 +639,48 @@ def _claimed_mbids(
     return mbids
 
 
+@dataclass(frozen=True)
+class MatchInputs:
+    """What a lookup gives the evidence model (KAMP-862, shared since KAMP-863).
+
+    All empty when there was no usable lookup: the album is then held.
+    """
+
+    ranking: Any = None
+    release: "album_evidence.ReleaseValues | None" = None
+    source: "MatchSource" = ""
+    pairing: dict[str, tuple[int, int]] | None = None
+
+
+def _match_inputs(resolution: Resolution | None, rels: Sequence[str]) -> MatchInputs:
+    """The ranking, release values, source and pairing of one *resolution*.
+
+    The one reading of a ``Resolution`` for ``album_evidence`` (KAMP-863):
+    the import and Re-check's lookup child both call it, so a lookup
+    weighs the same in either. *rels* are the files' paths in the order
+    ``resolve`` was given them.
+    """
+    if resolution is None:
+        return MatchInputs()
+    ranking = resolution.choice.ranking
+    raw = resolution.choice.best_raw
+    if ranking is None or raw is None:
+        # A choice with no ranking is not evidence (only a hand-built one
+        # lacks it since KAMP-861): nothing to weigh, so hold.
+        logger.warning("MusicBrainz returned a release with no ranking; holding")
+        return MatchInputs()
+    return MatchInputs(
+        ranking=ranking,
+        release=album_evidence.release_values(raw),
+        source=cast("MatchSource", resolution.choice.source),
+        pairing={
+            rel: (m.disc, m.number)
+            for rel, m in zip(rels, resolution.matches)
+            if m is not None
+        },
+    )
+
+
 def _tag_by_evidence(
     ctx: KampGround,
     directory: Path,
@@ -687,37 +729,15 @@ def _tag_by_evidence(
             lookup = _lookup_outcome(exc)
 
     rels = [f.relative_to(directory).as_posix() for f in audio_files]
-    ranking = resolution.choice.ranking if resolution is not None else None
-    raw = resolution.choice.best_raw if resolution is not None else None
-    if resolution is not None and (ranking is None or raw is None):
-        # A choice with no ranking is not evidence (only a hand-built one
-        # lacks it since KAMP-861): nothing to weigh, so hold.
-        logger.warning("MusicBrainz returned a release with no ranking; holding")
-        ranking = None
-    pairing = (
-        {
-            rel: (m.disc, m.number)
-            for rel, m in zip(rels, resolution.matches)
-            if m is not None
-        }
-        if resolution is not None and ranking is not None
-        else None
-    )
+    match = _match_inputs(resolution, rels)
+    ranking = match.ranking
     evidence = album_evidence.build_album_evidence(
         snapshot,
         ranking,
-        release=(
-            album_evidence.release_values(raw)
-            if ranking is not None and raw is not None
-            else None
-        ),
-        source=(
-            cast("MatchSource", resolution.choice.source)
-            if resolution is not None and ranking is not None
-            else ""
-        ),
+        release=match.release,
+        source=match.source,
         lookup=lookup,
-        pairing=pairing,
+        pairing=match.pairing,
     )
     decision = album_evidence.decide(evidence)
     # Read by the harnesses (tag-compare's child, the KAMP-862 daemon

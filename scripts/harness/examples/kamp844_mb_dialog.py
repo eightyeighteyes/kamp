@@ -20,27 +20,18 @@ built or started.
 
 from __future__ import annotations
 
-import argparse
-import json
 import sys
-import tempfile
 from pathlib import Path
 
 from .. import (
     REPO_ROOT,
     ControlMismatch,
-    ElectronRun,
-    HarnessIsolationError,
     Outcome,
     SyntheticLibrary,
     build_library,
-    check_controls,
-    linked_node_modules,
-    mutant,
-    summarize,
 )
-from ..electron import find_node
 from ..media import set_mp3_date
+from ..ui_example import UiExample, failure_detail
 
 DRIVER = REPO_ROOT / "scripts" / "drive_mb_dialog.mjs"
 
@@ -136,82 +127,27 @@ def build_fixture(scratch: Path, label: str) -> SyntheticLibrary:
     return lib
 
 
-def run_tree(label: str, ui_dir: Path, scratch: Path, build: bool) -> list[Outcome]:
-    """One tree: its own library, daemon, Electron profile and results."""
-    print(f"[{label}] renderer {ui_dir}", flush=True)
-    lib = build_fixture(scratch, label)
-    with ElectronRun(
-        scratch / label / "run", ui_dir=ui_dir, seed=lib, build=build
-    ) as run:
-        result = run.drive([find_node(), str(DRIVER)])
-    run.report_teardown()
-    if not run.teardown_ok:
-        bad = [name for name, ok, _ in run.teardown if not ok]
-        raise ControlMismatch(f"{label}: teardown left {bad}")
-    outcomes = result.complete(CHECK_NAMES)
-    print(f"[{label}] {summarize(outcomes)}", flush=True)
-    return outcomes
-
-
-def run_label(label: str, scratch: Path, build: bool) -> list[Outcome]:
-    if label == "branch":
-        return run_tree(label, REPO_ROOT / "kamp_ui", scratch, build)
-    if label in MUTANTS:
-        path, old, new = MUTANTS[label]
-        with mutant(path, old, new, scratch / "trees" / label) as wt:
-            # Unlinked before mutant() removes the worktree (see the helper).
-            with linked_node_modules(wt / "kamp_ui"):
-                # Always built: the mutant's out/ is its own, in the worktree.
-                return run_tree(label, wt / "kamp_ui", scratch, build=True)
-    raise SystemExit(f"unknown tree {label!r}")
-
-
 def check_mutant_reasons(results: dict[str, list[Outcome]]) -> None:
     """Each mutant must fail for its own reason, not another."""
-    leak = next(o for o in results["mutant-nostop"] if o.name == NO_LEAK)
-    if not leak.detail.startswith("window=[") or leak.detail.startswith("window=[]"):
+    leak = failure_detail(results, "mutant-nostop", NO_LEAK)
+    if not leak.startswith("window=[") or leak.startswith("window=[]"):
+        raise ControlMismatch(f"mutant-nostop failed {NO_LEAK!r} another way: {leak}")
+    local = failure_detail(results, "mutant-applyall", ALL_LOCAL)
+    if '"MB"' not in local:
         raise ControlMismatch(
-            f"mutant-nostop failed {NO_LEAK!r} another way: {leak.detail}"
-        )
-    local = next(o for o in results["mutant-applyall"] if o.name == ALL_LOCAL)
-    if '"MB"' not in local.detail:
-        raise ControlMismatch(
-            f"mutant-applyall failed {ALL_LOCAL!r} another way: {local.detail}"
+            f"mutant-applyall failed {ALL_LOCAL!r} another way: {local}"
         )
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    group = ap.add_mutually_exclusive_group(required=True)
-    group.add_argument("--tree", choices=sorted(EXPECTED_FAILURES))
-    group.add_argument("--controls", action="store_true")
-    ap.add_argument("--scratch", type=Path, default=None)
-    ap.add_argument(
-        "--no-build", action="store_true", help="reuse the branch's kamp_ui/out"
-    )
-    args = ap.parse_args(argv)
-
-    scratch = (args.scratch or Path(tempfile.mkdtemp(prefix="kamp-844-"))).resolve()
-    print(f"scratch: {scratch} (kept)", flush=True)
-    labels = list(EXPECTED_FAILURES) if args.controls else [args.tree]
-    try:
-        results = {
-            label: run_label(label, scratch, not args.no_build) for label in labels
-        }
-    except HarnessIsolationError as exc:
-        print(f"REFUSED: {exc}", flush=True)
-        return 3
-    (scratch / "results.json").write_text(
-        json.dumps({k: [o.__dict__ for o in v] for k, v in results.items()}, indent=2),
-        encoding="utf-8",
-    )
-    if not args.controls:
-        return 0 if all(o.passed for o in results[args.tree]) else 1
-    check_controls(results, EXPECTED_FAILURES, expected_names=CHECK_NAMES)
-    check_mutant_reasons(results)
-    print("controls: every tree failed exactly what it must")
-    return 0
-
+EXAMPLE = UiExample(
+    name="kamp-844",
+    driver=DRIVER,
+    check_names=CHECK_NAMES,
+    expected_failures=EXPECTED_FAILURES,
+    mutants=MUTANTS,
+    build_fixture=build_fixture,
+    check_reasons=check_mutant_reasons,
+)
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(EXAMPLE.main())

@@ -311,7 +311,13 @@ await withKamp(async (app) => {
     const id = idOf('Twins')
     const item = (await app.api(`${REVIEWS}/${id}`)).body
     runnerUp = { id, item, mbid: item.candidates.find((c) => !c.stored).mbid }
+    // The album was read ahead, so its details show before its own read is
+    // sent. That read would land after the stubbed refusal and undo it: the
+    // daemon has no cooldown to report.
+    const reads = () => stub.paused.filter((r) => r === itemPath('Twins')).length
+    const already = reads()
     const before = await show('Twins')
+    await until(() => reads() > already, WAIT)
     const pick = `POST ${REVIEWS}/${id}/pick`
     holding.add(pick)
     await pickCard(2)

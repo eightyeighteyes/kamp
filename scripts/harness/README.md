@@ -534,6 +534,10 @@ What it adds:
   so it sends the old token.
 - **A mutant must fail for its own reason.** `REASONS` names the text each
   failure has to contain, so a click that missed can't pass as a control.
+- **What is on screen may have been read ahead.** The view loads the next
+  album early, so its details show before its own read goes out, and that
+  read can land after a stubbed answer and undo it. Wait for the request,
+  not only for the details (this broke KAMP-846's refused lookup).
 - **Return early once the wrong outcome is certain.** Looking for a row the
   mistake removed ends as "nothing to click", which says nothing.
 

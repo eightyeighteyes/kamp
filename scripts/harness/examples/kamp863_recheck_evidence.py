@@ -216,20 +216,26 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 #:   mark, no musicbrainz key: E1, E2 (no MusicBrainz value previewed),
 #:   E3, E5, E7, E8, E9 (no review to stay open). E4 passes (main writes no
 #:   MusicBrainz data and repairs locally); E6 passes (local plans).
-#: - apply relooks: E2's applies send requests.
+#: - apply relooks: E2's applies send requests. (First controls run: E7
+#:   too, which the walk-through missed. Its offline apply re-asks the
+#:   forced-503 lookup in the apply child, whose own client retries past the
+#:   harness client's timeout: the same mistake, seen from the cooldown row.)
 #: - no review: E3 (no rows), E7 (no hold review), E9 (C2's review).
 #: - hold writes release: E4 (C8 gets ids).
 #: - no user flag: E5.
-#: - shared pool: E6 (the UI token is evicted by the CLI run).
+#: - shared pool: E6 (the UI token is evicted by the CLI run). (First
+#:   controls run: E1's seven UI previews already overflow a pool of two, so
+#:   E2's applies meet preview_expired and E3, E4 and E9, which read what
+#:   E2 applied, fail with it. E6 still fails on its own reason.)
 #: - no cooldown: E7 (the second preview asks), E8 (the cooldown row asks).
 EXPECTED_FAILURES: dict[str, set[str]] = {
     "branch": set(),
     MAIN_TREE: {"E1", "E2", "E3", "E5", "E7", "E8", "E9"},
-    "mutant-apply-relooks": {"E2"},
+    "mutant-apply-relooks": {"E2", "E7"},
     "mutant-no-review": {"E3", "E7", "E9"},
     "mutant-hold-writes-release": {"E4"},
     "mutant-no-user-flag": {"E5"},
-    "mutant-shared-pool": {"E6"},
+    "mutant-shared-pool": {"E2", "E3", "E4", "E6", "E9"},
     "mutant-no-cooldown": {"E7", "E8"},
 }
 

@@ -4840,26 +4840,42 @@ class LibraryIndex:
     def review_member_tracks(self, review_id: int) -> "list[Any]":
         """The members as ``curation_proposal.MemberTrack``: current values,
         sources and state hashes, read with no write lock."""
+        self._require_store()
+        return self.member_tracks_for({review_id: self._review_members(review_id)})[
+            review_id
+        ]
+
+    def member_tracks_for(
+        self, members: "Mapping[int, Sequence[int]]"
+    ) -> "dict[int, list[Any]]":
+        """:meth:`review_member_tracks` for many reviews (id -> track ids).
+
+        The Review list diffs every review on each refresh (KAMP-846), so
+        the values and sources are read once for all of them: two queries
+        per 500 tracks, never per review. :meth:`review_summaries` has the
+        track ids.
+        """
         from .curation_proposal import MemberTrack
 
         self._require_store()
-        ids = self._review_members(review_id)
+        ids = list(dict.fromkeys(tid for tids in members.values() for tid in tids))
         values = self._tag_values(ids)
         sources = self.tag_sources_for(ids)
-        out = []
+        tracks: dict[int, Any] = {}
         for tid in ids:
-            if tid not in values:  # pragma: no cover - the JOIN above keeps it
+            if tid not in values:  # pragma: no cover - gone since the ids were read
                 continue
             row = dict(zip(TAG_FIELDS, values[tid]))
-            out.append(
-                MemberTrack(
-                    track_id=tid,
-                    values=row,
-                    sources=dict(sources.get(tid, {})),
-                    state_hash=cr.track_state_hash(row),
-                )
+            tracks[tid] = MemberTrack(
+                track_id=tid,
+                values=row,
+                sources=dict(sources.get(tid, {})),
+                state_hash=cr.track_state_hash(row),
             )
-        return out
+        return {
+            rid: [tracks[tid] for tid in tids if tid in tracks]
+            for rid, tids in members.items()
+        }
 
     def active_review_for_tracks(self, track_ids: "Iterable[int]") -> cr.Review | None:
         """The active review holding any of *track_ids*, or None."""

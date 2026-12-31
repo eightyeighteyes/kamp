@@ -375,6 +375,13 @@ class TestConfigSet:
         config = Config.load(db)
         assert config.ui.active_view == "playlists"
 
+    def test_ui_active_view_review_is_valid(self, db: LibraryIndex) -> None:
+        """KAMP-846: Needs Review is a top-level view that survives a restart."""
+        Config.write_defaults(db)
+        config_set(db, "ui.active_view", "review")
+        config = Config.load(db)
+        assert config.ui.active_view == "review"
+
     def test_ui_sort_order_valid(self, db: LibraryIndex) -> None:
         Config.write_defaults(db)
         config_set(db, "ui.sort_order", "last_played")

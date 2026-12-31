@@ -220,6 +220,144 @@ def test_a_read_revalidates_and_a_retagged_album_reads_stale(env: Env) -> None:
     assert env.notices > before
 
 
+def _open_items(env: Env) -> list[dict[str, Any]]:
+    body = env.client.get("/api/v1/reviews").json()
+    return [i for g in body["groups"] for i in g["items"]]
+
+
+def test_a_list_row_carries_its_art_track_and_differing_fields(env: Env) -> None:
+    rid = env.hold(release(), release(mbid=OTHER, title="Second"))
+    (row,) = _open_items(env)
+    assert row["art_track_id"] == env.ids[0]
+    item = env.item(rid)
+    fields = {c["field"] for t in item["proposal"]["tracks"] for c in t["changes"]}
+    # The MusicBrainz IDs show as one row in the view (KAMP-846), so they
+    # count as one here: the list and the detail give one number.
+    assert {"mb_release_id", "mb_recording_id"} <= fields
+    assert row["differing_fields"] == len(fields) - 1
+    assert item["differing_fields"] == row["differing_fields"]
+
+
+def test_a_list_row_with_no_release_or_a_landed_fix_differs_in_nothing(
+    env: Env,
+) -> None:
+    env.hold(ids=env.ids[:1])
+    fixed = env.hold(release(), ids=env.ids[1:])
+
+    def differing() -> list[int]:
+        rows = sorted(_open_items(env), key=lambda r: int(r["id"]))
+        return [r["differing_fields"] for r in rows]
+
+    assert differing()[0] == 0 and differing()[1] > 0
+    env.accept(fixed, env.item(fixed)["proposal_token"])
+    env.index.save_review(
+        env.ids[1:],
+        decision=_decision("fix_and_flag", "year_conflict"),
+        evidence=_evidence(release()),
+    )
+    assert differing() == [0, 0]
+
+
+def test_a_picked_release_is_what_the_item_counts(env: Env) -> None:
+    rid = env.hold(release(), release(mbid=OTHER, title="Album"))
+    first = env.item(rid)["differing_fields"]
+    picked = env.client.post(
+        f"/api/v1/reviews/{rid}/pick", json={"release_mbid": OTHER}
+    ).json()
+    assert picked["differing_fields"] == first - 1
+
+
+def test_the_list_costs_the_same_queries_however_many_reviews(
+    env: Env, make_audio: MakeAudio
+) -> None:
+    def add(n: int, start: int) -> None:
+        for i in range(start, start + n):
+            paths = tagged_album(env.root, make_audio, n=1, album=f"More {i}")
+            scan(env.index, env.root)
+            env.hold(release(), ids=ids_by_path(env.index, paths))
+
+    def queries() -> int:
+        seen: list[str] = []
+        env.index._conn.set_trace_callback(seen.append)
+        try:
+            reviews = env.index.review_summaries(cr.OPEN)
+            members = env.index.member_tracks_for({r.id: r.track_ids for r in reviews})
+        finally:
+            env.index._conn.set_trace_callback(None)
+        assert [len(m) for m in members.values()] == [1] * len(reviews)
+        return len(seen)
+
+    add(2, 0)
+    two = queries()
+    add(18, 2)
+    assert queries() == two
+    # The route reads through the batched call only.
+    with patch.object(
+        env.index, "review_member_tracks", side_effect=AssertionError("per row")
+    ):
+        assert len(_open_items(env)) == 20
+
+
+def test_reasons_are_most_severe_first(env: Env) -> None:
+    rid = env.index.save_review(
+        env.ids,
+        decision=_decision("hold", "year_conflict", "low_confidence_match"),
+        evidence=_evidence(release()),
+    )
+    for row in (_open_items(env)[0], env.item(rid)):
+        assert [r["code"] for r in row["reasons"]] == [
+            "low_confidence_match",
+            "year_conflict",
+        ]
+        assert row["primary_reason"] == "low_confidence_match"
+
+
+def test_a_fetched_runner_up_gains_its_names(env: Env) -> None:
+    """A version 1 row's runner-up is a score with no title (KAMP-845)."""
+    evidence = _evidence(release())
+    del evidence["candidates"]
+    evidence["album"]["match"]["runner_up"] = {
+        "mbid": UNSTORED,
+        "score": 0.4,
+        "evidence": 0.4,
+    }
+    rid = env.index.save_review(
+        env.ids, decision=_decision("hold", "several_close_matches"), evidence=evidence
+    )
+    assert env.item(rid)["candidates"][1]["title"] == ""
+    picked = env.client.post(
+        f"/api/v1/reviews/{rid}/pick", json={"release_mbid": UNSTORED}
+    ).json()
+    runner = picked["candidates"][1]
+    assert (runner["title"], runner["evidence"]) == ("Fetched", 0.4)
+    assert len(picked["candidates"]) == 2
+
+
+def test_a_read_reports_the_musicbrainz_cooldown(env: Env) -> None:
+    rid = env.index.save_review(
+        env.ids,
+        decision=_decision("hold", "low_confidence_match", "year_conflict"),
+        evidence=_evidence(release(), release(mbid=OTHER, title="Second")),
+    )
+    assert env.item(rid)["musicbrainz"] == {"available": True, "retry_after": 0.0}
+    env.fetch.error = cr.ReleaseUnavailable("503")
+    env.client.post(f"/api/v1/reviews/{rid}/pick", json={"release_mbid": UNSTORED})
+    item = env.item(rid)
+    assert item["musicbrainz"]["available"] is False
+    assert 55 < item["musicbrainz"]["retry_after"] <= 60
+    # KAMP-808: local-only reasons, but the stored release is still shown.
+    assert [r["code"] for r in item["reasons"]] == ["year_conflict"]
+    assert item["selected_mbid"] == MBID and not item["proposal"]["empty"]
+    # A stored candidate can still be picked, and says the same.
+    picked = env.client.post(
+        f"/api/v1/reviews/{rid}/pick", json={"release_mbid": OTHER}
+    )
+    assert picked.status_code == 200
+    assert picked.json()["musicbrainz"]["available"] is False
+    # Reading asked nothing and moved nothing.
+    assert env.fetch.calls == [UNSTORED]
+
+
 # ---------------------------------------------------------------- accept
 
 

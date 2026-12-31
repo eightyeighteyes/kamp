@@ -11,5 +11,14 @@ The TypeScript twin is ``ActiveView`` in ``kamp_ui/src/renderer/src/api/client.t
 """
 
 ACTIVE_VIEWS: frozenset[str] = frozenset(
-    {"home", "library", "playlists", "now-playing", "downloads", "crate", "wishlist"}
+    {
+        "home",
+        "library",
+        "review",
+        "playlists",
+        "now-playing",
+        "downloads",
+        "crate",
+        "wishlist",
+    }
 )

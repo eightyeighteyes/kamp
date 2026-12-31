@@ -284,6 +284,11 @@ class TrackProposal:
     changes: Mapping[str, tuple[Any, Any]] = field(default_factory=dict)
     #: Fields the release would change but the user edited (``user``).
     kept: tuple[str, ...] = ()
+    #: Fields the release has a value for that the track already holds
+    #: (KAMP-846's "N fields match"). A field the release says nothing about
+    #: is in none of the three: it neither differs nor matches. Not part of
+    #: the token, which covers state and writes only.
+    matches: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -362,12 +367,17 @@ def track_proposal(release: ae.ReleaseValues, member: MemberTrack) -> TrackPropo
     )
     changes: dict[str, tuple[Any, Any]] = {}
     kept: list[str] = []
+    matches: list[str] = []
     for name, value in proposed.items():
         column = ae.PROVENANCE_FIELD.get(name)
         if column is None or column not in cr.UNDOABLE_FIELDS:
             continue
         current = member.values.get(column)
         if not column_changes(release, column, current, value):
+            # same_value again: column_changes also skips "disc 1 of 1" on
+            # a file with no disc, which is not an agreement.
+            if value and same_value(column, current, value):
+                matches.append(column)
             continue
         if not mb_may_overwrite(parse_source(member.sources.get(column))):
             kept.append(column)
@@ -378,6 +388,7 @@ def track_proposal(release: ae.ReleaseValues, member: MemberTrack) -> TrackPropo
         placed=track is not None,
         changes=changes,
         kept=tuple(sorted(kept)),
+        matches=tuple(sorted(matches)),
     )
 
 
@@ -435,6 +446,21 @@ def propose(
     )
 
 
+#: Shown as one row, so counted as one field.
+_MBID_FIELDS = frozenset({"mb_release_id", "mb_recording_id"})
+
+
+def differing_fields(proposal: Proposal) -> int:
+    """How many fields *proposal* changes, on any track (KAMP-846).
+
+    Fields, not track values, and the MusicBrainz IDs count as one: the
+    review view shows them as one row, and the list's number has to be the
+    number of rows the user then sees.
+    """
+    names = {name for t in proposal.tracks for name in t.changes}
+    return len(names - _MBID_FIELDS) + bool(names & _MBID_FIELDS)
+
+
 def proposal_json(proposal: Proposal) -> dict[str, Any]:
     """The item's ``proposal``: differing fields per track, and the counts."""
     return {
@@ -454,6 +480,7 @@ def proposal_json(proposal: Proposal) -> dict[str, Any]:
                     for name, (old, new) in sorted(t.changes.items())
                 ],
                 "kept": list(t.kept),
+                "matches": list(t.matches),
             }
             for t in proposal.tracks
         ],

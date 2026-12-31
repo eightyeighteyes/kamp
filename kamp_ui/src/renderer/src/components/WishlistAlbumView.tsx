@@ -12,15 +12,11 @@ import { useStore } from '../store'
 import { wishlistArtUrl } from '../api/client'
 import type { Track, WishlistTracks } from '../api/client'
 import { AlbumHero, AlbumPlayControls, HERO_DEFAULT } from './AlbumHero'
-import {
-  retrySecondsLeft,
-  sameWishlistItem,
-  trackStatusLabel,
-  wishlistKey
-} from '../../../shared/wishlistView'
+import { sameWishlistItem, trackStatusLabel, wishlistKey } from '../../../shared/wishlistView'
 import type { WishlistIdentity } from '../../../shared/wishlistView'
 import { WISHLIST_DRAG_TYPE, encodeWishlistDrag } from '../../../shared/wishlistTrack'
 import { TrackContextMenu } from './TrackContextMenu'
+import { useSecondsLeft } from '../hooks/useSecondsLeft'
 import { useWishlistRemove } from '../hooks/useWishlistRemove'
 import { formatLongDuration, formatTime } from '../utils/formatTime'
 
@@ -38,18 +34,6 @@ function refusalLine(status: string): string {
     default:
       return 'Couldn’t load the track list from Bandcamp.'
   }
-}
-
-// Ticks once a second while a countdown is showing, and not otherwise.
-function useSecondsLeft(retryAfter: number, receivedAt: number): number {
-  const [now, setNow] = useState(() => Date.now() / 1000)
-  const left = retrySecondsLeft(retryAfter, receivedAt, Math.max(now, receivedAt))
-  useEffect(() => {
-    if (left <= 0) return
-    const id = setInterval(() => setNow(Date.now() / 1000), 1000)
-    return () => clearInterval(id)
-  }, [left])
-  return left
 }
 
 function TrackRows({

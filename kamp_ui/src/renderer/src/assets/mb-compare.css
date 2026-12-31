@@ -13,6 +13,12 @@
   padding: 2px 8px;
 }
 
+/* KAMP-846: a reason to look at an album. Amber is the border only: the text
+   stays --text, which is the pair contrast.test.ts checks. */
+.mb-reason-chip--warning {
+  box-shadow: inset 0 0 0 1px var(--mb-warning);
+}
+
 /* Candidate navigation */
 .mb-modal__nav {
   display: inline-flex;

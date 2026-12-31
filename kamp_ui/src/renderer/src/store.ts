@@ -37,6 +37,20 @@ import type {
 import { sameWishlistItem, wishlistKey } from '../../shared/wishlistView'
 import type { WishlistIdentity } from '../../shared/wishlistView'
 import { wishlistRefOf } from '../../shared/wishlistTrack'
+import { flattenGroups, selectionAfter } from '../../shared/reviewView'
+import type { ReviewFilter, ReviewGroup } from '../../shared/reviewView'
+import {
+  EMPTY_ENTRY,
+  landFailure,
+  landItem,
+  landPick,
+  landRefusal,
+  refreshPlan,
+  retryPlan,
+  startGet,
+  startPick
+} from '../../shared/reviewEntry'
+import type { RequestPlan, ReviewEntry } from '../../shared/reviewEntry'
 import { albumForTrackNav } from './utils/albumFromTrack'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
@@ -229,6 +243,23 @@ type PlayerStore = {
     string,
     { loading: boolean; data: WishlistTracks | null; failed: boolean; receivedAt: number }
   >
+  // KAMP-846: the Needs Review view. `openCount` is the tab badge, always
+  // current and independent of the filter; the list and the open item load
+  // only while the view is showing, because each list read works out every
+  // review's difference and an item read can mark its review stale.
+  reviews: {
+    filter: ReviewFilter
+    groups: ReviewGroup[]
+    loaded: boolean
+    failed: boolean
+    // When the list last arrived (Unix seconds, 0 before any): "last checked".
+    receivedAt: number
+    openCount: number
+    selectedId: number | null
+    // Narrow window only: the detail is a drawer over the list.
+    drawerOpen: boolean
+    entries: Record<number, ReviewEntry>
+  }
   flashToast: string | null
   // KAMP-571: tone for the current flashToast; 'error' renders the red variant.
   flashToastTone: 'error' | null
@@ -292,6 +323,19 @@ type PlayerStore = {
   // KAMP-654: a sync found crate picks the user has bought. Batched, because
   // attribution runs once per sync and can turn up several at once.
   celebrateCratePurchases: (items: PurchasedPick[]) => void
+  // KAMP-846: Needs Review. refreshReviews is the one to call when anything may
+  // have changed: it always updates the badge, and the list and the open item
+  // when the view is showing.
+  refreshReviews: () => Promise<void>
+  loadReviews: () => Promise<void>
+  setReviewFilter: (filter: ReviewFilter) => void
+  selectReview: (id: number, openDrawer: boolean) => void
+  closeReviewDrawer: () => void
+  // Read the item again, keeping a picked release. Never asks MusicBrainz.
+  refreshReview: (id: number) => Promise<void>
+  // From a click only: a release Kamp doesn't hold costs one MusicBrainz request.
+  pickReview: (id: number, mbid: string) => Promise<void>
+  retryReview: (id: number) => Promise<void>
   // KAMP-807: the Wishlist view.
   loadWishlist: () => Promise<void>
   setWishlist: (snapshot: WishlistSnapshot) => void
@@ -611,6 +655,62 @@ async function refusedIfUnavailable(
   }
 }
 
+// KAMP-846: request numbers, so an overtaken reply is recognised. Not state:
+// nothing renders from them.
+const reviewSeq = { count: 0, list: 0, item: 0 }
+
+// Send one review item request and land its reply. What each reply may change
+// is decided in shared/reviewEntry.ts. *fromClick* marks a pick the user is
+// waiting for; a refresh that re-applies a pick is silent.
+async function sendReview(id: number, plan: RequestPlan, fromClick: boolean): Promise<void> {
+  const patch = (change: (e: ReviewEntry) => ReviewEntry): void =>
+    useStore.setState((s) => ({
+      reviews: {
+        ...s.reviews,
+        entries: {
+          ...s.reviews.entries,
+          [id]: change(s.reviews.entries[id] ?? EMPTY_ENTRY)
+        }
+      }
+    }))
+  if (plan.kind === 'wait') {
+    patch((e) => ({ ...e, queued: true }))
+    return
+  }
+  const seq = ++reviewSeq.item
+  const landed = (change: (e: ReviewEntry) => ReviewEntry): void => {
+    // Gone from the list meanwhile: there is nothing to show the reply in.
+    const held = useStore.getState().reviews.entries[id]
+    if (held === undefined || held.seq !== seq) return
+    patch(change)
+    // The library changed while the pick was out, so its answer may be old.
+    if (held.queued) void useStore.getState().refreshReview(id)
+  }
+  const now = (): number => Date.now() / 1000
+  if (plan.kind === 'get') {
+    patch((e) => startGet(e, seq))
+    try {
+      const item = await api.getReview(id)
+      landed((e) => landItem(e, seq, item, now()))
+    } catch {
+      landed((e) => landFailure(e, seq))
+    }
+    return
+  }
+  const { mbid } = plan
+  patch((e) => (fromClick ? startPick(e, seq, mbid) : startGet(e, seq)))
+  try {
+    const reply = await api.pickReviewRelease(id, mbid)
+    landed((e) =>
+      reply.kind === 'item'
+        ? landPick(e, seq, reply.item, now())
+        : landRefusal(e, seq, mbid, reply, now())
+    )
+  } catch {
+    landed((e) => landFailure(e, seq))
+  }
+}
+
 export const useStore = create<PlayerStore>((set, get) => ({
   player: initialPlayer,
   preMuteVolume: 100,
@@ -751,6 +851,17 @@ export const useStore = create<PlayerStore>((set, get) => ({
   preview: null,
   wishlist: { items: [], walkedAt: null, loaded: false, selected: null, receivedAt: 0 },
   wishlistTracks: {},
+  reviews: {
+    filter: 'open',
+    groups: [],
+    loaded: false,
+    failed: false,
+    receivedAt: 0,
+    openCount: 0,
+    selectedId: null,
+    drawerOpen: false,
+    entries: {}
+  },
   flashToast: null,
   flashToastTone: null,
   styleRailVisible: false,
@@ -1102,6 +1213,89 @@ export const useStore = create<PlayerStore>((set, get) => ({
       get().showFlashToast(msg)
       void get().loadDownloads()
     }
+  },
+  // ---------------------------------------------------------------------------
+  // Needs Review (KAMP-846)
+  // ---------------------------------------------------------------------------
+  refreshReviews: async () => {
+    const seq = ++reviewSeq.count
+    void api
+      .getReviewCount()
+      .then(({ open }) => {
+        if (seq === reviewSeq.count) set((s) => ({ reviews: { ...s.reviews, openCount: open } }))
+      })
+      .catch(() => undefined) // Best-effort: the next change asks again.
+    if (get().activeView !== 'review') return
+    const before = get().reviews.selectedId
+    await get().loadReviews()
+    // A selection the new list moved is loaded by the view, like any other.
+    const { selectedId } = get().reviews
+    if (selectedId !== null && selectedId === before) void get().refreshReview(selectedId)
+  },
+  loadReviews: async () => {
+    const { filter } = get().reviews
+    const seq = ++reviewSeq.list
+    try {
+      const { groups } = await api.getReviews(filter)
+      if (seq !== reviewSeq.list) return
+      set((s) => {
+        const ids = flattenGroups(groups).map((r) => r.id)
+        const selectedId = selectionAfter(
+          flattenGroups(s.reviews.groups).map((r) => r.id),
+          ids,
+          s.reviews.selectedId
+        )
+        const listed = new Set(ids)
+        return {
+          reviews: {
+            ...s.reviews,
+            groups,
+            loaded: true,
+            failed: false,
+            receivedAt: Date.now() / 1000,
+            selectedId,
+            drawerOpen: s.reviews.drawerOpen && selectedId !== null,
+            // Items that left the list are not kept, or a long session holds
+            // every review it ever showed.
+            entries: Object.fromEntries(
+              Object.entries(s.reviews.entries).filter(([id]) => listed.has(Number(id)))
+            )
+          }
+        }
+      })
+    } catch {
+      if (seq !== reviewSeq.list) return
+      set((s) => ({ reviews: { ...s.reviews, failed: true } }))
+    }
+  },
+  setReviewFilter: (filter) => {
+    if (filter === get().reviews.filter) return
+    set((s) => ({
+      reviews: {
+        ...s.reviews,
+        filter,
+        groups: [],
+        loaded: false,
+        failed: false,
+        selectedId: null,
+        drawerOpen: false
+      }
+    }))
+    void get().loadReviews()
+  },
+  selectReview: (id, openDrawer) =>
+    set((s) => ({
+      reviews: { ...s.reviews, selectedId: id, drawerOpen: openDrawer || s.reviews.drawerOpen }
+    })),
+  closeReviewDrawer: () => set((s) => ({ reviews: { ...s.reviews, drawerOpen: false } })),
+  refreshReview: async (id) => {
+    await sendReview(id, refreshPlan(get().reviews.entries[id] ?? EMPTY_ENTRY), false)
+  },
+  pickReview: async (id, mbid) => {
+    await sendReview(id, { kind: 'pick', mbid }, true)
+  },
+  retryReview: async (id) => {
+    await sendReview(id, retryPlan(get().reviews.entries[id] ?? EMPTY_ENTRY), true)
   },
   // ---------------------------------------------------------------------------
   // Wishlist (KAMP-807)

@@ -118,6 +118,33 @@ class TestPropose:
         p = cp.propose(7, r, [m])
         assert p.empty and p.writes == {}
 
+    def test_matches_are_fields_the_release_has_and_agrees_with(self) -> None:
+        m = member(
+            1,
+            1,
+            title="Real Song 1-1",
+            album="Real Album",
+            sources={"artist": "user"},
+        )
+        p = cp.propose(7, release(1, label=""), [m])
+        t = p.tracks[0]
+        # No label on the release, no disc on the file ("disc 1 of 1"), a kept
+        # edit and the genre are not matches: only agreeing values are.
+        assert t.matches == ("album", "title", "track_number")
+        assert t.kept == ("artist",)
+        assert not set(t.matches) & (set(t.changes) | set(t.kept))
+        out = cp.proposal_json(p)
+        assert out["tracks"][0]["matches"] == ["album", "title", "track_number"]
+
+    def test_no_release_matches_nothing(self) -> None:
+        assert cp.propose(7, None, [member(1, 1)]).tracks[0].matches == ()
+
+    def test_musicbrainz_ids_count_as_one_differing_field(self) -> None:
+        p = cp.propose(7, release(), [member(1, 1), member(2, 2)])
+        # title, artist, album_artist, album, label, release_date + the IDs.
+        assert cp.differing_fields(p) == 7
+        assert cp.differing_fields(cp.propose(7, None, [member(1, 1)])) == 0
+
     def test_a_case_only_difference_is_a_change(self) -> None:
         m = member(1, 1, album="real album")
         assert "album" in cp.propose(7, release(), [m]).tracks[0].changes
@@ -153,6 +180,9 @@ class TestPropose:
         m = [member(1, 1)]
         a = cp.propose(7, release(), m)
         assert a.token == cp.propose(7, release(), m).token
+        # Only hashes and writes: a shown-only field (KAMP-846's matches)
+        # must not move the token.
+        assert a.token == cp.proposal_token(7, MBID, a.hashes, a.writes)
         assert a.token != cp.propose(8, release(), m).token
         assert a.token != cp.propose(7, release(mbid="other"), m).token
         assert a.token != cp.propose(7, release(label="Other"), m).token

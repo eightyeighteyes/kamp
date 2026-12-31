@@ -82,6 +82,18 @@ The dialog's decisions are pure functions in `shared/mbDialogState.ts` (rows, co
 - **For a mutant control, start each bulk check from a state set by per-row clicks,** or a failed check changes what the next one sees and the expected-failure list becomes order-dependent. Put a key-leak check last: a leaked `?` opens an overlay that swallows keys.
 - **`harness-electron.yml` is non-required and path-filtered** (harness and drivers, not `kamp_ui/src`). A renderer-only change to the dialog does not rerun it: use `workflow_dispatch`.
 
+## The Needs Review view — KAMP-846
+`shared/reviewView.ts` holds what the view shows (order, selection, detail rows), `shared/reviewEntry.ts` what each reply may change. The components render, the store sends.
+- **Reading a review can change it.** `GET /reviews/{id}` revalidates and may mark it stale, which fires `library.changed`, which reloads the list. So nothing loads while the pane is hidden (every pane stays mounted: take an `active` prop), and a removed row hands the selection to a neighbour once, never back.
+- **A refresh is a GET, and a GET answers with the default release.** It would silently undo the user's pick. `refreshPlan` picks again when the release is stored; one that had to be fetched is kept while the tracks are unchanged, because a background refresh must never ask MusicBrainz (KAMP-808).
+- **Guard replies by sequence number, not by "is it still selected".** A pick and a refresh of the same album can overtake each other.
+- **A 503's `item` is not the item.** It has no release and no differences, so it may update only the MusicBrainz state and the reasons.
+- **Collapse a field into one row only when every track shares the change.** Otherwise name the track or say "3 of 12 tracks"; one wrong year read as the whole album's.
+- **Scope Up/Down to the listbox** and leave the detail pane its arrows for scrolling. J/K work anywhere in the view. `preventDefault` only: a `stopPropagation` in the view would take Space and Left/Right from the transport.
+- **When the focused row is removed, focus falls to `<body>` and J is dead.** A layout effect moves it to the row that took over, but only if focus is adrift; it never takes focus from something the user moved to.
+- **A narrow window is a container query plus `data-detail-open`,** so the side panels count too. The drawer is `display`, not an animation.
+- **Adding a tab after Library changed the KAMP-795 layout check.** Its LEGACY name and expected strip list the tabs in between; update both with the next view.
+
 ## Sandboxed iframes (community extensions)
 
 - **srcdoc iframes inherit the parent document's CSP** — even if the srcdoc has its own `<meta http-equiv=Content-Security-Policy>`, the parent's CSP overrides script-src. To allow an inline script, hash-whitelist it in the parent CSP (`'sha256-...'` in `src/renderer/index.html`). Recompute the hash every time the shim changes: `node -e "const s='...';console.log('sha256-'+require('crypto').createHash('sha256').update(s,'utf8').digest('base64'))"`.

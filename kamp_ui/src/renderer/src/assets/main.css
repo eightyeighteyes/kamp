@@ -25,5 +25,6 @@
 @import './animations.css';
 @import './musicbrainz-modal.css';
 @import './mb-compare.css';
+@import './needs-review.css'; /* narrows mb-compare rows; must follow it */
 @import './shortcuts-overlay.css';
 @import './update-banner.css';

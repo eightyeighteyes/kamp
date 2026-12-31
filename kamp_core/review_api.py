@@ -37,7 +37,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Path, Request
@@ -325,16 +325,27 @@ def register_review_routes(
         members: list[cp.MemberTrack] = index.review_member_tracks(review_id)
         return members
 
-    def _summary(review: cr.Review) -> dict[str, Any]:
+    def _summary(review: cr.Review, proposal: cp.Proposal) -> dict[str, Any]:
+        """What a list row shows. *proposal* is the one being shown: the
+        default release's in the list, the picked one's in an item."""
         return {
             "id": review.id,
             "album_artist": review.album_artist_label,
             "album": review.album_label,
             "outcome": review.outcome,
-            "reasons": [{"code": r, "text": cp.reason_text(r)} for r in review.reasons],
+            # Most severe first, so the first one shown is the one the row
+            # is grouped under.
+            "reasons": [
+                {"code": r, "text": cp.reason_text(r)}
+                for r in sorted(review.reasons, key=cr.severity)
+            ],
             "primary_reason": cr.primary_reason(review.reasons),
             "confidence": cp.confidence(review.evidence),
             "track_count": review.track_count,
+            "differing_fields": cp.differing_fields(proposal),
+            # By track, not by album name: it survives a rename and the
+            # blank names a review is often about.
+            "art_track_id": review.track_ids[0] if review.track_ids else None,
             "status": review.status,
             "resolution": review.resolution,
             "dropped_reason": (
@@ -356,14 +367,28 @@ def register_review_routes(
             release = _default_release(review)
         members = _members(review.id)
         proposal = cp.propose(review.id, release, members)
-        item = _summary(review)
+        item = _summary(review, proposal)
+        cooldown = mb.retry_after()
+        if musicbrainz is None and cooldown > 0:
+            # A stored release is shown and can be accepted all the same.
+            musicbrainz = {"available": False, "retry_after": cooldown}
         if musicbrainz is not None:
             # KAMP-808: MusicBrainz-sourced reasons can't be re-checked now.
             item["reasons"] = [
                 r for r in item["reasons"] if r["code"] in cr.LOCAL_REASONS
             ]
         candidates = [
-            {**c.to_json(), "stored": v is not None} for c, v in _stored(review)
+            {
+                # A version 1 row holds only its runner-up's score; once the
+                # release was fetched its names are known.
+                **(
+                    replace(picked, score=c.score, evidence=c.evidence)
+                    if picked is not None and picked.mbid == c.mbid
+                    else c
+                ).to_json(),
+                "stored": v is not None,
+            }
+            for c, v in _stored(review)
         ]
         if picked is not None and picked.mbid not in {c["mbid"] for c in candidates}:
             candidates.append({**picked.to_json(), "stored": False})
@@ -445,7 +470,12 @@ def register_review_routes(
         status: Literal["open", "dismissed", "stale"] = "open",
     ) -> dict[str, Any]:
         """Grouped by primary reason, most severe first; least confident first."""
-        items = [_summary(r) for r in index.review_summaries(status)]
+        reviews = index.review_summaries(status)
+        members = index.member_tracks_for({r.id: r.track_ids for r in reviews})
+        items = [
+            _summary(r, cp.propose(r.id, _default_release(r), members[r.id]))
+            for r in reviews
+        ]
         for item in items:
             item["reasons"] = [r["code"] for r in item["reasons"]]
         groups = cp.group_items(items)

@@ -45,7 +45,7 @@ MUTANT_FILE = "kamp_ui/src/shared/panelPlacement.ts"
 MUTANT_OLD = "const at = registryOrder.indexOf(id)"
 MUTANT_NEW = "const at = -1"
 
-LEGACY = "legacy saved layout: Playlists sits between Library and Now Playing"
+LEGACY = "legacy saved layout: Needs Review and Playlists sit between Library and Now Playing"
 
 #: Every check the driver records, in order. A tree that reports fewer
 #: stopped early, and is a mismatch, never a control that "failed as
@@ -66,8 +66,9 @@ CHECK_NAMES = [
 ]
 
 #: Written before the first run, from App.tsx and panelPlacement.ts. The
-#: legacy layout lacks Playlists and Wishlist; appended, the main slot is
-#: [base, library, now-playing, downloads, crate, playlists, wishlist].
+#: legacy layout lacks Needs Review (KAMP-846), Playlists and Wishlist;
+#: appended, the main slot is [base, library, now-playing, downloads,
+#: crate, review, playlists, wishlist].
 #: Downloads is an icon, and Crate and Wishlist are hidden while Bandcamp is
 #: disconnected (the harness daemon has no account), so the visible strip
 #: ends in Playlists. No other check depends on the order.

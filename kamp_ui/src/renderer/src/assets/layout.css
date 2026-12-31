@@ -484,6 +484,8 @@ html[data-fullscreen='true'] .view-tabs {
 
    .view-pane--active is display:contents, so .crate-view is effectively a direct
    child of .main-content and its height:100% resolves against this box. */
+/* KAMP-846: Needs Review's list and detail scroll on their own too. */
+.main-content:has(.view-pane--active .review-view),
 .main-content:has(.view-pane--active .crate-view) {
   overflow: hidden;
 }
@@ -714,6 +716,8 @@ html[data-fullscreen='true'] .view-tabs {
 .mb-modal__close-btn:focus-visible,
 .mb-filter__btn:focus-visible,
 .mb-more__toggle:focus-visible,
+.review-candidate:focus-visible,
+.review-detail__close:focus-visible,
 .art-modal__choose-file-btn:focus-visible,
 .art-modal__cov-link:focus-visible,
 .magic-btn:focus-visible,
@@ -746,6 +750,9 @@ html[data-fullscreen='true'] .view-tabs {
 .mb-toggle__btn:focus-visible,
 /* KAMP-844: .mb-bulk__segments is overflow:hidden for the same reason. */
 .mb-bulk__btn:focus-visible,
+/* KAMP-846: both scroll, or sit in something that does. */
+.review-row:focus-visible,
+.review-detail:focus-visible,
 .hero-art-btn:focus-visible,
 .search-clear:focus-visible,
 .track-title:focus-visible,

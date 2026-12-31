@@ -2450,11 +2450,19 @@ class TestUiStateEndpoints:
         assert client.get("/api/v1/ui").json()["active_view"] == "playlists"
         callback.assert_called_once_with("ui.active_view", "playlists")
 
-    def test_set_active_view_wishlist_persists(
-        self, mock_index: MagicMock, mock_engine: MagicMock, mock_queue: MagicMock
+    @pytest.mark.parametrize(
+        "view",
+        # KAMP-807, KAMP-846. A 422 here would revert the view to Library on
+        # every relaunch.
+        ["wishlist", "review"],
+    )
+    def test_set_active_view_persists(
+        self,
+        mock_index: MagicMock,
+        mock_engine: MagicMock,
+        mock_queue: MagicMock,
+        view: str,
     ) -> None:
-        """Wishlist is a top-level view (KAMP-807). A 422 here would revert the
-        view to Library on every relaunch."""
         callback = MagicMock()
         app = create_app(
             index=mock_index,
@@ -2463,10 +2471,10 @@ class TestUiStateEndpoints:
             on_ui_state_set=callback,
         )
         client = TestClient(app)
-        resp = client.post("/api/v1/ui/active-view", json={"view": "wishlist"})
+        resp = client.post("/api/v1/ui/active-view", json={"view": view})
         assert resp.status_code == 200
-        assert client.get("/api/v1/ui").json()["active_view"] == "wishlist"
-        callback.assert_called_once_with("ui.active_view", "wishlist")
+        assert client.get("/api/v1/ui").json()["active_view"] == view
+        callback.assert_called_once_with("ui.active_view", view)
 
     def test_set_active_view_invalid_returns_422(self, client: TestClient) -> None:
         resp = client.post("/api/v1/ui/active-view", json={"view": "bogus"})

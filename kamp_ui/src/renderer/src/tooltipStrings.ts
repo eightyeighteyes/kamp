@@ -28,6 +28,11 @@ export const TOOLTIPS = {
   MB_DIFFS_ONLY: 'Show only the rows that differ',
   MB_MORE_FIELDS: 'Disc and track numbers, totals, original date, release group',
 
+  // Needs Review (KAMP-846)
+  REVIEW_CONFIDENCE:
+    'How well the best release fits your files: album and artist names, track titles, track count and lengths',
+  REVIEW_DISMISSED: 'Show the albums you dismissed',
+
   // Queue panel
   QUEUE_CLOSE: 'Close queue',
   QUEUE_ALBUM_VIEW: 'Album Queue',

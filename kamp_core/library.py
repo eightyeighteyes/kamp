@@ -1712,7 +1712,7 @@ class LibraryIndex:
         if db_path.exists():
             db_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self._migrate()
-        self._create_tracks_with_stats_view()
+        self._rebuild_view_on_open()
         # KAMP-841: catch what changed while no hook ran (an older build, a
         # writer that records nothing). A failure must never make the DB
         # unopenable.
@@ -1823,7 +1823,7 @@ class LibraryIndex:
         # tracks_with_stats", roll back, and leave the two-row fork model intact
         # (the version still bumped). track_stats + tracks exist by now (_DDL), so
         # the view builds; it is rebuilt with final columns after _migrate.
-        self._create_tracks_with_stats_view()
+        self._rebuild_view_on_open()
         # KAMP-607: load the genre merge map now — genre_merges was just created
         # by _DDL (CREATE IF NOT EXISTS), so it exists on every DB at this point,
         # BEFORE the version if-ladder below. Any current or future backfill-style
@@ -3766,7 +3766,48 @@ class LibraryIndex:
         Read-only by construction: every writer (UPDATE/INSERT/upsert, the
         ``tracks_fts`` rowid join, the stat/source mirrors) stays on the base
         tables, whose ``id`` the view preserves so FTS rowid joins still resolve.
+
+        Atomic (KAMP-873): every open runs this, in every spawn worker
+        (pipeline, Bandcamp sync, Re-check). As two autocommit statements
+        (``executescript``), concurrent opens interleaved: A dropped, B dropped
+        and created, A's CREATE failed "already exists", and a reader on another
+        connection could find no view between a DROP and its CREATE. A pipeline
+        whose open failed ran with no index and wrote no pending provenance. One
+        BEGIN IMMEDIATE serialises the rebuilds, and WAL readers keep the old
+        view until COMMIT. Never ``executescript`` here: it COMMITs first, which
+        is the race again. Callers must not hold a transaction (BEGIN raises);
+        the open path goes through ``_rebuild_view_on_open``.
         """
+        # The lock comes before the PRAGMA reads so a peer that migrates columns
+        # can't change them between this read and this CREATE (a stale view).
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._create_tracks_with_stats_view_locked()
+            self._conn.commit()
+        except BaseException:
+            # Leave the connection outside a transaction: a leaked one holds
+            # the write lock, and the next BEGIN IMMEDIATE on it raises.
+            self._conn.rollback()
+            raise
+
+    def _rebuild_view_on_open(self) -> None:
+        """Rebuild the view during an open, committing a leaked transaction.
+
+        ``executescript`` used to commit any transaction a migration step left
+        open. With the atomic rebuild that leak would make BEGIN IMMEDIATE raise
+        inside ``__init__`` and leave the user's DB unopenable, so the open
+        keeps the old semantics with a warning (KAMP-873).
+        """
+        if self._conn.in_transaction:
+            logger.warning(
+                "KAMP-873: a migration step left a transaction open; committing"
+                " it before rebuilding tracks_with_stats"
+            )
+            self._conn.commit()
+        self._create_tracks_with_stats_view()
+
+    def _create_tracks_with_stats_view_locked(self) -> None:
+        """DROP and CREATE the view; the caller holds the write transaction."""
         colset = {r[1] for r in self._conn.execute("PRAGMA table_info(tracks)")}
         # Derived name -> (SQL expression over ps/ts, SQL default once the legacy
         # tracks column is dropped in KAMP-539).
@@ -3845,8 +3886,8 @@ class LibraryIndex:
         )
         # Why it's unavailable, for the renderer's "buy to keep listening".
         projected.append(f"CASE WHEN {capped} THEN 1 ELSE 0 END AS is_capped")
-        self._conn.executescript(
-            "DROP VIEW IF EXISTS tracks_with_stats;\n"
+        self._conn.execute("DROP VIEW IF EXISTS tracks_with_stats")
+        self._conn.execute(
             "CREATE VIEW tracks_with_stats AS SELECT "
             + ", ".join(projected)
             + " FROM tracks t"
@@ -3854,9 +3895,8 @@ class LibraryIndex:
             " LEFT JOIN track_sources ps ON ps.id = ("
             "   SELECT s.id FROM track_sources s WHERE s.track_id = t.id"
             "   ORDER BY s.is_available DESC, (s.kind = 'file') DESC, s.id LIMIT 1"
-            ");"
+            ")"
         )
-        self._conn.commit()
 
     def _backup_db(self, label: str) -> bool:
         """Snapshot the live DB (incl. WAL) before a mutating heal; return success.

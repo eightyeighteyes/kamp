@@ -26,12 +26,13 @@ import {
 import type { DetailRow, ReviewCandidate, ReviewItem, ReviewRow } from '../../../shared/reviewView'
 import { CandidateNav } from './CandidateNav'
 import { FieldDiffRow } from './FieldDiffRow'
+import { MusicBrainzWait } from './MusicBrainzWait'
 import { ReasonChip } from './ReasonChip'
 import { ReviewActions } from './ReviewActions'
 import { ReviewArt } from './ReviewArt'
 
-// MusicBrainz is limited or offline. What Kamp already holds stays usable;
-// only releases it would have to ask for have to wait.
+// What Kamp already holds stays usable; only releases it would have to ask
+// for have to wait.
 function LimitedBanner({
   entry,
   onRetry
@@ -40,22 +41,17 @@ function LimitedBanner({
   onRetry: () => void
 }): React.JSX.Element | null {
   const mb = entry.item?.musicbrainz
-  const left = useSecondsLeft(mb?.retry_after ?? 0, entry.receivedAt)
   if (!mb || mb.available) return null
   return (
-    <div className="mb-warning-banner review-banner" role="status" data-review-limited="">
-      <span>
-        Kamp can’t ask MusicBrainz right now. Only what your own files show is listed as a reason.
-      </span>
-      <button
-        className="album-secondary-btn"
-        onClick={onRetry}
-        disabled={left > 0}
-        data-retry-in={left}
-      >
-        {left > 0 ? `Try again in ${left}s` : 'Try again'}
-      </button>
-    </div>
+    <MusicBrainzWait
+      live
+      retryAfter={mb.retry_after}
+      receivedAt={entry.receivedAt}
+      label="Try again"
+      onRetry={onRetry}
+    >
+      Kamp can’t ask MusicBrainz right now. Only what your own files show is listed as a reason.
+    </MusicBrainzWait>
   )
 }
 
@@ -252,7 +248,7 @@ function ItemBody({
         </div>
       )}
       {entry.failed && (
-        <div className="mb-warning-banner review-banner" role="status">
+        <div className="mb-warning-banner mb-warning-banner--action" role="status">
           <span>Kamp couldn’t get an answer. What’s shown may be out of date.</span>
           <button className="album-secondary-btn" onClick={onRetry}>
             Try again

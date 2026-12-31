@@ -238,13 +238,9 @@ const FIELD_ORDER = [
 ]
 
 // The names Re-check has no words for, or uses for something else. The rest
-// (album, album artist) are its words, so the two screens agree.
+// (album, title, label…) are its words, so the two screens agree.
 const REVIEW_FIELD_LABELS: Record<string, string> = {
   release_date: 'Date',
-  label: 'Label',
-  genre: 'Genre',
-  title: 'Title',
-  artist: 'Artist',
   track_number: 'Track number',
   disc_number: 'Disc number',
   [MBID]: 'MusicBrainz IDs'

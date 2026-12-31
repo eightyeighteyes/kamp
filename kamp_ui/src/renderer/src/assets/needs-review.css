@@ -344,17 +344,6 @@
   width: max-content;
 }
 
-.review-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.review-banner button {
-  flex-shrink: 0;
-}
-
 .review-reasons {
   list-style: none;
   margin: 12px 0 0;

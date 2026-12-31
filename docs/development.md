@@ -247,24 +247,47 @@ comparable.
 
 ## Re-checking tags from the command line
 
-`kamp recheck` runs the same local tag repair as the album page's
-**Re-check tags** pill (no MusicBrainz lookup). Without `--apply` it only
-prints what it would change.
+`kamp recheck` re-checks albums already in the library the way the album
+page's **Re-check tags** pill does: the local tag repair, then a MusicBrainz
+lookup (by the files' release MBID when every file has one, else a search),
+and an outcome per album: fixed, fixed and flagged for review, or held for
+review, with the reasons. Without `--apply` it only prints what it would
+change and why. With `--apply` each album is written right after its own
+preview, and a flagged or held album gets a review row (the Review API,
+`/api/v1/reviews`), which can undo the Re-check's tag changes.
 
 ```bash
 kamp recheck --album-artist "Artist" --album "Album"           # preview one album
 kamp recheck --album-artist "Artist" --album "Album" --apply   # write it
-kamp recheck --all                                             # preview the library
+kamp recheck --all                                             # preview the library (slow: looks every album up)
 kamp recheck --all --apply
+kamp recheck --all --local-only                                # the quick local repair only
+kamp recheck --all --local-only --apply
 ```
 
-`--apply` hands the writes to the running daemon, so its library watcher
-rescans once. With no daemon it writes in process and scans itself. Every
-apply writes the old values to `recheck-journal/recheck-<time>.json` in the
-state directory, so a change can be put back by hand. Bandcamp purchases,
-albums with a tag edit still pending, and folders that look like more than
-one album are left alone. Exit codes: 0 done, 1 something failed or changed
-since the preview, 2 album not found.
+MusicBrainz allows one request a second, and a searched album takes about
+17, so `--all` prints an estimate before it starts and can take hours on a
+large library, even without `--apply`. `--local-only` is the old fast
+repair: no lookup, no outcome, no review rows, and it previews the whole
+library before applying anything.
+
+With the daemon running, every album goes through it: the daemon's own
+MusicBrainz broker sends the lookup at a lower priority than the app's, so
+Re-check previews in the app stay quick during a long run, and its library
+watcher rescans once per apply. With no daemon the lookup runs in a
+subprocess and the CLI scans once at the end. If MusicBrainz can't be
+reached the run stops (exit 1) before writing that album. Re-check may
+change a field you edited yourself; the preview marks those changes
+"(you edited this)". Unlike an import, Re-check writes no MusicBrainz
+original date, release-group id, track or disc totals or compilation flag,
+so everything it takes from MusicBrainz can be undone.
+
+Every apply writes the old values to `recheck-journal/recheck-<time>.json`
+in the state directory, so a change can be put back by hand. Bandcamp
+purchases, albums with a tag edit still pending, and folders that look like
+more than one album are left alone. Exit codes: 0 done, 1 something failed,
+changed since the preview or MusicBrainz could not be reached, 2 album not
+found.
 
 ## Tests and linting
 

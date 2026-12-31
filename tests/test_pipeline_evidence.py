@@ -522,3 +522,44 @@ def test_a_flagged_album_s_caa_art_is_recorded(
     assert config.paths.library is not None
     for p in config.paths.library.rglob("*.mp3"):
         assert any(k.startswith("APIC") for k in id3.ID3(str(p)))
+
+
+# ---------------------------------------------------------------- candidates
+
+
+def test_a_held_review_keeps_its_ranked_release_for_the_review_api(
+    config: Config, make_audio: Callable[[Path], Path], tmp_path: Path
+) -> None:
+    # KAMP-845: the review carries the candidates (evidence version 2), so
+    # accepting or picking the stored release costs no MusicBrainz request.
+    from kamp_core import curation_proposal as cp
+    from kamp_core import curation_review as cr
+    from kamp_core.library import LibraryScanner
+
+    db = tmp_path / "lib.db"
+    LibraryIndex(db).close()
+    item = _ogg_album(config, make_audio)
+    with stub_resolve(release=_release(length=FIXTURE_S + 40)):
+        run(item, config, index_path=db)
+    idx = LibraryIndex(db)
+    try:
+        assert config.paths.library is not None
+        LibraryScanner(idx).scan(config.paths.library)
+        reviews = idx.list_reviews()
+        assert len(reviews) == 1
+        review = reviews[0]
+        assert review.outcome == "hold"
+        assert review.evidence_version == cr.EVIDENCE_VERSION == 2
+        stored = cp.stored_candidates(review.evidence)
+        assert [c.mbid for c, _ in stored] == ["rel-clean"]
+        summary, values = stored[0]
+        assert values is not None and values.mbid == "rel-clean"
+        assert (summary.title, summary.track_count) == ("Clean Album", 5)
+        assert summary.score is not None
+        # Nothing was written by the hold, so the stored release proposes
+        # its recording ids.
+        p = cp.propose(review.id, values, idx.review_member_tracks(review.id))
+        assert not p.empty
+        assert all("mb_recording_id" in w for w in p.writes.values())
+    finally:
+        idx.close()

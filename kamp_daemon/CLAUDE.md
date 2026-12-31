@@ -190,6 +190,11 @@ Variables captured at daemon startup (e.g. `lib_path`, `lib_watcher`) are NOT au
 - **Head-of-line blocking is accepted.** One failing call holds the executor for up to its budget, and the picker waits behind it. Cutting `inner_retries` in production is the follow-up lever.
 - **Tier 2 is ranked** (one candidate, margin None, `source="album_search"`), and since KAMP-862 the pipeline calls `tagger.rank_by_mbid` for an all-tagged album.
 
+## A click asks MusicBrainz once — KAMP-845
+- **`tagger.fetch_release_raw_once` is one transport call.** `_mb_call` would make four attempts (seven seconds of back-off) for one click; the harness's retry-loop mutant shows four requests on R8. musicbrainzngs still retries a 5xx inside the call (`inner_retries`, 8 in production): with the knob off the click got its 503 at the 20 s deadline and the abandoned broker call had sent five requests by then, still going. A per-call budget on the broker is the follow-up.
+- **`recheck_worker.call_in_subprocess` is the one spawn-and-wait loop** (Re-check and the review writes). Pass `spawn=_spawn_worker` from the caller's own module, so each module's tests can monkeypatch theirs.
+- **`ReleaseChoice.top_raws`** carries the top three ranked bodies; the pipeline stores them as the review's candidates (evidence version 2), so a pick of a stored one costs no request.
+
 ## The pipeline decides by evidence — KAMP-862
 `pipeline_impl._tag_by_evidence` snapshots every non-Bandcamp import once (the evidence reader's tags, the lookup's hints, the scanner's DB-form read), repairs locally, resolves, and lets `album_evidence.decide` choose. `_write_decision` writes exactly the decided values; `_pending_review` leaves a flagged or held album's review for the scan.
 - **A lookup failure is a hold, never a quarantine.** `_lookup_outcome` is the one mapping from what `resolve` raised (and the log level): `NoReleaseFoundError` none/INFO, `LookupUnavailableError` and a broker `RuntimeError` failed/WARNING, a broker `ValueError` failed/ERROR with its traceback, `LookupRefusedError` refused/WARNING, any other `TaggingError` failed/ERROR. Only test-notify's injected tagging error still quarantines and notifies; it is raised before the snapshot, outside that `try`. `musicbrainzngs.UsageError` is none of these and propagates, as before.

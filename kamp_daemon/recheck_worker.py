@@ -15,7 +15,7 @@ import logging
 import logging.handlers
 import queue
 import time
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from kamp_core.recheck import RecheckUnit
 
@@ -74,9 +74,32 @@ def run_recheck_in_subprocess(
     Blocks until the child returns; call it off the event loop. Raises
     ``RuntimeError`` when the child fails, times out or returns nothing.
     """
-    proc, _stage_q, log_q, result_q = _spawn_worker(
-        _recheck_worker, (op, unit, token, list(locked))
+    payload: dict[str, Any] = call_in_subprocess(
+        _recheck_worker,
+        (op, unit, token, list(locked)),
+        timeout=timeout,
+        label="Re-check",
+        spawn=_spawn_worker,
     )
+    return payload
+
+
+def call_in_subprocess(
+    target: Any,
+    args: tuple[Any, ...],
+    *,
+    timeout: float,
+    label: str,
+    spawn: Callable[..., tuple[Any, Any, Any, Any]],
+) -> Any:
+    """Run *target* in a spawn child and return its ``("ok", value)`` value.
+
+    Shared by Re-check and the Review API's writes (KAMP-845). *spawn* is
+    the caller's module-level ``_spawn_worker``, passed in so each module's
+    tests can replace their own. Raises ``RuntimeError`` (worded with
+    *label*) when the child fails, times out or returns nothing.
+    """
+    proc, _stage_q, log_q, result_q = spawn(target, args)
     deadline = time.monotonic() + timeout
     outcome: tuple[str, Any] | None = None
     # Drain the log queue while waiting: a full pipe would block the child's
@@ -91,7 +114,7 @@ def run_recheck_in_subprocess(
         if time.monotonic() > deadline:
             proc.terminate()
             proc.join()
-            raise RuntimeError(f"Re-check timed out after {timeout:.0f} s")
+            raise RuntimeError(f"{label} timed out after {timeout:.0f} s")
     if outcome is None:
         try:
             outcome = result_q.get(timeout=1.0)
@@ -100,9 +123,8 @@ def run_recheck_in_subprocess(
     proc.join()
     _replay_log_queue(log_q)
     if outcome is None:
-        raise RuntimeError("Re-check subprocess exited without a result")
+        raise RuntimeError(f"{label} subprocess exited without a result")
     status, value = outcome
     if status != "ok":
-        raise RuntimeError(f"Re-check failed: {value}")
-    payload: dict[str, Any] = value
-    return payload
+        raise RuntimeError(f"{label} failed: {value}")
+    return value

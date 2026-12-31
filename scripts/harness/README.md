@@ -306,6 +306,28 @@ probabilistic, so `OPTIONAL` lists checks that are reported but not judged
 on the trees that have it. `tests/test_harness_example_873.py` pins the
 mutants and the pure checks.
 
+### 8. KAMP-845 the Review API (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp845_review_api --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp845_review_api --controls
+```
+
+Example 6's daemon, stand-in and cache (`KAMP_HARNESS_MB_INNER_RETRIES=1`),
+with its own seven albums (five held with every length 40 s off, one not in
+the catalogue, one flagged for a year conflict), then `/api/v1/reviews` over
+HTTP only: R1 list and badge, R2 an item's diff and candidates, R3 accept
+(MBIDs on disk, the DB current at the response, at most one scan), R4 undo,
+R5 a partial failure (one file read-only) and a retry that writes only it
+(mtimes), R6 a tag edited between GET and accept (409, then the new token),
+R7 a deleted file (dropped, `tracks_missing`), R8 a pick of an MBID the
+cache forces to 503 (one request, `retry_after`, nothing sent in the
+cooldown), R9 `library.changed` on dismiss and restore, R10 a `user` artist
+that survives accept. `--controls`: no cooldown, the `_mb_call` retry loop
+and production's eight inner tries fail R8; resolve-on-partial fails R5;
+overwriting user fields fails R10; no token check fails R6.
+`tests/test_harness_example_845.py` pins the mutants and the fixtures.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control

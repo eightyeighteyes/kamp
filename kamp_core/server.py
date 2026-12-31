@@ -61,6 +61,7 @@ from kamp_core.discovery_api import (
 )
 from kamp_core.playability import first_playable, playable_now
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
+from kamp_core.review_api import register_review_routes
 from kamp_core.wishlist_api import register_wishlist_routes, wishlist_art_response
 from kamp_core.wishlist_identity import parse_wishlist_uri
 from kamp_core.proxy_hosts import (
@@ -1471,6 +1472,10 @@ def create_app(
     mb_search_fn: Callable[[str, str], list[Any]] | None = None,
     mb_release_fn: Callable[[str], Any] | None = None,
     genre_fetch_fn: Callable[[str, str], list[str]] | None = None,
+    # KAMP-845: mbid -> (ReleaseValues, country), one MusicBrainz request
+    # (kamp_daemon.review_worker.fetch_release). None: the Review API
+    # proposes stored releases only.
+    review_fetch_release: Callable[[str], Any] | None = None,
 ) -> FastAPI:
     """Return a configured FastAPI application.
 
@@ -1807,6 +1812,11 @@ def create_app(
     # JSON. None means the daemon's spawn worker (imported lazily: kamp_core
     # must not import kamp_daemon at module level). Tests set an inline one.
     app.state.recheck_runner = None
+    # KAMP-845: the Review API's write phases, (plan) -> results. None means
+    # the daemon's spawn workers (kamp_daemon.review_worker, imported lazily
+    # for the same reason as recheck_runner). Tests set inline ones.
+    app.state.review_accept_writer = None
+    app.state.review_undo_writer = None
 
     # Pending debuff timer for last_played writes on skip endpoints (next/prev/skip-to).
     # Stored as a mutable cell so endpoint closures can replace it without nonlocal.
@@ -5723,6 +5733,42 @@ def create_app(
         tracks=wishlist_tracks,
         materialize=wishlist_materialize,
         remove=wishlist_remove,
+    )
+
+    # KAMP-845: the Review API, keyed by review id only. The writers and the
+    # watcher suppression are read from app.state at call time, because the
+    # daemon wires before_tags_rewrite after create_app returns.
+    def _review_accept_writer(plan: Any) -> Any:
+        writer = app.state.review_accept_writer
+        if writer is None:
+            from kamp_daemon.review_worker import write_accept_in_subprocess
+
+            writer = write_accept_in_subprocess
+        return writer(plan)
+
+    def _review_undo_writer(plan: Any) -> Any:
+        writer = app.state.review_undo_writer
+        if writer is None:
+            from kamp_daemon.review_worker import write_undo_in_subprocess
+
+            writer = write_undo_in_subprocess
+        return writer(plan)
+
+    def _review_before_write(paths: list[str]) -> None:
+        before = getattr(app.state, "before_tags_rewrite", None)
+        if before is not None:
+            try:
+                before([Path(p) for p in paths])
+            except Exception:
+                logger.exception("before_tags_rewrite callback raised")
+
+    register_review_routes(
+        app,
+        index=index,
+        fetch_release=review_fetch_release,
+        write_accept=_review_accept_writer,
+        write_undo=_review_undo_writer,
+        before_write=_review_before_write,
     )
 
     return app

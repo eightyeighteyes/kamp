@@ -1021,13 +1021,17 @@ class ReleaseChoice:
     searches), ``"album_search"`` (tier 2, always one candidate, margin
     None) or ``"mbid"`` (:func:`rank_by_mbid`). A single-candidate path has
     no runner-up to compare, so a consumer may want to treat it apart.
-    *best_raw* is the winner's hydrated release dict.
+    *best_raw* is the winner's hydrated release dict. *top_raws* are the
+    ranked candidates' dicts, best first, at most :data:`_TOP_RAWS`: the
+    review keeps them (KAMP-845) so "pick another release" needs no
+    MusicBrainz request for them.
     """
 
     release: ReleaseInfo
     ranking: ReleaseRanking | None = None
     source: str = ""
     best_raw: dict[str, Any] | None = None
+    top_raws: tuple[dict[str, Any], ...] = ()
 
 
 def _as_observed(track: tuple[str, str, str] | ObservedTrack) -> ObservedTrack:
@@ -1173,7 +1177,13 @@ def _ranked_choice(
         "" if source == "recordings" else f" via={source}",
     )
     winner = next(r for r in raws if r.get("id") == best.mbid)
-    return ReleaseChoice(_parse_release(winner), ranking, source, winner)
+    by_id = {str(r.get("id", "")): r for r in raws}
+    top = tuple(by_id[c.mbid] for c in ranking.ranked[:_TOP_RAWS] if c.mbid in by_id)
+    return ReleaseChoice(_parse_release(winner), ranking, source, winner, top)
+
+
+#: Ranked candidates a choice carries for the review (KAMP-845).
+_TOP_RAWS = 3
 
 
 def lookup_release_from_tracks(
@@ -1281,6 +1291,40 @@ def lookup_release_by_mbid(mbid: str) -> ReleaseInfo:
         includes=_RELEASE_INCLUDES,
     )
     return _parse_release(detail["release"])
+
+
+def fetch_release_raw_once(mbid: str) -> dict[str, Any]:
+    """One release lookup with ONE transport call: no ``_mb_call`` retries.
+
+    For a click (the Review API's "pick another release", KAMP-845). The
+    KAMP-808 rule: a user click must not retry into an outage or a rate
+    limit, because each retry escalates or resets the shared state the
+    background work earned. A 404 raises ReleaseNotFoundError, a 400/401
+    LookupRefusedError, anything else LookupUnavailableError (the caller
+    starts its cooldown). Returns the raw release dict.
+
+    Residual: musicbrainzngs still retries a 5xx inside the one call
+    (``BrokerConfig.inner_retries``, 8 in production), and the broker has
+    no per-call budget, so the caller bounds the wait with its own
+    deadline (``review_api.FETCH_DEADLINE_S``).
+    """
+    try:
+        detail = _transport(
+            musicbrainzngs.get_release_by_id, (mbid,), {"includes": _RELEASE_INCLUDES}
+        )
+    except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
+        code = getattr(getattr(exc, "cause", None), "code", None)
+        if code == 404:
+            raise ReleaseNotFoundError(f"MusicBrainz has no release {mbid}") from exc
+        if code in _NOT_RETRIED:
+            raise LookupRefusedError(
+                f"MusicBrainz refused the request (HTTP {code}): {exc}"
+            ) from exc
+        raise LookupUnavailableError(
+            f"MusicBrainz request failed (one attempt): {exc}"
+        ) from exc
+    raw: dict[str, Any] = detail["release"]
+    return raw
 
 
 #: HTTP statuses _mb_call does not retry besides 404: a bad request and an

@@ -79,6 +79,40 @@ def write_files(path: Path, writes: Mapping[str, Any]) -> None:
             _write_one(path, field, value)
 
 
+def guarded_write(
+    path: Path, mtime: float | None, writes: Mapping[str, Any]
+) -> tuple[str | None, Any]:
+    """Write *writes* to one file behind the write-phase guards.
+
+    Returns (failure code or None, the file re-read after a write that may
+    have landed). Shared by undo and accept (KAMP-845), so both refuse the
+    same files for the same reasons: gone, changed since the scan (the
+    DB's mtime), a 0-byte placeholder, or a damaged header.
+    """
+    if not path.is_file():
+        return cr.FILE_MISSING, None
+    # The plan was checked against the DB's mtime, but the file may have
+    # changed since (review F9). Never write a file the DB hasn't read.
+    if _get_mtime(path) != mtime:
+        return cr.FILE_CHANGED, None
+    # A 0-byte file is a sync placeholder: the lenient MP3 writers would put
+    # a tag block into it. Refuse before anything opens it.
+    if path.stat().st_size == 0:
+        return cr.WRITE_REFUSED, None
+    try:
+        write_files(path, writes)
+    except FileNotFoundError:
+        return cr.FILE_MISSING, None
+    except TagWriteRefused:
+        return cr.WRITE_REFUSED, None
+    except (OSError, MutagenError, ValueError):
+        logger.warning("writing %s failed", path, exc_info=True)
+        # A write may have landed before the error: read the file back so
+        # the DB says what is on disk.
+        return cr.WRITE_FAILED, read_indexable_track(path)
+    return None, read_indexable_track(path)
+
+
 def _failed(
     plan: cr.UndoTrackPlan, code: str, reread: Any = None
 ) -> cr.UndoTrackResult:
@@ -98,30 +132,11 @@ def _failed(
 def undo_track(plan: cr.UndoTrackPlan) -> cr.UndoTrackResult:
     """Restore one track's planned fields; never raises for a file problem."""
     path = Path(plan.path)
+    reread = None
     if plan.writes:
-        if not path.is_file():
-            return _failed(plan, cr.FILE_MISSING)
-        # The write-phase guard (review F9): the plan was checked against the
-        # DB's mtime, but the file may have changed since. Never write a file
-        # the DB hasn't read.
-        if _get_mtime(path) != plan.mtime:
-            return _failed(plan, cr.FILE_CHANGED)
-        # A 0-byte file is a sync placeholder: the lenient MP3 writers would
-        # put a tag block into it. Refuse before anything opens it.
-        if path.stat().st_size == 0:
-            return _failed(plan, cr.WRITE_REFUSED)
-        try:
-            write_files(path, plan.writes)
-        except FileNotFoundError:
-            return _failed(plan, cr.FILE_MISSING)
-        except TagWriteRefused:
-            return _failed(plan, cr.WRITE_REFUSED)
-        except (OSError, MutagenError, ValueError):
-            logger.warning("undo: writing %s failed", path, exc_info=True)
-            # A write may have landed before the error: read the file back
-            # so the DB says what is on disk.
-            return _failed(plan, cr.WRITE_FAILED, read_indexable_track(path))
-    reread = read_indexable_track(path) if plan.writes else None
+        code, reread = guarded_write(path, plan.mtime, plan.writes)
+        if code is not None:
+            return _failed(plan, code, reread)
     if plan.refused:
         code = next(iter(plan.refused.values()))
         return cr.UndoTrackResult(
@@ -166,4 +181,65 @@ def write_undo(plan: cr.UndoPlan) -> list[cr.UndoTrackResult]:
         for tid, code in sorted(plan.missing.items())
     ]
     results.extend(undo_track(t) for t in plan.tracks)
+    return results
+
+
+def _landed(reread: Any, writes: Mapping[str, Any]) -> tuple[str, ...]:
+    """The fields of *writes* the re-read file holds exactly."""
+    if reread is None:
+        return ()
+    return tuple(f for f, v in writes.items() if getattr(reread, f, None) == v)
+
+
+def accept_track(plan: cr.ApplyTrackPlan) -> cr.AcceptTrackResult:
+    """Write one track's proposal; never raises for a file problem.
+
+    ``written`` comes from reading the file back, never from what was meant
+    (the KAMP-862 rule), so a write that landed only partly records only
+    what landed. A field that does not read back as written fails the
+    track: the item must not resolve while the file disagrees with it.
+    """
+    path = Path(plan.path)
+    code, reread = guarded_write(path, plan.mtime, plan.writes)
+    written = _landed(reread, plan.writes)
+    if code is None and len(written) < len(plan.writes):
+        code = cr.WRITE_FAILED
+    if code is not None:
+        return cr.AcceptTrackResult(
+            track_id=plan.track_id,
+            path=plan.path,
+            status=cr.ACCEPT_FAILED,
+            code=code,
+            message=cr.ACCEPT_FAILURE_TEXT[code],
+            written=written,
+            failed=tuple(f for f in plan.writes if f not in written),
+            reread=reread,
+        )
+    return cr.AcceptTrackResult(
+        track_id=plan.track_id,
+        path=plan.path,
+        status=cr.ACCEPT_WRITTEN,
+        written=written,
+        reread=reread,
+    )
+
+
+def write_accept(plan: cr.ApplyPlan) -> list[cr.AcceptTrackResult]:
+    """Phase two of accept (KAMP-845): every track's result, failures included.
+
+    Its own function, not ``write_undo`` with another plan: undo's results
+    speak undo (``restored``, ``already``, conflicts, ``cannot_clear_number``),
+    and accept's must say what was written and what failed.
+    """
+    results = [
+        cr.AcceptTrackResult(
+            track_id=tid,
+            path="",
+            status=cr.ACCEPT_FAILED,
+            code=code,
+            message=cr.ACCEPT_FAILURE_TEXT[code],
+        )
+        for tid, code in sorted(plan.missing.items())
+    ]
+    results.extend(accept_track(t) for t in plan.tracks if t.writes)
     return results

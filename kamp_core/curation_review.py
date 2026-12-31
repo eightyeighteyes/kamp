@@ -60,7 +60,11 @@ SUPERSEDED = "superseded"
 RESOLUTIONS: tuple[str, ...] = (ACCEPTED, UNDONE, SUPERSEDED)
 
 #: Bumped when the shape of ``evidence_json`` changes, so a reader can tell.
-EVIDENCE_VERSION = 1
+#: 2 (KAMP-845): ``evidence["candidates"]``, the import's top three ranked
+#: releases (a summary and each one's ``ReleaseValues`` JSON). A version 1
+#: row has no such key, and readers fall back to the best release in
+#: ``evidence["album"]["match"]``; nothing needs migrating.
+EVIDENCE_VERSION = 2
 
 
 def parse_status(raw: str | None) -> str:
@@ -144,6 +148,21 @@ TAGS_CHANGED = "tags_changed"
 NOTHING_TO_UNDO = "nothing_to_undo"
 UNDO_IN_PROGRESS = "undo_in_progress"
 REVIEW_SUPERSEDED = "review_superseded"
+# KAMP-845's, for the Review API.
+#: The proposal the client was shown is not the one the album now gets.
+PROPOSAL_CHANGED = "proposal_changed"
+#: A hold with no release to propose: nothing to accept.
+NO_PROPOSAL = "no_proposal"
+#: The chosen release is not stored, and MusicBrainz is cooling down or
+#: could not be reached; nothing was sent during a cooldown (KAMP-808).
+MUSICBRAINZ_UNAVAILABLE = "musicbrainz_unavailable"
+#: MusicBrainz has no release with that MBID.
+RELEASE_NOT_FOUND = "release_not_found"
+#: The album left the review: a track is gone or the album grew.
+REVIEW_DROPPED = "review_dropped"
+#: An accept of this album holds the write claim (undo's own words would
+#: say "undo", which is not what is running).
+ACCEPT_IN_PROGRESS = "accept_in_progress"
 
 #: Every refusal code, stable on the wire (KAMP-845 shows the words).
 REFUSALS: tuple[str, ...] = (
@@ -155,6 +174,12 @@ REFUSALS: tuple[str, ...] = (
     NOTHING_TO_UNDO,
     UNDO_IN_PROGRESS,
     REVIEW_SUPERSEDED,
+    PROPOSAL_CHANGED,
+    NO_PROPOSAL,
+    MUSICBRAINZ_UNAVAILABLE,
+    RELEASE_NOT_FOUND,
+    REVIEW_DROPPED,
+    ACCEPT_IN_PROGRESS,
 )
 
 REFUSAL_TEXT: Mapping[str, str] = {
@@ -166,7 +191,91 @@ REFUSAL_TEXT: Mapping[str, str] = {
     NOTHING_TO_UNDO: "There is nothing left to undo.",
     UNDO_IN_PROGRESS: "An undo of this album is already running.",
     REVIEW_SUPERSEDED: "A newer review of this album replaced this one.",
+    PROPOSAL_CHANGED: "The proposed changes are different now. Check them again.",
+    NO_PROPOSAL: "Kamp has no release to propose for this album.",
+    MUSICBRAINZ_UNAVAILABLE: "MusicBrainz is not available right now. Try again later.",
+    RELEASE_NOT_FOUND: "MusicBrainz has no release with that ID.",
+    REVIEW_DROPPED: "This album is no longer under review.",
+    ACCEPT_IN_PROGRESS: "Kamp is already writing this album's changes.",
 }
+
+# ---------------------------------------------------------------- the list
+
+#: The order the Review list groups reasons in, most severe first: the
+#: hold reasons, then the flags. A review's primary reason is its first
+#: reason in this order. ``low_confidence_match`` holds or flags; it sits
+#: with the holds because a reader should look at it before a year flag.
+REASON_SEVERITY: tuple[str, ...] = (
+    "unknown_tracks_present",
+    "no_match_found",
+    "lookup_failed",
+    "lookup_refused",
+    "incomplete_tracklist",
+    "low_confidence_match",
+    "no_track_numbers",
+    "several_close_matches",
+    "album_search_only",
+    "year_conflict",
+    "missing_artist_or_album",
+    "user_edit_kept",
+)
+
+#: Reasons found from the files alone. When MusicBrainz is unavailable the
+#: API shows only these: a MusicBrainz-sourced reason can't be re-checked.
+LOCAL_REASONS: frozenset[str] = frozenset(
+    {
+        "unknown_tracks_present",
+        "no_track_numbers",
+        "year_conflict",
+        "missing_artist_or_album",
+        "user_edit_kept",
+    }
+)
+
+
+def severity(code: str) -> int:
+    """A reason's place in REASON_SEVERITY; an unknown code sorts last."""
+    try:
+        return REASON_SEVERITY.index(code)
+    except ValueError:
+        return len(REASON_SEVERITY)
+
+
+def primary_reason(reasons: Iterable[str]) -> str:
+    """The most severe of *reasons*, or "" when there are none."""
+    ordered = sorted(reasons, key=severity)
+    return ordered[0] if ordered else ""
+
+
+# ---------------------------------------------------------------- the write claim
+
+#: Who holds a review's write claim (``undo_claimed_at``, KAMP-841). Undo
+#: and accept share one claim, so they can't write the same album at once;
+#: the kind says which one a refusal should name.
+CLAIM_UNDO = "undo"
+CLAIM_ACCEPT = "accept"
+
+
+class ReleaseUnavailable(Exception):
+    """MusicBrainz could not answer a release fetch (KAMP-845).
+
+    Raised by the daemon's fetch for the Review API, so ``kamp_core``
+    never imports the tagger. *retry_after* is the server's Retry-After in
+    seconds when one was visible (an in-process 429/503), else None.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class ReleaseNotFound(Exception):
+    """MusicBrainz has no release with that MBID (a 404, or a 400/401)."""
+
+
+def claim_refusal(kind: str | None) -> ProposalCheck:
+    """The refusal for a claim another writer holds (undo unless said)."""
+    return refuse(ACCEPT_IN_PROGRESS if kind == CLAIM_ACCEPT else UNDO_IN_PROGRESS)
 
 
 @dataclass(frozen=True)
@@ -307,6 +416,79 @@ def undo_complete(results: Iterable[UndoTrackResult]) -> bool:
     return bool(seen) and all(r.status in (UNDO_RESTORED, UNDO_ALREADY) for r in seen)
 
 
+# ---------------------------------------------------------------- accept (KAMP-845)
+
+ACCEPT_WRITTEN = "written"
+ACCEPT_FAILED = "failed"
+
+#: Why one track's accept failed: the file-level subset of undo's codes.
+#: ``cannot_clear_number`` is undo's alone, because a proposal never clears
+#: a value (``track_values`` drops empty ones), so accept can't produce it.
+ACCEPT_FAILURES: tuple[str, ...] = (
+    FILE_MISSING,
+    FILE_CHANGED,
+    NO_FILE,
+    TRACK_MISSING,
+    WRITE_REFUSED,
+    WRITE_FAILED,
+)
+
+#: The same words as undo's for the same file problem.
+ACCEPT_FAILURE_TEXT: Mapping[str, str] = {
+    code: UNDO_FAILURE_TEXT[code] for code in ACCEPT_FAILURES
+}
+
+
+@dataclass(frozen=True)
+class ApplyTrackPlan:
+    """What accept will write to one file (picklable, for a spawn child)."""
+
+    track_id: int
+    path: str
+    #: The file's mtime as the scanner last saw it (the write-phase guard).
+    mtime: float | None
+    #: field -> the proposed value.
+    writes: Mapping[str, Any] = field(default_factory=dict)
+    #: field -> the value before the write, and its source, for undo.
+    previous: Mapping[str, Any] = field(default_factory=dict)
+    previous_source: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ApplyPlan:
+    """``plan_apply``'s result: everything the write phase needs."""
+
+    review_id: int
+    release_mbid: str
+    tracks: tuple[ApplyTrackPlan, ...]
+    #: Tracks that can't be written at all, with the code.
+    missing: Mapping[int, str] = field(default_factory=dict)
+
+    @property
+    def paths(self) -> list[str]:
+        return [t.path for t in self.tracks if t.writes]
+
+
+@dataclass(frozen=True)
+class AcceptTrackResult:
+    """What accept did to one track."""
+
+    track_id: int
+    path: str
+    status: str
+    code: str | None = None
+    message: str = ""
+    written: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    #: The file re-read after the write (a ``library.Track``), or None.
+    reread: Any = None
+
+
+def accept_complete(results: Iterable[AcceptTrackResult]) -> bool:
+    """True only when no track failed. Never resolved on partial success."""
+    return all(r.status == ACCEPT_WRITTEN for r in results)
+
+
 # ---------------------------------------------------------------- the row
 
 
@@ -332,6 +514,8 @@ class Review:
     last_undo: Any
     created_at: float
     updated_at: float
+    #: The last accept's per-track results (KAMP-845), or None.
+    last_apply: Any = None
 
     @property
     def decision(self) -> Mapping[str, Any]:

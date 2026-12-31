@@ -18,7 +18,8 @@ with no daemon running, so the two cannot drift:
    scan could read stale values).
 6. **Review** a flagged or held album, even with nothing written (review
    F1): previous values are the child's pre-write reads (the scanner's DB
-   form), new values its re-reads, over ``UNDOABLE_FIELDS`` only.
+   form), new values its re-reads, over ``UNDOABLE_FIELDS`` only. What
+   became of it goes in the result's ``review`` (KAMP-884).
 7. **Release** the claims.
 
 Never imports ``kamp_daemon`` or musicbrainzngs: the caller injects the
@@ -40,6 +41,12 @@ if TYPE_CHECKING:  # pragma: no cover - types only
     from .library import LibraryIndex
 
 logger = logging.getLogger(__name__)
+
+#: The result's ``review`` when the outcome asked for one: the album is in
+#: Needs Review, its dismissed review was left alone, or the save failed.
+REVIEW_OPEN = "open"
+REVIEW_DISMISSED = "dismissed"
+REVIEW_NOT_SAVED = "not_saved"
 
 #: ``run_apply(unit, token, locked, lookup)`` -> the worker's apply output.
 RunApply = Callable[[RecheckUnit, str, list[str], "RecheckLookup | None"], Any]
@@ -72,6 +79,22 @@ def review_changes(
                     {"track_id": tid, "field": name, "previous": old, "new": new}
                 )
     return out
+
+
+def stays_dismissed(
+    index: "LibraryIndex", unit: RecheckUnit, plan: Mapping[str, Any]
+) -> bool:
+    """Whether applying *plan* would leave the album out of Needs Review
+    because its owner dismissed it (KAMP-847) and nothing here changes a tag
+    that would bring it back.
+
+    The preview says so; the outcome alone would promise a review.
+    """
+    if not plan.get("creates_review"):
+        return False
+    if any(name in cr.REVIEW_HASH_FIELDS for _, name, _ in recheck_plan_sources(plan)):
+        return False
+    return index.stays_dismissed(t for t in unit.track_ids if t is not None)
 
 
 def apply_recheck(
@@ -119,7 +142,7 @@ def apply_recheck(
             index.upsert_many(rereads)
         review = out.get("review")
         if review is not None:
-            _save_review(index, unit, review, out)
+            result["review"] = _save_review(index, unit, review, out)
         return result
     finally:
         if left:
@@ -132,28 +155,33 @@ def apply_recheck(
 
 def _save_review(
     index: "LibraryIndex", unit: RecheckUnit, review: Mapping[str, Any], out: Any
-) -> None:
+) -> str:
+    """Store the review; what became of it, for the result's ``review``."""
     members = [t for t in unit.track_ids if t is not None]
     if not members:
         logger.warning("Re-check of %s: no indexed track to review", unit.root)
-        return
+        return REVIEW_NOT_SAVED
     try:
         rid = index.save_recheck_review(
             members,
             review,
             review_changes(unit, out["baselines"], out["rereads"]),
         )
+        saved = index.get_review(rid)
     except Exception:
         # The write landed and is recorded; a lost review only means the
         # album is not flagged. Never fail the apply over it.
         logger.warning("Recording Re-check's review failed", exc_info=True)
-        return
+        return REVIEW_NOT_SAVED
+    dismissed = saved is not None and saved.status == cr.DISMISSED
     logger.info(
-        "Re-check of %s: review %d (%s)",
+        "Re-check of %s: review %d (%s%s)",
         unit.root,
         rid,
         review["decision"]["outcome"],
+        ", stays dismissed" if dismissed else "",
     )
+    return REVIEW_DISMISSED if dismissed else REVIEW_OPEN
 
 
 def _leave(

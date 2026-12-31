@@ -2718,6 +2718,17 @@ def create_app(
             return
         mark_user_edits(data, {rel: sources.get(tid, {}) for rel, tid in ids.items()})
 
+    def _recheck_mark_dismissed(unit: Any, data: dict[str, Any]) -> None:
+        """KAMP-884: ``creates_review`` is the outcome's; a dismissed album
+        whose tags stay the same gets no review, so the preview says so."""
+        from kamp_core.recheck_apply import stays_dismissed
+
+        try:
+            if stays_dismissed(index, unit, data):
+                data["review_dismissed"] = True
+        except Exception:
+            logger.warning("Reading the album's review failed", exc_info=True)
+
     def _recheck_plan(unit: Any, origin: str) -> tuple[dict[str, Any], Any]:
         from kamp_core.recheck_lookup_types import RecheckLookup
 
@@ -2750,6 +2761,8 @@ def create_app(
         KAMP-863: the outcome (auto-fix, fix and flag, hold) and its reasons,
         the matched release, each change's source (``local`` or
         ``musicbrainz``) and ``user: true`` on a field the user edited.
+        KAMP-884: ``review_dismissed: true`` when an apply would leave the
+        album out of Needs Review because it was dismissed there.
         """
         unit = _recheck_unit(album_artist, album)
         cli = origin == "cli"
@@ -2779,6 +2792,7 @@ def create_app(
             "asked" if lookup is not None and lookup.requested else "not asked",
         )
         _recheck_mark_user(unit, data)
+        _recheck_mark_dismissed(unit, data)
         if data.get("token") and not data.get("skip"):
             app.state.recheck_cache.put(
                 data["token"], unit=unit, lookup=lookup, plan=data, origin=origin
@@ -2809,7 +2823,9 @@ def create_app(
         another release), a Review accept or undo is writing the album, or
         another Re-check of the same album is running. The playing and
         queued-next files are left alone and listed as skipped. A flagged
-        or held album gets a review row (KAMP-863).
+        or held album gets a review row (KAMP-863); the result's ``review``
+        says what became of it: ``open``, ``dismissed`` (it was dismissed
+        and its tags are the same) or ``not_saved`` (KAMP-884).
         """
         from kamp_core.recheck_apply import RecheckBusy, apply_recheck
 

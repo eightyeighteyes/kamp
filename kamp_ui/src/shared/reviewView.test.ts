@@ -287,6 +287,24 @@ test('different values for one field are separate rows, in track order', () => {
   )
 })
 
+test('tracks are listed in album order, whatever order they were indexed in', () => {
+  // Ids follow the scan, which reads files in no particular order.
+  const tracks = [
+    track(1, { track_number: 0, title: 'Loose' }),
+    track(2, { track_number: 3 }),
+    track(3, { track_number: 1, disc_number: 2 }),
+    track(4, { track_number: 2 })
+  ]
+  const changed = tracks.map((t) => proposed(t.id, { title: [`t${t.id}`, `T${t.id}`] }))
+  const expected = ['Disc 1, track 2', 'Disc 1, track 3', 'Disc 2, track 1', '“Loose”']
+  assert.deepEqual(
+    detailRows(withTracks(changed, { tracks })).map((r) => r.scope),
+    expected
+  )
+  const unplaced = changed.map((t) => ({ ...t, placed: false }))
+  assert.deepEqual(unplacedTracks(withTracks(unplaced, { tracks })), expected)
+})
+
 test('on a multi-disc album a track is named with its disc', () => {
   const tracks = [track(1), track(2, { disc_number: 2, track_number: 1 })]
   const rows = detailRows(

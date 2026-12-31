@@ -228,7 +228,8 @@ def _open_items(env: Env) -> list[dict[str, Any]]:
 def test_a_list_row_carries_its_art_track_and_differing_fields(env: Env) -> None:
     rid = env.hold(release(), release(mbid=OTHER, title="Second"))
     (row,) = _open_items(env)
-    assert row["art_track_id"] == env.ids[0]
+    # Any member shows the album's art, and ids don't follow track order.
+    assert row["art_track_id"] in env.ids
     item = env.item(rid)
     fields = {c["field"] for t in item["proposal"]["tracks"] for c in t["changes"]}
     # The MusicBrainz IDs show as one row in the view (KAMP-846), so they

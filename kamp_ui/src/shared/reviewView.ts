@@ -281,6 +281,22 @@ function namer(item: ReviewItem): (id: number) => string {
   return (id) => trackName(byId.get(id), multiDisc)
 }
 
+/**
+ * *entries* in the order the album plays. The API lists tracks by id, and ids
+ * follow the scan, which reads files in no particular order. A track with no
+ * number has no place in that order, so it comes last.
+ */
+function inAlbumOrder<T>(item: ReviewItem, entries: readonly T[], idOf: (entry: T) => number): T[] {
+  const place = (t: ReviewTrack): number =>
+    t.track_number ? (t.disc_number || 1) * 1e6 + t.track_number : Infinity
+  const at = new Map(item.tracks.map((t) => [t.id, place(t)]))
+  const placeOf = (entry: T): number => at.get(idOf(entry)) ?? Infinity
+  return [...entries].sort((a, b) => {
+    const [x, y] = [placeOf(a), placeOf(b)]
+    return x === y ? idOf(a) - idOf(b) : x - y
+  })
+}
+
 type Change = { trackId: number; field: string; from: ReviewValue; to: ReviewValue }
 
 /**
@@ -292,7 +308,7 @@ function groupChanges(item: ReviewItem, changes: readonly Change[]): DetailRow[]
   const total = item.tracks.length
   const name = namer(item)
   const fields = new Map<string, Change[]>()
-  for (const c of changes) {
+  for (const c of inAlbumOrder(item, changes, (x) => x.trackId)) {
     const key = fieldKey(c.field)
     fields.set(key, [...(fields.get(key) ?? []), c])
   }
@@ -397,7 +413,8 @@ export function keptSummary(item: ReviewItem): string[] {
 export function unplacedTracks(item: ReviewItem): string[] {
   if (!item.proposal.release_mbid) return []
   const name = namer(item)
-  return item.proposal.tracks.filter((t) => !t.placed).map((t) => name(t.track_id))
+  const unplaced = item.proposal.tracks.filter((t) => !t.placed)
+  return inAlbumOrder(item, unplaced, (t) => t.track_id).map((t) => name(t.track_id))
 }
 
 // ---------------------------------------------------------------- candidates

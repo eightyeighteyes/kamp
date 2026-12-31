@@ -279,6 +279,29 @@ the daemon can't be made to store an NFD folder, so it is pinned in unit
 tests. `tests/test_harness_example_868.py` pins the mutants and the pure
 checks.
 
+### 7. KAMP-873 concurrent library opens (committed, process and daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp873_concurrent_opens --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp873_concurrent_opens --controls
+```
+
+Part P needs no daemon and is the reusable half for any DB-open or schema
+change: `kamp873_stress_child.py` runs under `harness_env` with the tree
+under test first on `PYTHONPATH`, opens one scratch library from six spawn
+workers for 40 barrier-released rounds, and loops a reader on
+`tracks_with_stats` meanwhile (P1 no open fails, P2 no read fails; a run
+where no two opens overlapped is "not measured"). Part D is example 4's
+daemon and stand-in: three rounds of four new albums dropped at once, two
+overlapping scans after each, then D1 (every track's `mb_release_id` and
+`mb_recording_id` record `mb`), D2 (no `Provenance lookup failed`, `already
+exists` or `no such table` in daemon.log) and D3 (no live traffic).
+`--controls`: origin/main and the autocommit mutant must fail P1 and P2; an
+index-open-fails-once mutant must fail D1 and D2. The daemon race is
+probabilistic, so `OPTIONAL` lists checks that are reported but not judged
+on the trees that have it. `tests/test_harness_example_873.py` pins the
+mutants and the pure checks.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control

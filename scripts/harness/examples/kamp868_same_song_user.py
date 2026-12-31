@@ -333,8 +333,8 @@ def check_u1(
             problems.append(f"{title}: id {ids_before[title]} -> {t['id']}")
     # No "an unedited field is mb" sub-check here: a re-drop leaves an
     # unchanged title's record as the first import left it, so it measured
-    # the first import's provenance, which two overlapping scans can lose
-    # (controls run 2, a pre-existing race). U6a proves an unedited field
+    # the first import's provenance, which the view-rebuild race could lose
+    # (controls run 2, KAMP-873, since fixed). U6a proves an unedited field
     # takes the import's value and source.
     if len(ids_before) != 4:
         problems.append(f"first import had {len(ids_before)} tracks, not 4")
@@ -525,8 +525,9 @@ class TreeRun:
             f"{[s.name for s in staged]} to import",
         )
         # The daemon scans by itself once a pipeline completes (no log line).
-        # Let that scan finish first: a second scan overlapping it lost a
-        # new track's pending provenance in controls run 2 (pre-existing).
+        # Let that scan finish first. Overlapping scans were blamed for a lost
+        # first import in controls run 2, but that was the view-rebuild race
+        # (KAMP-873, fixed); the wait is kept so the run stays comparable.
         time.sleep(4.0)
         daemon.api.post("/api/v1/library/scan")
 

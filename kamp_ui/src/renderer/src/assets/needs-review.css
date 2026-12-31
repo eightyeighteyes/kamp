@@ -80,6 +80,8 @@
   padding: 3px 8px;
   border-radius: 4px;
   cursor: pointer;
+  /* A Shift-click selects rows, not their text. */
+  user-select: none;
   /* Room for the sticky label, or a row scrolled to from below hides under it. */
   scroll-margin: 28px 0 4px;
   /* A large library can flag thousands: draw only what is on screen. */
@@ -178,6 +180,42 @@
   background: var(--accent);
 }
 
+/* The row stays readable: it is what is being written. */
+.review-row--busy > .review-row__art,
+.review-row--busy > .review-row__confidence,
+.review-row--busy .mb-reason-chip,
+.review-row--busy .review-row__name,
+.review-row--busy .review-row__differ {
+  opacity: 0.55;
+}
+
+.review-row__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.review-row__state--failed {
+  color: var(--mb-warning);
+  font-weight: 600;
+}
+
+.review-spinner {
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .review-spinner {
+    animation: spin 0.8s linear infinite;
+  }
+}
+
 /* Detail ------------------------------------------------------------------- */
 
 .review-detail {
@@ -236,6 +274,74 @@
 
 .review-detail__close:hover {
   background: var(--surface-hover);
+}
+
+/* Stays in reach while a long album scrolls underneath. The offset is the
+   pane's own top padding, which would otherwise show rows above the bar. */
+.review-actions {
+  position: sticky;
+  top: -14px;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+  padding: 6px 0;
+  background: var(--surface);
+}
+
+/* Scoped, to win over .album-secondary-btn whatever the import order. */
+.review-actions .review-action {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.review-actions .review-action--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.review-actions .review-action--primary:hover {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  filter: brightness(1.1);
+}
+
+.review-action[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.review-actions__reason {
+  flex-basis: 100%;
+  font-size: 12px;
+}
+
+.review-failed {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+
+.modal-body.review-confirm__body {
+  color: var(--text);
+}
+
+/* The album page's toast sits inside its view; this one is the window's, above
+   the transport, clear of the flash toast in the corner. */
+.review-toast {
+  position: fixed;
+  right: 0;
+  bottom: 56px;
+  z-index: 150;
+}
+
+.review-toast .album-rename-toast {
+  max-width: 420px;
+  width: max-content;
 }
 
 .review-banner {

@@ -4,6 +4,7 @@ import { useSecondsLeft } from '../hooks/useSecondsLeft'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
 import { describeReadOnly } from '../../../shared/mbCompare'
+import type { KeyAction } from '../../../shared/reviewActions'
 import { EMPTY_ENTRY, canPick } from '../../../shared/reviewEntry'
 import type { ReviewEntry } from '../../../shared/reviewEntry'
 import {
@@ -16,6 +17,7 @@ import {
   confidencePercent,
   detailRows,
   differText,
+  failedTracks,
   keptSummary,
   matchingFields,
   reasonDetail,
@@ -25,6 +27,7 @@ import type { DetailRow, ReviewCandidate, ReviewItem, ReviewRow } from '../../..
 import { CandidateNav } from './CandidateNav'
 import { FieldDiffRow } from './FieldDiffRow'
 import { ReasonChip } from './ReasonChip'
+import { ReviewActions } from './ReviewActions'
 import { ReviewArt } from './ReviewArt'
 
 // MusicBrainz is limited or offline. What Kamp already holds stays usable;
@@ -52,6 +55,27 @@ function LimitedBanner({
       >
         {left > 0 ? `Try again in ${left}s` : 'Try again'}
       </button>
+    </div>
+  )
+}
+
+// The last accept's failures (KAMP-847). Not a live region: the toast's own
+// region has said it. Accept is Retry now, and proposes only what is missing.
+function FailedTracks({ item }: { item: ReviewItem }): React.JSX.Element | null {
+  const { total, failed } = failedTracks(item)
+  if (failed.length === 0) return null
+  return (
+    <div className="mb-warning-banner" data-review-failed={failed.length}>
+      <strong>
+        {failed.length} of {total} tracks failed
+      </strong>
+      <ul className="review-failed">
+        {failed.map((t) => (
+          <li key={t.id}>
+            {t.name}: {t.message}
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }
@@ -106,6 +130,7 @@ function Candidates({
   entry: ReviewEntry
   onPick: (mbid: string) => void
 }): React.JSX.Element | null {
+  const tooltip = useTooltip()
   // Ticks, so a release that has to wait unlocks by itself.
   const left = useSecondsLeft(item.musicbrainz.retry_after, entry.receivedAt)
   if (item.candidates.length === 0) return null
@@ -113,7 +138,9 @@ function Candidates({
   return (
     <section className="review-section" aria-label="Possible releases">
       <div className="review-section__head">
-        <h3 className="review-section__title">Compared with</h3>
+        <h3 className="review-section__title" {...tooltip(TOOLTIPS.REVIEW_NEXT_RELEASE)}>
+          Compared with
+        </h3>
         {index >= 0 && (
           <CandidateNav
             index={index}
@@ -213,6 +240,12 @@ function ItemBody({
   return (
     <>
       <LimitedBanner entry={entry} onRetry={onRetry} />
+      {entry.problem && (
+        <div className="mb-warning-banner" data-review-problem="">
+          {entry.problem}
+        </div>
+      )}
+      <FailedTracks item={item} />
       {(message || entry.note) && (
         <div className="mb-warning-banner" role="status">
           {message || entry.note}
@@ -284,10 +317,12 @@ function ItemBody({
 /** The selected album. *row* is the list's, so its name shows before the item loads. */
 export function ReviewDetail({
   row,
-  onClose
+  onClose,
+  onRun
 }: {
   row: ReviewRow | null
   onClose: () => void
+  onRun: (action: KeyAction) => void
 }): React.JSX.Element | null {
   const entry = useStore((s) => (row ? s.reviews.entries[row.id] : undefined)) ?? EMPTY_ENTRY
   const pickReview = useStore((s) => s.pickReview)
@@ -318,6 +353,7 @@ export function ReviewDetail({
           ✕
         </button>
       </header>
+      <ReviewActions id={row.id} entry={entry} onRun={onRun} />
       {item ? (
         <ItemBody
           item={item}

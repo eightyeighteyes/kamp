@@ -32,6 +32,12 @@ export const TOOLTIPS = {
   REVIEW_CONFIDENCE:
     'How well the best release fits your files: album and artist names, track titles, track count and lengths',
   REVIEW_DISMISSED: 'Show the albums you dismissed',
+  REVIEW_ACCEPT: 'Write these changes and file the album (Enter)',
+  REVIEW_EDIT: 'Open the album and edit its tags yourself (E)',
+  REVIEW_SKIP: 'Come back to it later, at the end of the list (S)',
+  REVIEW_DISMISS: 'Take it off the list and leave its files alone (D)',
+  REVIEW_RESTORE: 'Put it back on the list (R)',
+  REVIEW_NEXT_RELEASE: 'Compare with the next release (C)',
 
   // Queue panel
   QUEUE_CLOSE: 'Close queue',

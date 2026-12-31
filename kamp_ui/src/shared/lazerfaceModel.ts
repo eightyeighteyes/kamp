@@ -283,21 +283,198 @@ export function cycleSample(palette: readonly Rgb[], pos: number): Rgb {
   }
 }
 
+// --- cursor pulses -------------------------------------------------------------------------
+
+// A cursor crossing a beam sends a pulse of light outward along it, from where it
+// crossed toward the beam's far end. Pane-height space throughout (x 0..aspect,
+// y 0..1 up), the space the shader measures beams in.
+
+/** Pane heights per second the pulse's head travels outward. */
+export const PULSE_SPEED = 0.9
+/** Seconds a pulse lives; its brightness lands exactly on 0 here. */
+export const PULSE_LIFE_S = 1.8
+/** Seconds over which a new pulse brightens, so it never pops on. */
+export const PULSE_RISE_S = 0.08
+/** Time constant of the pulse's fade (s). */
+export const PULSE_DECAY_S = 0.6
+/** Length of the glow behind the head (pane heights). */
+export const PULSE_TAIL = 0.35
+/** Length of the soft leading edge ahead of the head (pane heights): no hard step. */
+export const PULSE_FRONT = 0.03
+/** A cursor this close to a beam (pane heights, about its halo) and moving hits it. */
+export const PULSE_HIT = 0.012
+/** Pane heights the cursor must move in a frame for a near pass to count. */
+export const PULSE_MIN_MOVE = 0.001
+/** Per-beam cooldown (s), so a cursor lingering on a beam doesn't machine-gun it. */
+export const PULSE_REARM_S = 0.35
+
+export interface Vec2 {
+  x: number
+  y: number
+}
+
+/** The slice of the base's pointer state the tracker reads (FrameInfo.pointer*). */
+export interface PulsePointer {
+  /** FrameInfo.pointerAt: -1..1, DOM y-down, the last real position. */
+  at: Vec2
+  /** FrameInfo.pointerEpoch: bumped on each entry into the pane. */
+  epoch: number
+  /** FrameInfo.pointerActive: the cursor is over the pane, eased 0..1. */
+  active: number
+}
+
+/** The base's pointer position in pane-height space. */
+export function toPane(at: Vec2, aspect: number): Vec2 {
+  return { x: ((at.x + 1) / 2) * aspect, y: (1 - at.y) / 2 }
+}
+
+/**
+ * Where along a beam (origin o, unit direction d) a cursor moving from p0 to p1
+ * crossed it, or null. Swept, not sampled: a sign change of the signed distance
+ * between the two samples is a crossing however fast the flick, which a per-frame
+ * proximity test at 30 fps would miss on a thin beam. A cursor moving within
+ * PULSE_HIT of the beam also counts; a stationary one never does, so a cursor
+ * resting on a beam doesn't keep re-firing it. Crossings behind the origin don't
+ * count (there is no beam there).
+ */
+export function crossingAlong(p0: Vec2, p1: Vec2, o: Vec2, d: Vec2): number | null {
+  const s0 = d.x * (p0.y - o.y) - d.y * (p0.x - o.x)
+  const s1 = d.x * (p1.y - o.y) - d.y * (p1.x - o.x)
+  let x: number
+  let y: number
+  if ((s0 < 0 && s1 > 0) || (s0 > 0 && s1 < 0)) {
+    const k = s0 / (s0 - s1)
+    x = p0.x + (p1.x - p0.x) * k
+    y = p0.y + (p1.y - p0.y) * k
+  } else if (Math.abs(s1) < PULSE_HIT && Math.hypot(p1.x - p0.x, p1.y - p0.y) > PULSE_MIN_MOVE) {
+    x = p1.x
+    y = p1.y
+  } else {
+    return null
+  }
+  const along = (x - o.x) * d.x + (y - o.y) * d.y
+  return along > 0 ? along : null
+}
+
+// The fade's end value, so the envelope lands exactly on 0 at PULSE_LIFE_S.
+const DECAY_END = Math.exp(-PULSE_LIFE_S / PULSE_DECAY_S)
+
+/**
+ * A pulse's brightness (0..1) at `along` on its beam, `age` seconds after a
+ * crossing at `alongStart`. The head sits at alongStart + PULSE_SPEED * age:
+ * nothing ahead of its soft front, a tail fading to 0 behind it that never
+ * reaches back past the crossing (outward only), all scaled by an envelope that
+ * rises over PULSE_RISE_S and decays to exactly 0 at PULSE_LIFE_S. The shader's
+ * pulseGlow() mirrors this line for line.
+ */
+export function pulseIntensity(alongStart: number, age: number, along: number): number {
+  if (!(age > 0) || age >= PULSE_LIFE_S) return 0
+  const head = alongStart + PULSE_SPEED * age
+  const ahead = along - head
+  const front = 1 - smoothstep(ahead / PULSE_FRONT)
+  // The tail grows with the distance travelled, so it never reaches behind the
+  // crossing by more than the soft front.
+  const tailLen = Math.max(PULSE_FRONT, Math.min(PULSE_TAIL, PULSE_SPEED * age))
+  const t = Math.min(1, Math.max(0, 1 - Math.max(0, -ahead) / tailLen))
+  const rise = smoothstep(age / PULSE_RISE_S)
+  const decay = (Math.exp(-age / PULSE_DECAY_S) - DECAY_END) / (1 - DECAY_END)
+  return Math.min(1, Math.max(0, rise * decay * front * t * t))
+}
+
+/**
+ * One pulse slot per beam (a new hit restarts that beam's pulse from the new
+ * crossing). Feeds the shader `(alongStart, age)` per beam; age 0 is off.
+ */
+export class PulseTracker {
+  static readonly MAX_DT = 0.1
+
+  private starts = new Float64Array(BEAMS)
+  /** Seconds since the hit; negative while off. */
+  private ages = new Float64Array(BEAMS).fill(-1)
+  private sinceHit = new Float64Array(BEAMS).fill(Infinity)
+  private prev: Vec2 | null = null
+  private prevEpoch = 0
+
+  /** Drop every pulse and the last cursor sample. */
+  clear(): void {
+    this.ages.fill(-1)
+    this.sinceHit.fill(Infinity)
+    this.prev = null
+  }
+
+  /**
+   * Advance one drawn frame: hit-test the cursor's stroke since the last frame
+   * against every beam in `s` (an element state), then age every pulse.
+   */
+  update(s: Float64Array, aspect: number, pointer: PulsePointer, dt: number): Float32Array {
+    const cur = toPane(pointer.at, aspect)
+    // KAMP-772: two samples are one stroke only within one epoch, or the stale
+    // exit point would be joined to the next entry across the pane.
+    if (this.prev && this.prevEpoch === pointer.epoch && pointer.active > 0) {
+      for (let j = 0; j < BEAMS; j++) {
+        if (this.sinceHit[j] < PULSE_REARM_S) continue
+        const f = j < BEAMS_PER_FAN ? 0 : 1
+        const a = s[STATE.BEAMS + j]
+        // Beams move far slower than the hit radius per frame, so one beam
+        // geometry serves both ends of the stroke.
+        const o = { x: s[STATE.ORIGINS + f * 2] * aspect, y: s[STATE.ORIGINS + f * 2 + 1] }
+        const along = crossingAlong(this.prev, cur, o, { x: Math.cos(a), y: Math.sin(a) })
+        if (along === null) continue
+        this.starts[j] = along
+        this.ages[j] = 0
+        this.sinceHit[j] = 0
+      }
+    }
+    this.prev = cur
+    this.prevEpoch = pointer.epoch
+
+    // A crossing happened during the frame just ended, so a new pulse is already
+    // one frame old: it shows on this frame rather than the next.
+    const d = clampDt(dt, PulseTracker.MAX_DT)
+    for (let j = 0; j < BEAMS; j++) {
+      this.sinceHit[j] += d
+      if (this.ages[j] < 0) continue
+      this.ages[j] += d
+      if (this.ages[j] >= PULSE_LIFE_S) this.ages[j] = -1
+    }
+    return this.snapshot()
+  }
+
+  /** The current pulses without advancing them, for a still repaint. */
+  snapshot(): Float32Array {
+    const out = new Float32Array(BEAMS * 2)
+    for (let j = 0; j < BEAMS; j++) {
+      if (this.ages[j] <= 0) continue
+      out[j * 2] = this.starts[j]
+      out[j * 2 + 1] = this.ages[j]
+    }
+    return out
+  }
+}
+
 // --- per-frame uniforms -------------------------------------------------------------------------
 
 /** The slice of the base's FrameInfo the model reads. */
 export interface LazerfaceFrame {
   atRest: boolean
   still: boolean
+  /** First loop frame after a start: drop pulses in flight from before the stop. */
+  resumed: boolean
   dt: number
   elapsed: number
   trackChanges: number
+  pointerAt: Vec2
+  pointerEpoch: number
+  pointerActive: number
+  /** Backing width over height, to map the cursor into pane-height space. */
+  aspect: number
 }
 
 export interface LazerfaceState {
   morph: LayoutMorph
   lastChanges: number
   salt: number
+  pulses: PulseTracker
 }
 
 export interface LazerfaceUniforms {
@@ -309,34 +486,58 @@ export interface LazerfaceUniforms {
   grid: Float32Array
   /** Cycle positions: fan 0, fan 1, grid. */
   colours: Float32Array
+  /** alongStart (pane heights), age (s) per beam; age 0 is off. */
+  pulses: Float32Array
 }
 
 /** Per-mount state. `salt` varies the opening layout between mounts. */
 export function createLazerfaceState(salt: number): LazerfaceState {
-  return { morph: new LayoutMorph(layoutSeed(salt, 0)), lastChanges: 0, salt }
+  return {
+    morph: new LayoutMorph(layoutSeed(salt, 0)),
+    lastChanges: 0,
+    salt,
+    pulses: new PulseTracker()
+  }
 }
 
 /**
  * Everything the shader needs for one frame. A rest frame ignores the clock, the
  * seed and the track, so reduced motion paints one designed still. Otherwise a new
  * track-change count re-seeds the layout (eased while running, landing directly on
- * a still frame) and the morph advances only on loop frames.
+ * a still frame) and the morph advances only on loop frames. Cursor pulses spawn
+ * and age only on loop frames too; a rest frame has none, a re-seed or a resume
+ * clears them.
  */
 export function lazerfaceUniforms(state: LazerfaceState, frame: LazerfaceFrame): LazerfaceUniforms {
   let s: Float64Array
   let t: number
+  let pulses: Float32Array
   if (frame.atRest) {
     s = stillFrame()
     t = STILL_T
+    // Reduced motion ignores the cursor, so the still frame stays the designed one.
+    pulses = new Float32Array(BEAMS * 2)
   } else {
     if (frame.trackChanges !== state.lastChanges) {
       state.lastChanges = frame.trackChanges
       const seed = layoutSeed(state.salt, frame.trackChanges)
       state.morph.retarget(seed, frame.elapsed, !frame.still)
+      // The beams are about to move under any live pulse, which would drag it.
+      state.pulses.clear()
     }
+    if (frame.resumed) state.pulses.clear()
     if (!frame.still) state.morph.tick(frame.dt)
     s = state.morph.state(frame.elapsed)
     t = frame.elapsed
+    const aspect = Number.isFinite(frame.aspect) && frame.aspect > 0 ? frame.aspect : 1
+    pulses = frame.still
+      ? state.pulses.snapshot()
+      : state.pulses.update(
+          s,
+          aspect,
+          { at: frame.pointerAt, epoch: frame.pointerEpoch, active: frame.pointerActive },
+          frame.dt
+        )
   }
 
   const beamDirs = new Float32Array(BEAMS * 2)
@@ -351,6 +552,7 @@ export function lazerfaceUniforms(state: LazerfaceState, frame: LazerfaceFrame):
     beamDirs,
     origins: Float32Array.from(s.subarray(STATE.ORIGINS, STATE.ORIGINS + FANS * 2)),
     grid: Float32Array.from(s.subarray(STATE.GRID, STATE.GRID + 4)),
-    colours
+    colours,
+    pulses
   }
 }

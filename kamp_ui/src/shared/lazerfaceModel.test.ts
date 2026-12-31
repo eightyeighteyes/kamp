@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {
   ANGLE_INDICES,
   BEAMS,
+  BEAMS_PER_FAN,
   CALM_ANGLE_RATE,
   CALM_POS_RATE,
   COLOUR_CYCLE_S,
@@ -16,18 +17,28 @@ import {
   ORIGIN_MARGIN,
   PERIOD_RANGE_S,
   POSITION_INDICES,
+  PULSE_FRONT,
+  PULSE_HIT,
+  PULSE_LIFE_S,
+  PULSE_REARM_S,
+  PULSE_RISE_S,
+  PULSE_SPEED,
+  PULSE_TAIL,
+  PulseTracker,
   SIZE_INDICES,
   STATE,
   colourPos,
   createLazerfaceState,
+  crossingAlong,
   cycleSample,
   elementState,
   layoutSeed,
   lazerfaceUniforms,
   makeLayout,
+  pulseIntensity,
   stillFrame
 } from './lazerfaceModel.ts'
-import type { LazerfaceFrame } from './lazerfaceModel.ts'
+import type { LazerfaceFrame, PulsePointer, Vec2 } from './lazerfaceModel.ts'
 import { PALETTE_SLOTS } from './paletteUniforms.ts'
 
 const DT = 1 / 30
@@ -226,10 +237,7 @@ test('beams do sweep: over a few minutes every beam moves visibly', () => {
   for (let j = 0; j < BEAMS; j++) {
     let most = 0
     for (let t = 0; t < 300; t += 1) {
-      most = Math.max(
-        most,
-        Math.abs(elementState(layout, t)[STATE.BEAMS + j] - a[STATE.BEAMS + j])
-      )
+      most = Math.max(most, Math.abs(elementState(layout, t)[STATE.BEAMS + j] - a[STATE.BEAMS + j]))
     }
     moved = Math.min(moved, most)
   }
@@ -435,23 +443,349 @@ test('a retarget while stopped lands directly (KAMP-779)', () => {
   assert.ok(maxDiff(m.state(40), elementState(makeLayout(2), 40), allIndices()) < 1e-12)
 })
 
+// --- cursor pulses ------------------------------------------------------------------------
+
+const ASPECT = 16 / 9
+
+/** A pane-height point back to the base's pointer coordinates (-1..1, DOM y-down). */
+function toDom(q: Vec2, aspect = ASPECT): Vec2 {
+  return { x: (2 * q.x) / aspect - 1, y: 1 - 2 * q.y }
+}
+
+/** Beam j's origin and unit direction in pane-height space, as the shader draws it. */
+function beam(s: Float64Array, j: number, aspect = ASPECT): { o: Vec2; d: Vec2 } {
+  const f = j < BEAMS_PER_FAN ? 0 : 1
+  const a = s[STATE.BEAMS + j]
+  return {
+    o: { x: s[STATE.ORIGINS + f * 2] * aspect, y: s[STATE.ORIGINS + f * 2 + 1] },
+    d: { x: Math.cos(a), y: Math.sin(a) }
+  }
+}
+
+/** A point `along` beam j from its origin, `side` pane heights off it (left of travel). */
+function onBeam(s: Float64Array, j: number, along: number, side: number): Vec2 {
+  const { o, d } = beam(s, j)
+  return { x: o.x + along * d.x - side * d.y, y: o.y + along * d.y + side * d.x }
+}
+
+/**
+ * A hand-made state with well separated beams: fan 0 at 0.5 + 0.12 j rad, fan 1
+ * its mirror, origins below the bottom corners. Real layouts let beams cross.
+ */
+function synthState(): Float64Array {
+  const s = new Float64Array(STATE.LEN)
+  for (let j = 0; j < BEAMS_PER_FAN; j++) {
+    s[STATE.BEAMS + j] = 0.5 + 0.12 * j
+    s[STATE.BEAMS + BEAMS_PER_FAN + j] = Math.PI - (0.5 + 0.12 * j)
+  }
+  s.set([0.1, -0.2, 0.9, -0.2], STATE.ORIGINS)
+  s[STATE.GRID + 1] = 0.1
+  return s
+}
+
+function ptr(q: Vec2, epoch = 1, active = 1): PulsePointer {
+  return { at: toDom(q), epoch, active }
+}
+
+/** Beams with a live pulse in a uniform array. */
+function lit(p: Float32Array): number[] {
+  const out: number[] = []
+  for (let j = 0; j < BEAMS; j++) if (p[j * 2 + 1] > 0) out.push(j)
+  return out
+}
+
+const O = { x: 0, y: 0 }
+const UP = { x: 0, y: 1 }
+
+test('crossingAlong: a stroke across a beam returns where along it the crossing is', () => {
+  const a = crossingAlong({ x: -0.1, y: 0.4 }, { x: 0.1, y: 0.6 }, O, UP)
+  assert.ok(a !== null && Math.abs(a - 0.5) < 1e-12, `${a}`)
+})
+
+test('crossingAlong: no hit for a miss, behind the origin, or a stroke that stops short', () => {
+  assert.equal(crossingAlong({ x: 0.1, y: 0.5 }, { x: 0.3, y: 0.5 }, O, UP), null, 'miss')
+  assert.equal(crossingAlong({ x: -0.1, y: -0.5 }, { x: 0.1, y: -0.5 }, O, UP), null, 'behind')
+  assert.equal(crossingAlong({ x: -0.3, y: 0.5 }, { x: -0.05, y: 0.5 }, O, UP), null, 'short')
+})
+
+test('crossingAlong: a fast flick across a thin beam still hits (swept, not sampled)', () => {
+  // Neither end is anywhere near the beam: only the swept test can see it.
+  const a = crossingAlong({ x: -2, y: 0.4 }, { x: 2, y: 0.6 }, O, UP)
+  assert.ok(a !== null && Math.abs(a - 0.5) < 1e-12, `${a}`)
+})
+
+test('crossingAlong: moving within the hit radius hits; a stationary cursor never does', () => {
+  const near = PULSE_HIT / 2
+  const a = crossingAlong({ x: near, y: 0.4 }, { x: near, y: 0.5 }, O, UP)
+  assert.ok(a !== null && Math.abs(a - 0.5) < 1e-12, `${a}`)
+  assert.equal(crossingAlong({ x: near, y: 0.5 }, { x: near, y: 0.5 }, O, UP), null)
+  assert.equal(crossingAlong({ x: 0, y: 0.5 }, { x: 0, y: 0.5 }, O, UP), null, 'even dead on it')
+})
+
+test('pulseIntensity: nothing before birth, ahead of the head, or behind the start', () => {
+  assert.equal(pulseIntensity(0.5, 0, 0.5), 0)
+  assert.equal(pulseIntensity(0.5, -0.1, 0.5), 0)
+  const head = 0.5 + PULSE_SPEED * 0.6
+  assert.equal(pulseIntensity(0.5, 0.6, head + PULSE_FRONT + 1e-9), 0)
+  assert.equal(pulseIntensity(0.5, 0.6, head + 1), 0)
+  // Outward only: never toward the origin from where the cursor crossed.
+  for (let k = 0.01; k < PULSE_LIFE_S; k += 0.05) {
+    assert.equal(pulseIntensity(0.5, k, 0.5 - PULSE_FRONT), 0, `age ${k}`)
+    assert.equal(pulseIntensity(0.5, k, 0.1), 0, `age ${k}`)
+  }
+})
+
+test('pulseIntensity: the head travels outward at PULSE_SPEED and is the brightest point', () => {
+  for (const k of [0.2, 0.5, 1, 1.5]) {
+    const head = 0.3 + PULSE_SPEED * k
+    const peak = pulseIntensity(0.3, k, head)
+    assert.ok(peak > 0, `age ${k}`)
+    for (let x = 0; x < 3; x += 0.005) {
+      assert.ok(pulseIntensity(0.3, k, x) <= peak + 1e-12, `age ${k} along ${x}`)
+    }
+    // Just past the front there is nothing; just behind the head it is still lit.
+    assert.equal(pulseIntensity(0.3, k, head + PULSE_FRONT + 1e-9), 0)
+    assert.ok(pulseIntensity(0.3, k, head - 0.01) > 0.5 * peak)
+  }
+})
+
+test('pulseIntensity: the tail falls off behind the head', () => {
+  const k = 1
+  const head = PULSE_SPEED * k
+  let prev = pulseIntensity(0, k, head)
+  for (let b = 0.01; b <= PULSE_TAIL; b += 0.01) {
+    const v = pulseIntensity(0, k, head - b)
+    assert.ok(v < prev, `behind ${b}`)
+    prev = v
+  }
+  assert.equal(pulseIntensity(0, k, head - PULSE_TAIL - 1e-9), 0)
+})
+
+test('pulseIntensity: fades with age and lands exactly on 0 at PULSE_LIFE_S', () => {
+  let prev = Infinity
+  for (let k = PULSE_RISE_S; k < PULSE_LIFE_S; k += 0.01) {
+    const v = pulseIntensity(0.2, k, 0.2 + PULSE_SPEED * k)
+    assert.ok(v <= prev, `age ${k}`)
+    prev = v
+  }
+  assert.equal(pulseIntensity(0.2, PULSE_LIFE_S, 0.2 + PULSE_SPEED * PULSE_LIFE_S), 0)
+  assert.equal(pulseIntensity(0.2, PULSE_LIFE_S + 1, 0.2 + PULSE_SPEED * (PULSE_LIFE_S + 1)), 0)
+  // The rise: brightening over the first PULSE_RISE_S, not a pop.
+  const at = (k: number): number => pulseIntensity(0.2, k, 0.2 + PULSE_SPEED * k)
+  assert.ok(at(PULSE_RISE_S / 4) < at(PULSE_RISE_S / 2) && at(PULSE_RISE_S / 2) < at(PULSE_RISE_S))
+  // It really fades, and is all but gone before the end: no pop-off at PULSE_LIFE_S.
+  assert.ok(at(PULSE_LIFE_S / 2) < 0.5 * at(PULSE_RISE_S), `half life ${at(PULSE_LIFE_S / 2)}`)
+  assert.ok(at(PULSE_LIFE_S - 0.01) < 0.02, `last moment ${at(PULSE_LIFE_S - 0.01)}`)
+})
+
+test('pulseIntensity: always within 0..1 and finite', () => {
+  let seed = 1
+  const rnd = (): number => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 6 - 2
+  for (let i = 0; i < 20000; i++) {
+    const v = pulseIntensity(rnd(), rnd(), rnd())
+    assert.ok(Number.isFinite(v) && v >= 0 && v <= 1, `${v}`)
+  }
+})
+
+// The tracker returns Float32 uniforms, hence 1e-6 rather than 1e-12.
+
+test('PulseTracker: a stroke across one beam lights exactly that beam, from the cursor', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, -0.02)), DT)
+  const out = t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, 0.02)), DT)
+  assert.deepEqual(lit(out), [3])
+  assert.ok(Math.abs(out[6] - 0.6) < 1e-6, `start ${out[6]}`)
+  assert.ok(Math.abs(out[7] - DT) < 1e-6, `age ${out[7]}`)
+})
+
+test('PulseTracker: a sweep across three neighbouring beams lights all three', () => {
+  const s = synthState()
+  const { o } = beam(s, 0)
+  const at = (a: number): Vec2 => ({ x: o.x + 0.5 * Math.cos(a), y: o.y + 0.5 * Math.sin(a) })
+  const t = new PulseTracker()
+  t.update(s, ASPECT, ptr(at(s[STATE.BEAMS + 2] - 0.06)), DT)
+  const out = t.update(s, ASPECT, ptr(at(s[STATE.BEAMS + 4] + 0.06)), DT)
+  assert.deepEqual(lit(out), [2, 3, 4])
+})
+
+test('PulseTracker: a re-cross within PULSE_REARM_S is ignored; after it, it restarts', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  const a = onBeam(s, 3, 0.6, -0.02)
+  t.update(s, ASPECT, ptr(a), DT)
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, 0.02)), DT)
+  let out = t.update(s, ASPECT, ptr(a), DT)
+  assert.ok(Math.abs(out[7] - 2 * DT) < 1e-6, 'the first pulse carries on, not restarted')
+  let waited = 2 * DT
+  while (waited < PULSE_REARM_S) {
+    t.update(s, ASPECT, ptr(a), DT)
+    waited += DT
+  }
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.9, -0.02)), DT)
+  out = t.update(s, ASPECT, ptr(onBeam(s, 3, 0.9, 0.02)), DT)
+  assert.ok(Math.abs(out[6] - 0.9) < 1e-6, `restarted from the new crossing: ${out[6]}`)
+  assert.ok(Math.abs(out[7] - DT) < 1e-6, `age ${out[7]}`)
+})
+
+test('PulseTracker: a pulse goes off at PULSE_LIFE_S', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  const b = onBeam(s, 3, 0.6, 0.02)
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, -0.02)), DT)
+  let out = t.update(s, ASPECT, ptr(b), DT)
+  let last = 0
+  for (let i = 0; i < 200 && out[7] > 0; i++) {
+    last = out[7]
+    out = t.update(s, ASPECT, ptr(b), DT)
+  }
+  assert.deepEqual(lit(out), [])
+  assert.ok(last < PULSE_LIFE_S && last + DT >= PULSE_LIFE_S - 1e-6, `last live age ${last}`)
+})
+
+test('PulseTracker: never joins a stale exit point to a new entry (epoch gate)', () => {
+  const s = synthState()
+  const a = onBeam(s, 3, 0.6, -0.02)
+  const b = onBeam(s, 3, 0.6, 0.02)
+  const t = new PulseTracker()
+  t.update(s, ASPECT, ptr(a, 1), DT)
+  assert.deepEqual(lit(t.update(s, ASPECT, ptr(b, 2), DT)), [], 'left at a, re-entered at b')
+  const control = new PulseTracker()
+  control.update(s, ASPECT, ptr(a, 1), DT)
+  assert.deepEqual(lit(control.update(s, ASPECT, ptr(b, 1), DT)), [3], 'positive control')
+})
+
+test('PulseTracker: no hits while the cursor is away', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, -0.02), 1, 0), DT)
+  assert.deepEqual(lit(t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, 0.02), 1, 0), DT)), [])
+})
+
+test('PulseTracker: a long frame is clamped, so a pulse is not skipped past', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  const b = onBeam(s, 3, 0.6, 0.02)
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, -0.02)), DT)
+  t.update(s, ASPECT, ptr(b), DT)
+  const out = t.update(s, ASPECT, ptr(b), 5)
+  assert.ok(Math.abs(out[7] - (DT + PulseTracker.MAX_DT)) < 1e-6, `age ${out[7]}`)
+})
+
+test('PulseTracker: clear() drops every pulse', () => {
+  const s = synthState()
+  const t = new PulseTracker()
+  const b = onBeam(s, 3, 0.6, 0.02)
+  t.update(s, ASPECT, ptr(onBeam(s, 3, 0.6, -0.02)), DT)
+  assert.deepEqual(lit(t.update(s, ASPECT, ptr(b), DT)), [3])
+  t.clear()
+  assert.deepEqual(lit(t.update(s, ASPECT, ptr(b), DT)), [])
+})
+
 // --- frames and uniforms --------------------------------------------------------------------
 
 function frame(over: Partial<LazerfaceFrame>): LazerfaceFrame {
-  return { atRest: false, still: false, dt: DT, elapsed: 10, trackChanges: 0, ...over }
+  return {
+    atRest: false,
+    still: false,
+    resumed: false,
+    dt: DT,
+    elapsed: 10,
+    trackChanges: 0,
+    pointerAt: { x: 0, y: 0 },
+    pointerEpoch: 1,
+    pointerActive: 0,
+    aspect: ASPECT,
+    ...over
+  }
 }
 
-test('the still frame is the same whatever the clock, the seed or the track', () => {
+/**
+ * Two cursor positions (DOM -1..1) either side of a real beam of the opening
+ * layout for `salt` at time t: a stroke from `a` to `b` crosses beam j at `along`.
+ */
+function strokeAcross(salt: number, t: number, j: number, along: number): [Vec2, Vec2] {
+  const s = elementState(makeLayout(layoutSeed(salt, 0)), t)
+  return [toDom(onBeam(s, j, along, -0.02)), toDom(onBeam(s, j, along, 0.02))]
+}
+
+function allOff(p: Float32Array): boolean {
+  return p.every((v) => v === 0)
+}
+
+test('the still frame is the same whatever the clock, the seed, the track or the cursor', () => {
   const a = lazerfaceUniforms(
     createLazerfaceState(1),
     frame({ atRest: true, still: true, elapsed: 37 })
   )
+  const st = createLazerfaceState(2)
+  const [p0, p1] = strokeAcross(2, 500, 3, 0.8)
+  lazerfaceUniforms(
+    st,
+    frame({ atRest: true, still: true, elapsed: 500, pointerAt: p0, pointerActive: 1 })
+  )
   const b = lazerfaceUniforms(
-    createLazerfaceState(2),
-    frame({ atRest: true, still: true, elapsed: 500, trackChanges: 9 })
+    st,
+    frame({
+      atRest: true,
+      still: true,
+      elapsed: 500,
+      trackChanges: 9,
+      pointerAt: p1,
+      pointerActive: 1
+    })
   )
   assert.deepEqual(a, b)
+  assert.ok(allOff(b.pulses), 'reduced motion ignores the cursor')
   assert.deepEqual(stillFrame(), stillFrame())
+})
+
+test('a cursor stroke across a beam starts a pulse on it', () => {
+  const s = createLazerfaceState(1)
+  const [p0, p1] = strokeAcross(1, 10, 3, 0.8)
+  lazerfaceUniforms(s, frame({ pointerAt: p0, pointerActive: 1 }))
+  const u = lazerfaceUniforms(s, frame({ pointerAt: p1, pointerActive: 1 }))
+  assert.equal(u.pulses.length, BEAMS * 2)
+  assert.ok(u.pulses[3 * 2 + 1] > 0, 'beam 3 is lit')
+  assert.ok(Math.abs(u.pulses[3 * 2] - 0.8) < 1e-4, `starts at the cursor: ${u.pulses[6]}`)
+  for (const arr of Object.values(u)) for (const v of arr) assert.ok(Number.isFinite(v))
+  for (let j = 0; j < BEAMS; j++) {
+    assert.ok(Math.abs(Math.hypot(u.beamDirs[j * 2], u.beamDirs[j * 2 + 1]) - 1) < 1e-6)
+  }
+})
+
+test('a paused repaint neither spawns nor advances pulses', () => {
+  const s = createLazerfaceState(1)
+  const [p0, p1] = strokeAcross(1, 10, 3, 0.8)
+  lazerfaceUniforms(s, frame({ pointerAt: p0, pointerActive: 1 }))
+  const still = lazerfaceUniforms(s, frame({ still: true, dt: 0, pointerAt: p1, pointerActive: 1 }))
+  assert.ok(allOff(still.pulses), 'no spawn on a still frame')
+
+  const s2 = createLazerfaceState(1)
+  lazerfaceUniforms(s2, frame({ pointerAt: p0, pointerActive: 1 }))
+  const live = lazerfaceUniforms(s2, frame({ pointerAt: p1, pointerActive: 1 }))
+  const repaint = lazerfaceUniforms(s2, frame({ still: true, dt: 0.5, pointerAt: p0 }))
+  assert.deepEqual(repaint.pulses, live.pulses, 'a live pulse holds still')
+})
+
+test('a re-seed clears every pulse', () => {
+  const s = createLazerfaceState(1)
+  const [p0, p1] = strokeAcross(1, 10, 3, 0.8)
+  lazerfaceUniforms(s, frame({ pointerAt: p0, pointerActive: 1 }))
+  const lit = lazerfaceUniforms(s, frame({ pointerAt: p1, pointerActive: 1 }))
+  assert.ok(!allOff(lit.pulses), 'positive control: a pulse was live')
+  const u = lazerfaceUniforms(s, frame({ trackChanges: 1, pointerAt: p1, pointerActive: 1 }))
+  assert.ok(allOff(u.pulses))
+})
+
+test('the first frame after a resume drops pulses from before the stop', () => {
+  const s = createLazerfaceState(1)
+  const [p0, p1] = strokeAcross(1, 10, 3, 0.8)
+  lazerfaceUniforms(s, frame({ pointerAt: p0, pointerActive: 1 }))
+  const lit = lazerfaceUniforms(s, frame({ pointerAt: p1, pointerActive: 1 }))
+  assert.ok(!allOff(lit.pulses), 'positive control: a pulse was live')
+  const u = lazerfaceUniforms(s, frame({ resumed: true, pointerAt: p1, pointerActive: 1 }))
+  assert.ok(allOff(u.pulses))
 })
 
 test('running frames do move with the clock', () => {
@@ -491,10 +825,7 @@ test('uniforms are always finite', () => {
   let t = 0
   for (let i = 0; i < 400; i++) {
     t += i % 50 === 0 ? 0.5 : DT
-    const u = lazerfaceUniforms(
-      s,
-      frame({ elapsed: t, trackChanges: Math.floor(i / 70) })
-    )
+    const u = lazerfaceUniforms(s, frame({ elapsed: t, trackChanges: Math.floor(i / 70) }))
     for (const arr of Object.values(u)) {
       for (const v of arr) assert.ok(Number.isFinite(v))
     }

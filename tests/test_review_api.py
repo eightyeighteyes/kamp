@@ -88,6 +88,19 @@ class Env:
         self.index = LibraryIndex(tmp_path / "library.db")
         scan(self.index, self.root)
         self.ids = ids_by_path(self.index, self.paths)
+        self.fetch = Fetch()
+        self.suppressed: list[list[Path]] = []
+        self.notices = 0
+        self._serve()
+
+    def restart(self) -> None:
+        """A new process over the same library: every in-memory cache is gone."""
+        path = self.index._db_path
+        self.index.close()
+        self.index = LibraryIndex(path)
+        self._serve()
+
+    def _serve(self) -> None:
         engine = MagicMock()
         engine.state = PlaybackState()
         queue = MagicMock()
@@ -95,7 +108,6 @@ class Env:
         queue.peek_next.return_value = None
         queue.is_finished = False
         queue.queue_tracks.return_value = ([], -1)
-        self.fetch = Fetch()
         self.app = create_app(
             index=self.index,
             engine=engine,
@@ -105,10 +117,8 @@ class Env:
         )
         self.app.state.review_accept_writer = curation_undo.write_accept
         self.app.state.review_undo_writer = curation_undo.write_undo
-        self.suppressed: list[list[Path]] = []
         self.app.state.before_tags_rewrite = self.suppressed.append
         # library.changed: the store's notice, as create_app wires it.
-        self.notices = 0
         wired = self.index.on_review_changed
 
         def notice() -> None:

@@ -165,6 +165,8 @@ REVIEW_DROPPED = "review_dropped"
 ACCEPT_IN_PROGRESS = "accept_in_progress"
 #: A Re-check apply of this album holds the write claim (KAMP-863).
 RECHECK_IN_PROGRESS = "recheck_in_progress"
+#: Reopen is for an accept that wrote nothing; this one wrote (KAMP-847).
+TAGS_WRITTEN = "tags_written"
 
 #: Every refusal code, stable on the wire (KAMP-845 shows the words).
 REFUSALS: tuple[str, ...] = (
@@ -183,6 +185,7 @@ REFUSALS: tuple[str, ...] = (
     REVIEW_DROPPED,
     ACCEPT_IN_PROGRESS,
     RECHECK_IN_PROGRESS,
+    TAGS_WRITTEN,
 )
 
 REFUSAL_TEXT: Mapping[str, str] = {
@@ -202,6 +205,7 @@ REFUSAL_TEXT: Mapping[str, str] = {
     ACCEPT_IN_PROGRESS: "Kamp is already writing this album's changes.",
     # Working wording, flagged for the user's confirmation (KAMP-863).
     RECHECK_IN_PROGRESS: "Re-check is writing this album's tags. Try again shortly.",
+    TAGS_WRITTEN: "Kamp wrote tags for this album. Undo them instead.",
 }
 
 # ---------------------------------------------------------------- the list
@@ -395,6 +399,10 @@ class UndoPlan:
     tracks: tuple[UndoTrackPlan, ...]
     #: Tracks whose changes can't be planned at all, with the code.
     missing: Mapping[int, str] = field(default_factory=dict)
+    #: True: only what the user's accept wrote is taken back, and the album
+    #: returns to the list (KAMP-847). False: every recorded change, the
+    #: import's own fix included, and the review ends resolved.
+    accept_only: bool = False
 
     @property
     def paths(self) -> list[str]:
@@ -498,6 +506,67 @@ def accept_complete(results: Iterable[AcceptTrackResult]) -> bool:
     return all(r.status == ACCEPT_WRITTEN for r in results)
 
 
+@dataclass(frozen=True)
+class AcceptedWrite:
+    """One field an accept wrote, and what to put back to undo only that.
+
+    A change row can't say it: after an accept over the import's own fix the
+    row reads (pre-import value -> accepted value), so the value the user
+    saw before accepting is in neither column.
+    """
+
+    track_id: int
+    field: str
+    before: Any
+    after: Any
+    source: str = "import"
+    #: The change row this write replaced, restored with the value; None when
+    #: there was none.
+    row: ReviewChange | None = None
+
+
+@dataclass(frozen=True)
+class StoredAccept:
+    """``last_apply_json`` (KAMP-847): the last accept, and how to undo it.
+
+    ``writes`` covers every accept since the album was listed, so a retry
+    after a partial failure is undone together with the first attempt.
+    ``release`` is a stored-candidate entry (summary and values): a retry
+    after a restart must write the release the user picked, which may be one
+    the review never held. ``candidate_mbid`` is the review's proposal from
+    before the first accept, restored by an undo.
+    """
+
+    results: tuple[Mapping[str, Any], ...] = ()
+    release: Mapping[str, Any] | None = None
+    candidate_mbid: str = ""
+    writes: tuple[AcceptedWrite, ...] = ()
+
+    def to_json(self) -> dict[str, Any]:
+        out = to_jsonable(self)
+        assert isinstance(out, dict)
+        return out
+
+    @classmethod
+    def from_json(cls, data: Any) -> StoredAccept | None:
+        """The stored value; a bare list is KAMP-845's, results only."""
+        if isinstance(data, list):
+            return cls(results=tuple(data))
+        if not isinstance(data, Mapping):
+            return None
+        return cls(
+            results=tuple(data.get("results") or ()),
+            release=data.get("release"),
+            candidate_mbid=str(data.get("candidate_mbid") or ""),
+            writes=tuple(
+                AcceptedWrite(
+                    **{**w, "row": ReviewChange(**w["row"]) if w.get("row") else None}
+                )
+                for w in data.get("writes") or ()
+            ),
+        )
+
+
 # ---------------------------------------------------------------- the row
 
 
@@ -523,8 +592,13 @@ class Review:
     last_undo: Any
     created_at: float
     updated_at: float
-    #: The last accept's per-track results (KAMP-845), or None.
-    last_apply: Any = None
+    #: The last accept (KAMP-845), or None. Cleared when it is undone.
+    accept: StoredAccept | None = None
+
+    @property
+    def last_apply(self) -> list[Mapping[str, Any]] | None:
+        """The last accept's per-track results, or None."""
+        return None if self.accept is None else list(self.accept.results)
 
     @property
     def decision(self) -> Mapping[str, Any]:

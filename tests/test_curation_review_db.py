@@ -180,12 +180,12 @@ def make_old(db: Path, tracks: list[Track], target: int) -> list[int]:
 
 
 class TestSchema:
-    def test_a_fresh_db_has_the_three_tables_and_the_index_at_v68(
+    def test_a_fresh_db_has_the_three_tables_and_the_index_at_the_current_version(
         self, tmp_path: Path
     ) -> None:
         index = LibraryIndex(tmp_path / "library.db")
         try:
-            assert version(index) == _SCHEMA_VERSION == 68
+            assert version(index) == _SCHEMA_VERSION == 69
             assert CURATION_TABLES <= tables(index)
             indexes = {
                 r[0]
@@ -217,7 +217,7 @@ class TestV68Migration:
         make_old(db, album_tracks(tmp_path), 67)
         index = LibraryIndex(db)
         try:
-            assert version(index) == 68
+            assert version(index) == _SCHEMA_VERSION
             assert CURATION_TABLES <= tables(index)
         finally:
             index.close()
@@ -251,7 +251,7 @@ class TestV68Migration:
         with patch("kamp_core.library._time.strftime", return_value="20260101-000000"):
             index = LibraryIndex(db)
             try:
-                assert version(index) == 68
+                assert version(index) == _SCHEMA_VERSION
             finally:
                 index.close()
         assert len(backups(tmp_path)) == 1
@@ -310,7 +310,7 @@ class TestV68Migration:
                 index.close()
         index = LibraryIndex(db)
         try:
-            assert version(index) == 68
+            assert version(index) == _SCHEMA_VERSION
             assert index.list_reviews() == []
         finally:
             index.close()
@@ -336,7 +336,7 @@ class TestV68Migration:
                 index.close()
         index = LibraryIndex(db)
         try:
-            assert version(index) == 68
+            assert version(index) == _SCHEMA_VERSION
             assert CURATION_TABLES <= tables(index)
         finally:
             index.close()
@@ -363,8 +363,8 @@ class TestV68Migration:
         with patch.object(LibraryIndex, "_backup_db", peer_first):
             index = LibraryIndex(db)
         try:
-            assert opened and version(opened[0]) == 68
-            assert version(index) == 68
+            assert opened and version(opened[0]) == _SCHEMA_VERSION
+            assert version(index) == _SCHEMA_VERSION
             assert index.list_reviews() == []
         finally:
             index.close()
@@ -382,7 +382,7 @@ class TestV68Migration:
             a = LibraryIndex(db)
         b = LibraryIndex(db)
         try:
-            assert version(b) == 68
+            assert version(b) == _SCHEMA_VERSION
             ids = track_ids(a)
             rid = save(a, ids)
             assert a.get_review(rid) is not None
@@ -402,7 +402,7 @@ class TestV68Migration:
         try:
             assert version(index) == 67
             assert index.list_reviews() == []
-            assert version(index) == 68
+            assert version(index) == _SCHEMA_VERSION
         finally:
             index.close()
 

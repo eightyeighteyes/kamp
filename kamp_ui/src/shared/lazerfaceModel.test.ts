@@ -264,6 +264,26 @@ test('with the origins on the sides, every beam still crosses the pane, at any a
   }
 })
 
+test('the right fan is the left fan mirrored about the pane centre line', () => {
+  const s = new Float64Array(STATE.LEN)
+  for (let j = 0; j < BEAMS_PER_FAN; j++) {
+    s[STATE.BEAMS + j] = s[STATE.BEAMS + BEAMS_PER_FAN + j] = -0.8 + 0.3 * j
+  }
+  s.set([0.4, 0.2, 0.4, 0.2], STATE.ORIGINS)
+  for (const aspect of [1, 16 / 9, 3.5]) {
+    const a = beamAngles(s, aspect)
+    for (let j = 0; j < BEAMS_PER_FAN; j++) {
+      // Compared as directions: the angles may differ by a whole turn.
+      const r = a[BEAMS_PER_FAN + j]
+      assert.ok(
+        Math.abs(Math.cos(r) + Math.cos(a[j])) < 1e-12 &&
+          Math.abs(Math.sin(r) - Math.sin(a[j])) < 1e-12,
+        `aspect ${aspect} beam ${j}`
+      )
+    }
+  }
+})
+
 test('beams point back across the pane: left fan leans right, right fan leans left', () => {
   for (let seed = 0; seed < 200; seed++) {
     const s = elementState(makeLayout(seed), seed * 13.7)
@@ -342,7 +362,8 @@ test('beams do sweep: over a few minutes every beam moves visibly', () => {
     }
     moved = Math.min(moved, most)
   }
-  assert.ok(moved > 0.08, `the stillest beam moved only ${moved} rad`)
+  // In window fractions (about 0.4 rad at 16:9 for a whole window).
+  assert.ok(moved > 0.2, `the stillest beam moved only ${moved} of its window`)
 })
 
 test('the motion stays accurate after ten hours (float64 on the CPU)', () => {

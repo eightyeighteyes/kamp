@@ -15,13 +15,13 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { withKamp, check, finish, sleep } from './harness/electron.mjs'
+import { withKamp, finish, sleep } from './harness/electron.mjs'
+import { createPage, stubFetch } from './harness/page.mjs'
 
 const ARTIST = 'Harness'
 const ALBUM = 'MBAlbum'
 const PILL = '.mb-pill:not(.mb-pill--second):not(.mb-pill--third)'
 const MODAL = '.mb-modal'
-const TABS = "[...document.querySelectorAll('.view-tabs__group--left button')]"
 
 // Check names: each appears exactly once (tests/test_harness_example_844.py).
 const STUB =
@@ -93,288 +93,46 @@ const releaseFor = (c) => ({
 })
 
 /**
- * Answer the renderer's MusicBrainz requests from the fixture. The renderer
- * runs from file:// (Origin null) and sends X-Kamp-Token, so every response
- * carries CORS headers, and an OPTIONS preflight, if Chromium pauses one, is
- * answered 204. Every paused request is answered, or the renderer would hang.
- * The first release request is held until the driver lets it go, so the
- * pre-hydration state can be checked.
+ * Answer the renderer's MusicBrainz requests from the fixture, so the daemon
+ * never sees them. The first release request is held until the driver lets it
+ * go, so the pre-hydration state can be checked.
  */
-function installStub(app) {
+async function installStub(app) {
   const served = []
-  const held = []
-  // Every request Fetch paused, answered or not: "paused but never served"
-  // and "never paused" are different failures.
-  const paused = []
   let holdNext = true
-  const cors = [
-    { name: 'Access-Control-Allow-Origin', value: '*' },
-    { name: 'Access-Control-Allow-Headers', value: 'X-Kamp-Token, Content-Type' },
-    { name: 'Access-Control-Allow-Methods', value: 'GET, OPTIONS' }
-  ]
-  const reply = (requestId, status, body) =>
-    app
-      .send('Fetch.fulfillRequest', {
-        requestId,
-        responseCode: status,
-        responseHeaders:
-          body === null ? cors : [...cors, { name: 'Content-Type', value: 'application/json' }],
-        ...(body === null ? {} : { body: Buffer.from(JSON.stringify(body)).toString('base64') })
-      })
-      .catch((e) => console.log(`stub: fulfill failed: ${e.message}`))
-  const answer = ({ requestId, request }) => {
-    const url = new URL(request.url)
-    if (request.method === 'OPTIONS') {
-      served.push(`OPTIONS ${url.pathname}`)
-      return reply(requestId, 204, null)
-    }
-    if (url.pathname === '/api/v1/albums/musicbrainz') {
-      served.push('search')
-      return reply(requestId, 200, { candidates: CANDIDATES })
-    }
-    const m = url.pathname.match(/^\/api\/v1\/albums\/musicbrainz\/release\/([^/]+)$/)
-    const c = m && CANDIDATES.find((x) => x.mbid === decodeURIComponent(m[1]))
-    if (c) {
-      served.push(`release ${c.mbid}`)
-      return reply(requestId, 200, releaseFor(c))
-    }
-    served.push(`unexpected ${url.pathname}`)
-    return reply(requestId, 404, { detail: 'not in the KAMP-844 stub' })
-  }
-  // electron.mjs's client drops id-less messages, so listen for events here.
-  app.ws.addEventListener('message', (m) => {
-    let msg
-    try {
-      msg = JSON.parse(m.data)
-    } catch {
-      return
-    }
-    if (msg.method !== 'Fetch.requestPaused') return
-    const p = msg.params
-    paused.push(`${p.request.method} ${p.request.url}`)
-    if (
-      holdNext &&
-      p.request.method !== 'OPTIONS' &&
-      p.request.url.includes('/musicbrainz/release/')
-    ) {
+  const stub = await stubFetch(app, {
+    urlPattern: '*/api/v1/albums/musicbrainz*',
+    hold: ({ path }) => {
+      if (!holdNext || !path.includes('/musicbrainz/release/')) return false
       holdNext = false
-      held.push(p)
-      return
-    }
-    void answer(p)
-  })
-  return {
-    served,
-    paused,
-    heldCount: () => held.length,
-    releaseHeld: () => Promise.all(held.splice(0).map(answer))
-  }
-}
-
-// ---------------------------------------------------------------- keys
-
-const KEY_SPECS = {
-  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
-  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
-  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
-  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
-  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  a: { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a' },
-  l: { key: 'l', code: 'KeyL', windowsVirtualKeyCode: 76, text: 'l' },
-  q: { key: 'q', code: 'KeyQ', windowsVirtualKeyCode: 81, text: 'q' },
-  c: { key: 'c', code: 'KeyC', windowsVirtualKeyCode: 67, text: 'c' },
-  '?': { key: '?', code: 'Slash', windowsVirtualKeyCode: 191, text: '?', modifiers: 8 }
-}
-
-/**
- * Keep the renderer's last console errors, exceptions and Log entries (a
- * blocked or failed fetch is reported there, not to the page), so a harness
- * error can say what the renderer saw. Bounded: only the tail matters.
- */
-function collectRendererLog(app, keep = 40) {
-  const lines = []
-  const push = (s) => {
-    lines.push(s.slice(0, 400))
-    if (lines.length > keep) lines.shift()
-  }
-  app.ws.addEventListener('message', (m) => {
-    let msg
-    try {
-      msg = JSON.parse(m.data)
-    } catch {
-      return
-    }
-    const p = msg.params
-    if (msg.method === 'Log.entryAdded') {
-      push(
-        `log ${p.entry.level} ${p.entry.source}: ${p.entry.text}${p.entry.url ? ` (${p.entry.url})` : ''}`
-      )
-    } else if (msg.method === 'Runtime.exceptionThrown') {
-      const d = p.exceptionDetails
-      push(`exception: ${d.exception?.description ?? d.text}`)
-    } else if (
-      msg.method === 'Runtime.consoleAPICalled' &&
-      (p.type === 'error' || p.type === 'warning')
-    ) {
-      push(`console.${p.type}: ${p.args.map((a) => a.value ?? a.description ?? a.type).join(' ')}`)
+      return true
+    },
+    answer: ({ path }) => {
+      if (path === '/api/v1/albums/musicbrainz') {
+        served.push('search')
+        return { status: 200, body: { candidates: CANDIDATES } }
+      }
+      const m = path.match(/^\/api\/v1\/albums\/musicbrainz\/release\/([^/]+)$/)
+      const c = m && CANDIDATES.find((x) => x.mbid === decodeURIComponent(m[1]))
+      if (c) {
+        served.push(`release ${c.mbid}`)
+        return { status: 200, body: releaseFor(c) }
+      }
+      served.push(`unexpected ${path}`)
+      return { status: 404, body: { detail: 'not in the KAMP-844 stub' } }
     }
   })
-  return lines
+  return { ...stub, served }
 }
 
 await withKamp(async (app) => {
-  const stub = installStub(app)
-  const rendererLog = collectRendererLog(app)
-  await app.send('Log.enable')
-  await app.send('Runtime.enable')
-  await app.send('Fetch.enable', {
-    patterns: [{ urlPattern: '*/api/v1/albums/musicbrainz*', requestStage: 'Request' }]
+  const stub = await installStub(app)
+  const page = await createPage(app, {
+    targets: [PILL, MODAL],
+    stubState: () => ({ paused: stub.paused, served: stub.served, held: stub.heldCount() })
   })
-
-  // ------------------------------------------------------------ helpers
-  const until = async (probe, ms = 15000) => {
-    const end = Date.now() + ms
-    while (Date.now() < end) {
-      try {
-        if (await probe()) return true
-      } catch {
-        // the page is mid-render
-      }
-      await sleep(100)
-    }
-    return false
-  }
-  const press = async (k) => {
-    const s = KEY_SPECS[k]
-    await app.send('Input.dispatchKeyEvent', { type: s.text ? 'keyDown' : 'rawKeyDown', ...s })
-    const { text: _text, ...up } = s
-    await app.send('Input.dispatchKeyEvent', { type: 'keyUp', ...up })
-    await sleep(150)
-  }
+  const { until, press, giveUp, realClick, text, exists, step } = page
   const focusDialog = () => app.call((sel) => (document.querySelector(sel)?.focus(), true), MODAL)
-  let lastClick = null
-  /**
-   * Print what the page looked like when a wait gave up, so the failure names
-   * its cause: the view, the pill's state, what the last click hit, what the
-   * stub paused and served, and what the renderer logged.
-   */
-  const dumpState = async (why) => {
-    let page
-    try {
-      page = await app.call(
-        (pill, modal) => {
-          const desc = (el) =>
-            el
-              ? `${el.tagName.toLowerCase()}${el.className ? `.${String(el.className).trim().split(/\s+/).join('.')}` : ''}`
-              : null
-          const p = document.querySelector(pill)
-          const r = p?.getBoundingClientRect()
-          const visible = (el) => {
-            const b = el.getBoundingClientRect()
-            return b.width > 0 && b.height > 0
-          }
-          return {
-            url: location.href,
-            viewport: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio },
-            focus: document.hasFocus(),
-            visibility: document.visibilityState,
-            tabs: [...document.querySelectorAll('.view-tabs__group--left button')].map(
-              (b) => `${b.textContent.trim()}[${b.className}]`
-            ),
-            activePanes: [...document.querySelectorAll('.view-pane--active > *')].map(desc),
-            pill: p
-              ? {
-                  text: p.textContent.trim(),
-                  class: p.className,
-                  disabled: p.disabled,
-                  rect: { x: r.x, y: r.y, w: r.width, h: r.height },
-                  atCentre: desc(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
-                }
-              : null,
-            modal: !!document.querySelector(modal),
-            dialogs: [...document.querySelectorAll('[role="dialog"], .modal')].map(desc),
-            buttons: [...document.querySelectorAll('button')]
-              .filter(visible)
-              .map((b) => b.textContent.trim() || b.getAttribute('aria-label') || desc(b))
-              .slice(0, 40),
-            errors: [
-              ...document.querySelectorAll(
-                '.mb-pill--error, [role="alert"], .toast, [class*="error"]'
-              )
-            ]
-              .filter(visible)
-              .map((e) => e.textContent.trim())
-              .filter(Boolean)
-              .slice(0, 10),
-            activeElement: desc(document.activeElement)
-          }
-        },
-        PILL,
-        MODAL
-      )
-    } catch (e) {
-      page = `could not read the page: ${e.message}`
-    }
-    console.log(`      --- state when giving up: ${why}`)
-    console.log(`      page: ${JSON.stringify(page)}`)
-    console.log(`      last click: ${JSON.stringify(lastClick)}`)
-    console.log(
-      `      stub: paused=${JSON.stringify(stub.paused)} served=${JSON.stringify(stub.served)} held=${stub.heldCount()}`
-    )
-    console.log(`      renderer log (tail):${rendererLog.length ? '' : ' none'}`)
-    for (const line of rendererLog) console.log(`        ${line}`)
-  }
-  const giveUp = async (why) => {
-    await dumpState(why)
-    throw new Error(why)
-  }
-  // A real click: an el.click() from Runtime.evaluate never moves focus.
-  const realClick = async (sel) => {
-    const measure = () =>
-      app.call((s) => {
-        const el = document.querySelector(s)
-        const r = el?.getBoundingClientRect()
-        if (!r) return null
-        const x = r.x + r.width / 2
-        const y = r.y + r.height / 2
-        const hit = document.elementFromPoint(x, y)
-        return {
-          x,
-          y,
-          w: r.width,
-          h: r.height,
-          onTarget: !!hit && el.contains(hit),
-          hit: hit ? `${hit.tagName}.${hit.className}` : null
-        }
-      }, sel)
-    // The mouse lands on whatever is on top: a covered or zero-size target
-    // would swallow the click and surface later as a vague timeout. CI run
-    // 51630748009 hit the splash screen, which fades on a timer after the
-    // reload; wait (bounded) for the target to be on top before clicking.
-    let at = null
-    await until(async () => {
-      at = await measure()
-      lastClick = { sel, ...at }
-      return !!at?.onTarget
-    }, 10000)
-    if (!at) await giveUp(`nothing to click at ${sel}`)
-    if (!at.onTarget) await giveUp(`a click at ${sel} would hit ${at.hit}, not the target`)
-    await app.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: at.x,
-      y: at.y,
-      button: 'none'
-    })
-    for (const type of ['mousePressed', 'mouseReleased']) {
-      await app.send('Input.dispatchMouseEvent', {
-        type,
-        x: at.x,
-        y: at.y,
-        button: 'left',
-        clickCount: 1
-      })
-    }
-  }
   const rowChoice = (id) =>
     app.call((rid) => {
       const r = document.querySelector(`[data-row="${CSS.escape(rid)}"]`)
@@ -429,21 +187,9 @@ await withKamp(async (app) => {
     )
     await sleep(150)
   }
-  const text = (sel) => app.call((s) => document.querySelector(s)?.textContent.trim() ?? null, sel)
-  const exists = (sel) => app.call((s) => !!document.querySelector(s), sel)
   const rowSel = (id) => `[data-row="${id}"]`
   const hydrated = () => exists('[data-row^="track:"]')
   const all = (map, v) => Object.values(map).every((x) => x === v)
-
-  /** Run one check; an exception is a FAIL with its message, never a crash. */
-  const step = async (name, fn) => {
-    try {
-      const { ok, detail } = await fn()
-      check(ok, name, detail)
-    } catch (e) {
-      check(false, name, `error: ${e.message}`)
-    }
-  }
 
   // ------------------------------------------------------------ setup
   const scan = await app.api('/api/v1/library/scan', { method: 'POST' })
@@ -460,20 +206,8 @@ await withKamp(async (app) => {
   const APPLICABLE = [...ALBUM_ROWS, ...TRACK_ROWS]
 
   // The library changed behind the renderer's back: reload to list it.
-  await app.reload({ afterLoad: () => app.waitFor(`${TABS}.length >= 3`, 'the view tabs', 60000) })
-  // The splash covers the app until ~1.5 s after the daemon connects (App.tsx,
-  // a timer: nothing offline holds it). el.click() reaches through it, real
-  // mouse input does not, so let it go before the first interaction.
-  if (!(await until(async () => !(await exists('.splash-screen')), 15000))) {
-    await giveUp('the splash screen never cleared after the reload')
-  }
-  await app.evaluate(`(() => {
-    globalThis.__kampWinKeys = []
-    globalThis.__kampDocKeys = []
-    window.addEventListener('keydown', (e) => globalThis.__kampWinKeys.push(e.key))
-    document.addEventListener('keydown', (e) => globalThis.__kampDocKeys.push(e.key), true)
-    return true
-  })()`)
+  await app.reload({ afterLoad: page.ready })
+  await page.spyKeys()
   await app.call(() => {
     ;[...document.querySelectorAll('.view-tabs__group--left button')]
       .find((b) => b.textContent.trim() === 'Library')
@@ -784,16 +518,13 @@ await withKamp(async (app) => {
   await step(NO_LEAK, async () => {
     await openDialog()
     if (!(await until(hydrated, 20000))) await giveUp('the reopened dialog never hydrated')
-    await app.evaluate(
-      '(globalThis.__kampWinKeys.length = 0, globalThis.__kampDocKeys.length = 0, true)'
-    )
+    await page.spyKeys()
     const sent = ['ArrowRight', ' ', 'q', 'c', '?', 'l']
     for (const k of sent) {
       await focusDialog()
       await press(k)
     }
-    const win = await app.evaluate('globalThis.__kampWinKeys.slice()')
-    const doc = await app.evaluate('globalThis.__kampDocKeys.slice()')
+    const { window: win, document: doc } = await page.spiedKeys()
     // The document capture spy proves each key was delivered, so an empty
     // window list means stopped, not "never sent".
     return {

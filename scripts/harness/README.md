@@ -437,8 +437,8 @@ check_controls(results, expected, expected_names=CHECK_NAMES)
 `scripts/drive_playlists_view.mjs` records 12 checks. The branch must pass
 all of them. The mutant makes `placeNewPanel` append every new built-in
 (`const at = -1`), so a saved pre-Playlists layout gets Playlists at the end:
-it must fail only "legacy saved layout: Playlists sits between Library and
-Now Playing", with Playlists last in the strip. The expectations were written
+it must fail only "legacy saved layout: Needs Review and Playlists sit between
+Library and Now Playing", with Playlists last in the strip. The expectations were written
 from `App.tsx` before the first run, and `tests/test_harness_example_795.py`
 pins them.
 
@@ -453,14 +453,14 @@ diffs-only filter, More fields, keys and a real Apply. It shows how to stub
 an external service with no network and no product change: the driver
 enables CDP `Fetch` on the renderer's two MusicBrainz endpoints and answers
 each paused request from a fixture with `Fetch.fulfillRequest`. Three things
-it needs, all in the driver:
+it needs, all in `stubFetch` (`scripts/harness/page.mjs`, see below):
 
 - **CORS on every stubbed response.** The renderer runs from `file://`
   (Origin `null`) and sends `X-Kamp-Token`, so a fulfilled response without
   `Access-Control-Allow-Origin` is rejected by `fetch`. An `OPTIONS`
   preflight, if Chromium pauses one, is answered 204 with the allow headers.
 - **Its own event listener.** `connectCdp` drops messages without an `id`,
-  so the driver adds `app.ws.addEventListener('message', ...)` for
+  so it adds `app.ws.addEventListener('message', ...)` for
   `Fetch.requestPaused`. Every paused request must be answered, or the
   renderer hangs.
 - **Holding a request is a tool.** The first release request is held until
@@ -474,6 +474,35 @@ key-spy check, which is last because a leaked `?` opens an overlay. Every
 bulk check starts from a state set by per-row clicks, so a failed check
 can't change what the next one sees. `tests/test_harness_example_844.py`
 pins the names, mutants and expectations.
+
+### Worked example: KAMP-846 Needs Review, with seeded database rows
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp846_needs_review --controls
+```
+
+`scripts/drive_needs_review.mjs` records 23 checks on the review list, its
+details, keys, focus, narrow drawer and refresh. Start a new renderer driver
+from it and `scripts/harness/page.mjs`, which holds what two drivers now
+share: `createPage` (real clicks and keys, waits that dump the page when they
+give up, key spies, `ready()` after a reload) and `stubFetch`.
+
+- **Rows that must match the files are saved after the scan.** A `Path` seed
+  copies only `library.db`, with no files behind it, so the start-up scan
+  would prune the tracks. Seed with a `SyntheticLibrary`, wait until
+  `/api/v1/tracks` lists every track, then run a small child under
+  `run.daemon.env` that opens the scratch `library.db`
+  (`kamp846_seed_child.py`). The daemon gets no notice of another process's
+  write, so the driver reloads the renderer first.
+- **`stubFetch` can pass a request through.** `answer` returning null sends it
+  to the daemon, so only the one pick that would ask MusicBrainz is stubbed.
+  `hold` keeps any request out for as long as a check needs.
+- **`Emulation.setDeviceMetricsOverride` sizes the page** for a container-query
+  layout, without resizing the real window.
+- **An empty run is a control.** The same tree with no reviews must fail every
+  check about a review. The mutants: no refresh on `library.changed` fails the
+  three checks that change a review from outside, and a `stopPropagation` in
+  the view fails only the key-spy check.
 
 ### What is guaranteed, and how
 

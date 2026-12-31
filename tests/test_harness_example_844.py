@@ -39,8 +39,10 @@ def test_every_harness_wait_dumps_the_page_before_giving_up() -> None:
         if "throw new Error(" in ln and "await" in ln
     ]
     assert bare == [], "route a failed wait through giveUp(), which dumps state"
-    for evidence in ("stub.served", "elementFromPoint", "Log.entryAdded"):
-        assert evidence in source, evidence
+    assert "stub.served" in source
+    page = (ex.DRIVER.parent / "harness" / "page.mjs").read_text(encoding="utf-8")
+    for evidence in ("elementFromPoint", "Log.entryAdded", "stubState()"):
+        assert evidence in page, evidence
 
 
 def test_expected_failures_are_pinned() -> None:

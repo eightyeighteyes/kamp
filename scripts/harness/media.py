@@ -23,6 +23,8 @@ import mutagen.flac
 import mutagen.id3 as id3
 import mutagen.mp3
 
+from kamp_core.mp3_recording_mbid import set_recording_mbid
+
 from .isolation import REPO_ROOT
 
 #: Below this a track is never gapless: the daemon's lookahead guard window
@@ -193,6 +195,15 @@ def set_mp3_date(path: Path, date: str) -> None:
     """Replace one synthetic MP3's date (TDRC), e.g. a split-album case (KAMP-844)."""
     tags = id3.ID3(str(path))
     tags.setall("TDRC", [id3.TDRC(encoding=3, text=date)])
+    tags.save(str(path))
+
+
+def set_mp3_mbids(path: Path, *, release: str, recording: str) -> None:
+    """Give one synthetic MP3 its MusicBrainz IDs, as Kamp writes them (KAMP-846)."""
+    tags = id3.ID3(str(path))
+    desc = "MusicBrainz Album Id"
+    tags.setall(f"TXXX:{desc}", [id3.TXXX(encoding=3, desc=desc, text=release)])
+    set_recording_mbid(tags, recording)
     tags.save(str(path))
 
 

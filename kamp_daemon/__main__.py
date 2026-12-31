@@ -1556,6 +1556,11 @@ def _cmd_daemon(
 
     _mb_broker = _mb_broker_mod.start_for_daemon()
 
+    def _review_fetch_release(mbid: str) -> Any:
+        from .review_worker import fetch_release
+
+        return fetch_release(mbid)
+
     app = create_app(
         index=index,
         engine=engine,
@@ -1605,6 +1610,9 @@ def _cmd_daemon(
         mb_search_fn=search_release_candidates,
         mb_release_fn=lookup_release_by_mbid,
         genre_fetch_fn=_genre_fetch_fn,
+        # KAMP-845: "pick another release" (one request, through the broker
+        # at INTERACTIVE priority like the picker's lookups).
+        review_fetch_release=_review_fetch_release,
     )
 
     # KAMP-717: is the WebSocket sink actually backing up in a live session? The

@@ -94,6 +94,18 @@ The dialog's decisions are pure functions in `shared/mbDialogState.ts` (rows, co
 - **A narrow window is a container query plus `data-detail-open`,** so the side panels count too. The drawer is `display`, not an animation.
 - **Adding a tab after Library changed the KAMP-795 layout check.** Its LEGACY name and expected strip list the tabs in between; update both with the next view.
 
+## Acting on Needs Review — KAMP-847
+`shared/reviewActions.ts` holds the rules (what a key does, when Accept is off, what a reply means, the undo stack, the words), `shared/reviewSession.ts` the state and every sequence (queue, accept, undo, batch). `createReviewSession({ get, set, api, isShowing, now, delay })` takes its requests and its clock as arguments, so `node --test` runs whole sequences with no store and no component.
+- **Removing one auto-repeat guard is not enough to see it matter.** A held Enter acts twice: through the view's key handler, and natively, by pressing the focused button again. `keyAction` answers `'block'` (prevent the default, do nothing) for a repeated Enter anywhere in the view, and the dialog blocks held Enter and Space. The harness holds Enter in both places.
+- **The confirm dialog is rendered by App, not by the view.** React events bubble through a portal to the React parent, so the view's own keys would run under the dialog.
+- **Push the undo entry at the key press, not at the reply.** Ctrl+Z during a slow write would otherwise take back the action before it.
+- **An accept that wrote nothing is taken back with `/reopen`, never `/undo`.** Undo would try to revert what the import wrote.
+- **A row the user filed must not be reported as "changed".** The session remembers the ids it removed, with the newest list read that was out at the time; a read no newer than that may still list them.
+- **Use `aria-disabled`, not `disabled`, for a button that goes off for a moment.** Accept is off while the next album loads, and a disabled button drops the focus of whoever pressed it.
+- **One live region says everything.** Each toast being a `role="status"` as well read every message twice.
+- **`useDialogKeys` is the one dialog key listener** (the KAMP-844 stop and the focus trap). `UndoToast` is the one Undo toast. Use both rather than copying the MusicBrainz dialog or the album page.
+- **App's Space shortcut calls `preventDefault`, so Space never presses a focused button in a view** (older than this ticket; Enter does).
+
 ## Sandboxed iframes (community extensions)
 
 - **srcdoc iframes inherit the parent document's CSP** — even if the srcdoc has its own `<meta http-equiv=Content-Security-Policy>`, the parent's CSP overrides script-src. To allow an inline script, hash-whitelist it in the parent CSP (`'sha256-...'` in `src/renderer/index.html`). Recompute the hash every time the shim changes: `node -e "const s='...';console.log('sha256-'+require('crypto').createHash('sha256').update(s,'utf8').digest('base64'))"`.

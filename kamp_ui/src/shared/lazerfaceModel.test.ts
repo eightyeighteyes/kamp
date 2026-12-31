@@ -13,6 +13,8 @@ import {
   MAX_POS_RATE,
   MAX_SIZE_RATE,
   MORPH_S,
+  ORIGIN_MARGIN,
+  PERIOD_RANGE_S,
   POSITION_INDICES,
   SIZE_INDICES,
   STATE,
@@ -92,6 +94,118 @@ test('beams fan inward and upward from the bottom corners', () => {
   }
 })
 
+/** How far a uv point lies outside the unit pane (0 or less: inside or on it). */
+function outside(x: number, y: number): number {
+  return Math.max(-x, x - 1, -y, y - 1)
+}
+
+function originsOffscreen(s: Float64Array, label: string): void {
+  for (let f = 0; f < 2; f++) {
+    const x = s[STATE.ORIGINS + f * 2]
+    const y = s[STATE.ORIGINS + f * 2 + 1]
+    assert.ok(outside(x, y) >= ORIGIN_MARGIN - 1e-12, `${label} fan ${f} origin (${x}, ${y})`)
+  }
+}
+
+test('fan origins are always off the pane, by at least ORIGIN_MARGIN', () => {
+  assert.ok(ORIGIN_MARGIN >= 0.1, 'far enough that the convergence point is never seen')
+  for (let seed = 0; seed < 500; seed++) {
+    const layout = makeLayout(seed)
+    for (let i = 0; i < 100; i++) originsOffscreen(elementState(layout, i * 37.1), `seed ${seed}`)
+  }
+  originsOffscreen(stillFrame(), 'still frame')
+})
+
+test('fan origins stay off the pane through a re-seed morph', () => {
+  for (let seed = 0; seed < 100; seed++) {
+    const m = new LayoutMorph(seed)
+    let t = 10 + seed
+    m.retarget(seed + 5000, t, true)
+    for (let i = 0; i < Math.ceil(MORPH_S / DT) + 2; i++) {
+      m.tick(DT)
+      t += DT
+      originsOffscreen(m.state(t), `seed ${seed} morph frame ${i}`)
+    }
+  }
+})
+
+/** Does the ray from `o` along `d` (pane-height space) touch the pane [0, aspect] x [0, 1]? */
+function rayHitsPane(ox: number, oy: number, dx: number, dy: number, aspect: number): boolean {
+  let lo = 0
+  let hi = Infinity
+  for (const [o, d, max] of [
+    [ox, dx, aspect],
+    [oy, dy, 1]
+  ]) {
+    if (Math.abs(d) < 1e-12) {
+      if (o < 0 || o > max) return false
+      continue
+    }
+    const a = (0 - o) / d
+    const b = (max - o) / d
+    lo = Math.max(lo, Math.min(a, b))
+    hi = Math.min(hi, Math.max(a, b))
+  }
+  return lo <= hi
+}
+
+test('rayHitsPane: positive and negative controls', () => {
+  assert.ok(rayHitsPane(0.5, -0.2, 0, 1, 1), 'straight up through the middle')
+  assert.ok(!rayHitsPane(-0.1, -0.2, -0.6, 0.8, 1), 'up and away from the pane')
+  assert.ok(!rayHitsPane(0.1, -0.3, 0.995, 0.1, 1), 'too shallow: passes under the far corner')
+  assert.ok(rayHitsPane(0.1, -0.3, 0.995, 0.1, 4), 'the same ray reaches a wide pane')
+})
+
+test('with the origins off the pane, every beam still crosses it, at any aspect', () => {
+  for (let seed = 0; seed < 200; seed++) {
+    const layout = makeLayout(seed)
+    for (let i = 0; i < 40; i++) {
+      const s = elementState(layout, i * 15.3)
+      for (const aspect of [1, 16 / 9, 2, 2.5]) {
+        for (let j = 0; j < BEAMS; j++) {
+          const a = s[STATE.BEAMS + j]
+          assert.ok(Math.sin(a) > 0, 'beams fan upward')
+          const f = j < BEAMS / 2 ? 0 : 1
+          const ox = s[STATE.ORIGINS + f * 2] * aspect
+          const oy = s[STATE.ORIGINS + f * 2 + 1]
+          assert.ok(
+            rayHitsPane(ox, oy, Math.cos(a), Math.sin(a), aspect),
+            `seed ${seed} t=${i * 15.3} aspect ${aspect} beam ${j} angle ${a}`
+          )
+        }
+      }
+    }
+  }
+})
+
+test('motion is slow: every period is at least two minutes', () => {
+  assert.ok(PERIOD_RANGE_S[0] >= 120)
+  for (let seed = 0; seed < 200; seed++) {
+    const l = makeLayout(seed)
+    const periods = [
+      ...l.fans.flatMap((fan) => fan.beams.map((b) => b.sweep.period)),
+      l.grid.turn.period,
+      l.grid.slideX.period,
+      l.grid.slideY.period
+    ]
+    for (const p of periods) assert.ok(p >= 120 && p <= PERIOD_RANGE_S[1], `seed ${seed} ${p}`)
+  }
+})
+
+test('across many seeds, ten minutes of motion stays under the calm bound', () => {
+  assert.ok(CALM_ANGLE_RATE <= 0.025 && CALM_POS_RATE <= 0.01, 'half the first build')
+  for (let seed = 0; seed < 200; seed++) {
+    const layout = makeLayout(seed)
+    let prev = elementState(layout, 0)
+    for (let t = 1; t <= 600; t += 1) {
+      const s = elementState(layout, t)
+      assert.ok(maxDiff(prev, s, ANGLE_INDICES) <= CALM_ANGLE_RATE + 1e-12, `seed ${seed} t=${t}`)
+      assert.ok(maxDiff(prev, s, POSITION_INDICES) <= CALM_POS_RATE + 1e-12, `seed ${seed} t=${t}`)
+      prev = s
+    }
+  }
+})
+
 test('motion is continuous and calm: no element moves faster than the calm bound', () => {
   for (const seed of [1, 2, 3, 4, 5]) {
     const layout = makeLayout(seed)
@@ -105,13 +219,13 @@ test('motion is continuous and calm: no element moves faster than the calm bound
   }
 })
 
-test('beams do sweep: over a couple of minutes every beam moves visibly', () => {
+test('beams do sweep: over a few minutes every beam moves visibly', () => {
   const layout = makeLayout(11)
   const a = elementState(layout, 0)
   let moved = Infinity
   for (let j = 0; j < BEAMS; j++) {
     let most = 0
-    for (let t = 0; t < 150; t += 1) {
+    for (let t = 0; t < 300; t += 1) {
       most = Math.max(
         most,
         Math.abs(elementState(layout, t)[STATE.BEAMS + j] - a[STATE.BEAMS + j])

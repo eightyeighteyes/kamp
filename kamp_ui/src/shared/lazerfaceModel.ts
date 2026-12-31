@@ -22,8 +22,11 @@ const TAU = Math.PI * 2
 export const FANS = 2
 export const BEAMS_PER_FAN = 7
 export const BEAMS = FANS * BEAMS_PER_FAN
-/** Every sweep and drift period is drawn from this range: slow, and never in step. */
-export const PERIOD_RANGE_S: [number, number] = [60, 150]
+/**
+ * Every sweep and drift period is drawn from this range: slow, and never in step.
+ * Doubled from the first build's 60-150 s after review asked for slower motion.
+ */
+export const PERIOD_RANGE_S: [number, number] = [120, 300]
 /** Seconds for one element to cycle through all five palette slots. */
 export const COLOUR_CYCLE_S = 40
 /** Seconds a re-seed takes to ease from the old layout to the new one. */
@@ -31,8 +34,8 @@ export const MORPH_S = 3
 
 // Bounds the tests hold the motion to (rad/s, uv units/s, pane heights/s).
 /** Natural motion, outside a morph: beams sweep, they don't swing. */
-export const CALM_ANGLE_RATE = 0.05
-export const CALM_POS_RATE = 0.02
+export const CALM_ANGLE_RATE = 0.025
+export const CALM_POS_RATE = 0.01
 /** Including a morph. smoothstep peaks at 1.5x the mean rate over MORPH_S. */
 export const MAX_ANGLE_RATE = 1.2
 export const MAX_POS_RATE = 0.6
@@ -43,6 +46,27 @@ export const MAX_SIZE_RATE = 0.05
  * makes a colour jump; a new album's colours arrive through the base's crossfade.
  */
 export const COLOUR_PHASES: readonly number[] = [0, 0.5, 0.25]
+
+/**
+ * How far below the pane (uv, pane heights) every fan origin sits. Off the pane
+ * by construction, so a fan's convergence point is never seen: beams enter from
+ * the bottom edge as wide beams.
+ */
+export const ORIGIN_MARGIN = 0.15
+
+// The left fan's origin (the right fan mirrors it): below the pane, near the
+// corner. Origins don't move, and a morph blends two points in this box, which
+// stays in it.
+const ORIGIN_X: [number, number] = [0.04, 0.15]
+const ORIGIN_Y: [number, number] = [-0.3, -ORIGIN_MARGIN]
+// The left fan's beam angles (rad, CCW from +x). Each beam lies within
+// centre +- (spread / 2 + 0.02 jitter + 0.16 sweep), here 0.39..1.69 rad. From
+// any origin in the box above that still enters the pane through its bottom edge
+// at every aspect >= 1: a beam reaches y = 0 at x = X + |Y| cot(angle), which is
+// >= 0 while angle <= pi/2 + atan(0.04 / 0.3) = 1.70, and <= the width while
+// angle >= atan(0.3 / 0.85) = 0.34. A test sweeps seeds, times and aspects.
+const FAN_CENTRE: [number, number] = [0.3 * Math.PI, 0.36 * Math.PI]
+const FAN_SPREAD: [number, number] = [0.18 * Math.PI, 0.24 * Math.PI]
 
 // The rest frame's layout, used for reduced motion.
 const STILL_SEED = 867
@@ -80,11 +104,11 @@ export function makeLayout(seed: number): Layout {
   })
 
   // Angles are drawn for the left fan (up and to the right); the right fan is its
-  // mirror, applied in elementState. The ranges keep every beam pointing up into
-  // the pane: the lowest is about 0.11 rad above the horizon.
+  // mirror, applied in elementState. See FAN_CENTRE for why every beam crosses
+  // the pane from an origin below it.
   const fans: Fan[] = []
   for (let f = 0; f < FANS; f++) {
-    const spread = range(0.2 * Math.PI, 0.34 * Math.PI)
+    const spread = range(FAN_SPREAD[0], FAN_SPREAD[1])
     const beams: Fan['beams'] = []
     for (let j = 0; j < BEAMS_PER_FAN; j++) {
       beams.push({
@@ -93,9 +117,9 @@ export function makeLayout(seed: number): Layout {
       })
     }
     fans.push({
-      x: range(-0.02, 0.16),
-      y: range(-0.04, 0.12),
-      centre: range(0.28 * Math.PI, 0.42 * Math.PI),
+      x: range(ORIGIN_X[0], ORIGIN_X[1]),
+      y: range(ORIGIN_Y[0], ORIGIN_Y[1]),
+      centre: range(FAN_CENTRE[0], FAN_CENTRE[1]),
       beams
     })
   }

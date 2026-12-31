@@ -34,12 +34,15 @@ uniform float uArtShown;
 ${GLSL_TITLE_MASK}
 ${GLSL_ART_SKIP}
 
+// The origins sit at least ORIGIN_MARGIN below the pane, so a beam has already
+// travelled 0.15-0.4 pane heights where it enters: spread and fade are tuned for
+// that (wider beams, a longer fade, so they aren't dimmer than the first build's).
 const float BEAM_W = 0.0022;       // beam core width at the origin, pane heights
-const float BEAM_SPREAD = 0.002;   // extra core width per pane height travelled
+const float BEAM_SPREAD = 0.006;   // extra core width per pane height travelled
 const float BEAM_GLOW = 0.012;     // halo radius, pane heights
 const float BEAM_A = 0.6;          // core opacity
 const float BEAM_HALO_A = 0.16;    // halo opacity
-const float BEAM_FADE = 1.4;       // pane heights over which a beam fades out
+const float BEAM_FADE = 1.8;       // pane heights over which a beam fades out
 const float BEAM_COL_STEP = 0.18;  // palette slots between neighbouring beams in a fan
 
 const float GRID_W = 0.0012;       // grid line width, pane heights

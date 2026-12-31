@@ -54,10 +54,15 @@ Now Playing's "Copy Bandcamp link" read only the library album's `album_url`, so
 - **A context menu that renders nothing must not swallow the right-click.** Return before `preventDefault` when there is no target, as the handler already did.
 - **Stub `navigator.clipboard.writeText` over CDP and read back what it was given.** That checks the copied value, not just that a menu item exists, and it never touches the real clipboard.
 
-## Following an album the server renamed — KAMP-838
-Re-check can rename the open album: it strips "(Disc 1)" or joins an album artist. The page has to move to the new key, but only after the rescan lists it, because opening it earlier shows no tracks.
+## Following an album the server renamed — KAMP-838, KAMP-884
+Re-check can rename the open album: it strips "(Disc 1)" or joins an album artist. The store does the following (`applyRecheck`, `refreshOpenAlbum`, `loadTracks`); the rules are `renameFollow`, `renameStep` and `mayShowTracks` in `shared/recheck.ts`.
+- **Record the rename before the request goes out.** The daemon renames, scans and sends `library.changed` before it answers Apply, so a reload can find the old name empty while the client still knows nothing. KAMP-838's effect, set from the answer, left an empty page in between.
+- **"The new name is listed" does not mean the rename happened.** It may be an album the user has had all along. Move once the old name is gone, or once Apply has answered.
+- **Swap the album and its tracks in one `set`.** `selectAlbum` first shows the new page with no tracks.
+- **Check every tracks reply against the album that is open now.** Reloads overlap, and a late, empty answer about the old name would clear the renamed page.
+- **A dialog about an album keeps the key it was opened with.** Given the page's live album, the Re-check dialog previewed again when the page moved and lost its result. Moving anywhere but the rename's target closes it.
 - **There is no vitest.** `npm test` is `node --test` over `src/main` and `src/shared`. Put a component's decisions (grouping, button state, which album to follow) in `src/shared/<name>.ts` and test them there. The component keeps only rendering and fetches.
-- **Scope a "do it once the data arrives" effect with the key it started from, rather than clearing state in the effect.** `react-hooks/set-state-in-effect` is a lint error. Store `{ from, to }`, and act only while the open album is still `from`. Once the page moves, to the target or anywhere else, the effect can never fire again.
+- **Scope a "do it once the data arrives" step with the key it started from** (`{ from, to }`), and act only while the open album is still `from`. `react-hooks/set-state-in-effect` is a lint error, so clearing state in an effect is not an option.
 
 ## Shared MusicBrainz comparison pieces — KAMP-843
 `FieldDiffRow`, `SegmentedChoice`, `ReasonChip` and `CandidateNav` (components/) are prop-driven: no store, no fetches, no selection state. Their rules live in `assets/mb-compare.css`; the pure logic is `shared/mbCompare.ts`. Bulk choice (KAMP-844) and Needs Review (KAMP-846) build on them.
@@ -105,6 +110,14 @@ The dialog's decisions are pure functions in `shared/mbDialogState.ts` (rows, co
 - **One live region says everything.** Each toast being a `role="status"` as well read every message twice.
 - **`useDialogKeys` is the one dialog key listener** (the KAMP-844 stop and the focus trap). `UndoToast` is the one Undo toast. Use both rather than copying the MusicBrainz dialog or the album page.
 - **App's Space shortcut calls `preventDefault`, so Space never presses a focused button in a view** (older than this ticket; Enter does).
+
+## What the Re-check dialog says — KAMP-884
+Every sentence comes from `shared/recheck.ts` (`outcomeBanner`, `changeLine`, `releaseLine`, `overwriteLine`, `resultSummary`), so `node --test` covers the wording against the plan.
+- **Promise only what the daemon will do.** `creates_review` says the outcome asks for a review; `review_dismissed` says the user dismissed this album and it stays so. With the first alone, the dialog promised a Needs Review entry that never came.
+- **Apply is on with nothing to write when it records a review** (`applyAllowed`). A "no match" hold is exactly that.
+- **"Not sure enough" is false of an album MusicBrainz never answered about.** The hold's words branch on its reason.
+- **An error's `detail` is a string or `{ code, message }`.** `errorMessage` reads both; reading only the string hid every coded refusal.
+- **`MusicBrainzWait` is the one "MusicBrainz is down" banner**, for this dialog and Needs Review. Its countdown stays out of the live region, or a screen reader reads every second.
 
 ## Sandboxed iframes (community extensions)
 

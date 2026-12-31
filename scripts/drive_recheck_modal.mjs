@@ -213,6 +213,7 @@ await withKamp(async (app) => {
       const at = await look()
       return at.album === album && at.rows === rows
     }, ms)
+  /** *extra* is for the reader; a name it shared with a part would hide the part. */
   const result = (parts, extra = {}) => ({
     ok: Object.values(parts).every(Boolean),
     detail: JSON.stringify({ ...parts, ...extra })
@@ -307,7 +308,7 @@ await withKamp(async (app) => {
         badge: await until(async () => (await badge()) === had + 1, RELOAD),
         untouched: same(bytes('Modal Nowhere'), before)
       },
-      { at, summary, had }
+      { at, after: summary, had }
     )
   })
   await step(STAYS, async () => {
@@ -466,7 +467,7 @@ await withKamp(async (app) => {
         refused: refused > before,
         cooldown: asked().length === refused
       },
-      { at, counting }
+      { at, button: counting }
     )
   })
   await step(STAND_IN, async () => {

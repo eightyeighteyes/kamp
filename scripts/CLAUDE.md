@@ -104,6 +104,13 @@ Read the README's Evidence section (E13-E21) and worked example 6 (`kamp862_pipe
 - **Arm a cross-cutting mutant with a sentinel.** A watcher loop or a re-staling scan disturbs every later check. The harness touches `arm-loop`/`arm-rescan` just before the phase, the mutant acts only once it exists, and each fails exactly one check.
 - **`kamp test-notify` puts a real notification on the user's screen.** The harness runs the same pipeline items through `run_in_subprocess` with a recording callback in a guarded child instead.
 
+## Holding the daemon's answer, not only the request — KAMP-884
+Read the README's KAMP-884 worked example (`kamp884_recheck_modal`).
+- **A request held at the request stage has not happened yet.** To see the page between the daemon's work and its answer, hold the reply (`stubFetch({ holdReply })`). A held request is the tool for the opposite order: something else happens first.
+- **Set a hold after the helper that resets the page.** The reset lets everything go, so a hold set before it is gone by the click. Pass it in (`openDialog(album, hold)`).
+- **Preview the fixtures through the API before the first Electron run.** Three-track albums scored `low_confidence_match`; five made every outcome the planned one. That took seconds, and no Electron run was spent on it.
+- **Moving the page's clock does not move the daemon's.** The MusicBrainz cooldown is a real minute, so the check that takes MusicBrainz down comes last.
+
 ## The Review API harness — KAMP-845
 Read the README's worked example 8 (`kamp845_review_api`).
 - **A mutant whose effect the end state hides is not a harness control.** The plan's "drop `expected_hash`" mutant changes only what a reader sees between the write and `finish_apply`, which sets the status itself. It stays a unit test (a scan paused inside the writer); pick controls whose damage reaches the files or the response.

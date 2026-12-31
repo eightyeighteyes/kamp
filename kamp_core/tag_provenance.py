@@ -175,28 +175,64 @@ def genre_key(text: str) -> tuple[str, ...]:
     return tuple(sorted({g.strip().casefold() for g in text.split(";") if g.strip()}))
 
 
-def recheck_written(result: Mapping[str, Any]) -> set[tuple[str, str]]:
-    """(rel path, tag field) Re-check's apply result says it wrote.
+def _recheck_tag_field(name: str) -> str | None:
+    """The tag field a Re-check change names, local patch or MusicBrainz.
 
-    Empty unless the unit was applied: a stale or skipped unit wrote
-    nothing, whatever its plan listed.
+    Both use the evidence's names (KAMP-863), which KAMP-839's
+    ``PROVENANCE_FIELD`` maps; read at call time, because album_evidence
+    imports this module. Totals and the compilation flag map to None.
+    """
+    from .album_evidence import PROVENANCE_FIELD  # noqa: PLC0415
+
+    return PROVENANCE_FIELD.get(name)
+
+
+def recheck_written_sources(
+    result: Mapping[str, Any],
+) -> dict[tuple[str, str], TagSource]:
+    """(rel path, tag field) -> source, for what Re-check's apply wrote.
+
+    ``mb`` for a MusicBrainz value (``written[].mb_fields``, KAMP-863),
+    ``heuristic`` for a local repair. Empty unless the unit was applied: a
+    stale or skipped unit wrote nothing, whatever its plan listed.
     """
     if result.get("status") != "applied":
-        return set()
-    return {
-        (str(w["path"]), name)
-        for w in result.get("written", [])
-        for name in (from_patch_field(str(f)) for f in w.get("fields", []))
-        if name is not None
-    }
+        return {}
+    out: dict[tuple[str, str], TagSource] = {}
+    for w in result.get("written", []):
+        mb = set(w.get("mb_fields", []))
+        for f in w.get("fields", []):
+            name = _recheck_tag_field(str(f))
+            if name is not None:
+                out[(str(w["path"]), name)] = "mb" if f in mb else "heuristic"
+    return out
+
+
+def recheck_written(result: Mapping[str, Any]) -> set[tuple[str, str]]:
+    """(rel path, tag field) Re-check's apply result says it wrote."""
+    return set(recheck_written_sources(result))
+
+
+def recheck_plan_sources(
+    data: Mapping[str, Any],
+) -> list[tuple[str, str, TagSource]]:
+    """(rel path, tag field, source) for every change in a Re-check plan's JSON.
+
+    The exact pending rows an apply of this plan leaves (KAMP-840): ``mb``
+    for a MusicBrainz change, ``heuristic`` for a local one.
+    """
+    out: list[tuple[str, str, TagSource]] = []
+    for f in data.get("files", []):
+        for change in f.get("changes", []):
+            name = _recheck_tag_field(str(change.get("field", "")))
+            if name is not None:
+                source: TagSource = (
+                    "mb" if change.get("source") == "musicbrainz" else "heuristic"
+                )
+                out.append((str(f["path"]), name, source))
+    return out
 
 
 def recheck_plan_fields(data: Mapping[str, Any]) -> list[tuple[str, str]]:
     """(rel path, tag field) for every change in a Re-check plan's JSON."""
-    out: list[tuple[str, str]] = []
-    for f in data.get("files", []):
-        for change in f.get("changes", []):
-            name = from_patch_field(str(change.get("field", "")))
-            if name is not None:
-                out.append((str(f["path"]), name))
-    return out
+    return [(rel, name) for rel, name, _ in recheck_plan_sources(data)]

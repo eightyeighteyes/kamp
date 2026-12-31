@@ -1,4 +1,4 @@
-"""KAMP-838: ``kamp recheck``.
+"""KAMP-838: ``kamp recheck --local-only`` (KAMP-863 kept it as is).
 
 Real scratch DB and files; the daemon is a fake ``post`` (no test ever
 connects to a port). Preview writes nothing; --apply hands off to the
@@ -59,7 +59,7 @@ def _run(
     index, lib = library
     out, err = io.StringIO(), io.StringIO()
     code = run_recheck(
-        RecheckOptions(**opts),
+        RecheckOptions(**{"local_only": True, **opts}),
         index=index,
         library_path=lib,
         state_dir=tmp_path / "state",

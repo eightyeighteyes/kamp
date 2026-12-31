@@ -328,6 +328,31 @@ and production's eight inner tries fail R8; resolve-on-partial fails R5;
 overwriting user fields fails R10; no token check fails R6.
 `tests/test_harness_example_845.py` pins the mutants and the fixtures.
 
+### 9. KAMP-863 Re-check decides by evidence (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp863_recheck_evidence --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp863_recheck_evidence --controls
+```
+
+Example 6's daemon, stand-in and cache, with eight albums written straight
+into the scratch library and scanned (never imported): a clean search match,
+a year conflict, one not in the catalogue, a Picard-tagged album (by MBID),
+one with a `user` artist set through the PATCH endpoint, a Bandcamp-owned one
+(`albums.sale_item_id`), one whose lookup the cache forces to 503 on demand,
+and a held one with a ranked release (every length 40 s off). E1 previews
+(outcome and reasons, nothing written, no review row), E2 applies with zero
+MusicBrainz requests, E3 reviews and a Review-API undo, E4 holds write no
+MusicBrainz ids, E5 the `user: true` mark and the overwrite, E6 the real
+`kamp recheck --all --apply` beside a UI preview (and a UI token from before
+the run still applies), E7 the shared cooldown and an offline apply, E8 the
+latency and request count of each preview path (the musicbrainzngs 1/s limit
+stays on, so these are real-rate numbers), E9 scans per apply and a review
+that survives a rescan. `--controls`: origin/main, a re-looking apply, no
+review, a hold that writes the release, no user mark, a UI preview in the
+CLI pool, and no cooldown. `tests/test_harness_example_863.py` pins the
+mutants and the fixtures.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control

@@ -21,6 +21,7 @@ import re
 import secrets
 import sys
 import threading as _threading
+import time as _time
 import uuid as _uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -61,7 +62,8 @@ from kamp_core.discovery_api import (
 )
 from kamp_core.playability import first_playable, playable_now
 from kamp_core.playback import MpvPlaybackEngine, PlaybackQueue
-from kamp_core.review_api import register_review_routes
+from kamp_core.recheck_cache import RecheckPreviewCache
+from kamp_core.review_api import MusicBrainzGate, register_review_routes
 from kamp_core.wishlist_api import register_wishlist_routes, wishlist_art_response
 from kamp_core.wishlist_identity import parse_wishlist_uri
 from kamp_core.proxy_hosts import (
@@ -70,11 +72,9 @@ from kamp_core.proxy_hosts import (
     strict_https_host,
 )
 from kamp_core.tag_provenance import (
-    RECHECK_FIELDS,
     TagSource,
     display_edits,
     genre_key,
-    recheck_written,
     user_edits,
 )
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
@@ -772,6 +772,10 @@ class RecheckApplyRequest(BaseModel):
     album_artist: str
     album: str
     token: str
+    #: KAMP-863: ``kamp recheck --local-only``'s apply. Its plan is the
+    #: KAMP-838 local one, which the server re-plans and compares, so it
+    #: needs no cached preview. Every other apply does.
+    local_only: bool = False
 
 
 class AlbumTagsRequest(BaseModel):
@@ -1808,10 +1812,20 @@ def create_app(
     # modified events would schedule a second, debounced scan; suppressing
     # after the write is too late. Signature: (paths: list[Path]) -> None
     app.state.before_tags_rewrite = None
-    # KAMP-838: runs a Re-check plan/apply, (op, unit, token=, locked=) ->
-    # JSON. None means the daemon's spawn worker (imported lazily: kamp_core
-    # must not import kamp_daemon at module level). Tests set an inline one.
+    # KAMP-838/863: runs a Re-check plan/apply in a child, the signature of
+    # kamp_daemon.recheck_worker.run_recheck_in_subprocess: plan -> (json,
+    # lookup), apply -> {"result", "baselines", "rereads", "review"}. None
+    # means that spawn worker (imported lazily: kamp_core must not import
+    # kamp_daemon at module level). Tests set an inline one.
     app.state.recheck_runner = None
+    # KAMP-863: previews by token, so an apply writes the preview's own
+    # lookup (two pools: a CLI run never evicts a UI preview).
+    app.state.recheck_cache = RecheckPreviewCache()
+    # KAMP-845's MusicBrainz cooldown, shared by the Review API's fetches and
+    # Re-check's previews since KAMP-863: one per process, so a failure seen
+    # by either refuses the other's clicks too.
+    mb_gate = MusicBrainzGate()
+    app.state.musicbrainz_gate = mb_gate
     # KAMP-845: the Review API's write phases, (plan) -> results. None means
     # the daemon's spawn workers (kamp_daemon.review_worker, imported lazily
     # for the same reason as recheck_runner). Tests set inline ones.
@@ -2618,23 +2632,39 @@ def create_app(
         return {"ok": True}
 
     # ------------------------------------------------------------ Re-check
-    # KAMP-838. Sync handlers, so FastAPI runs them on its thread pool and the
-    # event loop never waits on the directory listing or the spawn child.
-    # Applies are exclusive: two over one unit would each pass the token check
-    # and race on the same files. Previews take no lock because they write
-    # nothing, and the UI can legitimately send two at once (React StrictMode
-    # in dev, a double click); refusing the second showed the user a 409 in
-    # place of the result.
-    _recheck_lock = _threading.Lock()
+    # KAMP-838, decided by evidence since KAMP-863. Sync handlers, so FastAPI
+    # runs them on its thread pool and the event loop never waits on the
+    # directory listing, the spawn child or MusicBrainz.
+    #
+    # Previews take no lock: they write nothing, and the UI can legitimately
+    # send two at once (React StrictMode in dev, a double click). A CLI
+    # preview is single-flight (a second one gets 409), so a `kamp recheck
+    # --all` loop can't queue several BATCH lookups ahead of a UI preview.
+    # Applies are exclusive per unit root: two over one unit would each pass
+    # the token check and race on the same files, but a CLI run over one
+    # album must not refuse a UI apply of another.
+    #
+    # MusicBrainz from a click (KAMP-808): the preview checks the shared
+    # gate's cooldown before it spawns anything. During a cooldown nothing
+    # is sent and the album previews as held, "MusicBrainz could not be
+    # reached", with retry_after. A lookup that could not reach MusicBrainz
+    # starts the cooldown; a refused preview never extends it, and neither
+    # does a slow one (see recheck_worker.PLAN_TIMEOUT_SECONDS).
+    _recheck_locks: dict[str, _threading.Lock] = {}
+    _recheck_locks_guard = _threading.Lock()
+    _recheck_cli_preview = _threading.Lock()
 
-    def _recheck_run(op: str, unit: Any, **kwargs: Any) -> dict[str, Any]:
+    def _recheck_unit_lock(root: str) -> _threading.Lock:
+        with _recheck_locks_guard:
+            return _recheck_locks.setdefault(root, _threading.Lock())
+
+    def _recheck_run(op: str, unit: Any, **kwargs: Any) -> Any:
         runner = app.state.recheck_runner
         if runner is None:
             from kamp_daemon.recheck_worker import run_recheck_in_subprocess
 
             runner = run_recheck_in_subprocess
-        result: dict[str, Any] = runner(op, unit, **kwargs)
-        return result
+        return runner(op, unit, **kwargs)
 
     def _recheck_unit(album_artist: str, album: str) -> Any:
         from kamp_core.recheck import build_units, unit_for_album
@@ -2670,68 +2700,166 @@ def create_app(
             LibraryScanner(index).scan(lib_path)
         _notify_library_changed()
 
-    def _leave_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
-        # Bookkeeping must never stop a repair: a lost row reads as import.
-        try:
-            index.add_pending_tag_sources(
-                (root / rel, name, "heuristic") for rel, name in pairs
-            )
-        except Exception:
-            logger.warning("Recording Re-check tag sources failed", exc_info=True)
+    def _recheck_before_write(paths: list[Path]) -> None:
+        before = getattr(app.state, "before_tags_rewrite", None)
+        if before is not None:
+            before(paths)
 
-    def _drop_recheck_sources(root: Path, pairs: list[tuple[str, str]]) -> None:
+    def _recheck_mark_user(unit: Any, data: dict[str, Any]) -> None:
+        """KAMP-863: Re-check may overwrite a user edit (the user's call);
+        the preview says which of its changes do."""
+        from kamp_core.recheck import mark_user_edits
+
+        ids = {rel: tid for rel, tid in zip(unit.files, unit.track_ids) if tid}
         try:
-            index.discard_pending_tag_sources((root / rel, name) for rel, name in pairs)
+            sources = index.tag_sources_for(ids.values())
         except Exception:
-            logger.warning("Dropping Re-check tag sources failed", exc_info=True)
+            logger.warning("Reading tag sources for Re-check failed", exc_info=True)
+            return
+        mark_user_edits(data, {rel: sources.get(tid, {}) for rel, tid in ids.items()})
+
+    def _recheck_plan(unit: Any, origin: str) -> tuple[dict[str, Any], Any]:
+        from kamp_core.recheck_lookup_types import RecheckLookup
+
+        left = mb_gate.retry_after()
+        given = RecheckLookup.unavailable(left) if left > 0 else None
+        data, lookup = _recheck_run(
+            "plan",
+            unit,
+            lookup=given,
+            priority="batch" if origin == "cli" else "interactive",
+        )
+        if (
+            lookup is not None
+            and lookup.requested
+            and lookup.lookup == "failed"
+            and given is None
+        ):
+            # MusicBrainz could not be reached: nothing more is sent from a
+            # click until the cooldown ends. The preview it answered says so.
+            wait = mb_gate.start_cooldown(lookup.retry_after or None)
+            data.setdefault("musicbrainz", {})["retry_after"] = wait
+        return data, lookup
 
     @app.post("/api/v1/albums/recheck/preview")
-    def recheck_preview(album_artist: str, album: str) -> dict[str, Any]:
-        """What Re-check would change on this album's files. Writes nothing."""
-        return _recheck_run("plan", _recheck_unit(album_artist, album))
+    def recheck_preview(
+        album_artist: str, album: str, origin: Literal["ui", "cli"] = "ui"
+    ) -> dict[str, Any]:
+        """What Re-check would change on this album's files, and why. Writes nothing.
+
+        KAMP-863: the outcome (auto-fix, fix and flag, hold) and its reasons,
+        the matched release, each change's source (``local`` or
+        ``musicbrainz``) and ``user: true`` on a field the user edited.
+        """
+        unit = _recheck_unit(album_artist, album)
+        cli = origin == "cli"
+        if cli and not _recheck_cli_preview.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "cli_preview_running",
+                    "message": "Another kamp recheck preview is running.",
+                },
+            )
+        started = _time.monotonic()
+        try:
+            data, lookup = _recheck_plan(unit, origin)
+        finally:
+            if cli:
+                _recheck_cli_preview.release()
+        # Measured for KAMP-863 (the harness and the user's own timing read
+        # this line); keep the wording or update them with it.
+        logger.info(
+            "Re-check preview of %s took %.2f s (origin=%s, outcome=%s,"
+            " musicbrainz=%s)",
+            unit.root,
+            _time.monotonic() - started,
+            origin,
+            data.get("outcome") or data.get("skip") or "local",
+            "asked" if lookup is not None and lookup.requested else "not asked",
+        )
+        _recheck_mark_user(unit, data)
+        if data.get("token") and not data.get("skip"):
+            app.state.recheck_cache.put(
+                data["token"], unit=unit, lookup=lookup, plan=data, origin=origin
+            )
+        return data
+
+    def _recheck_apply_run(
+        unit: Any, token: str, locked: list[str], lookup: Any
+    ) -> Any:
+        return _recheck_run("apply", unit, token=token, locked=locked, lookup=lookup)
+
+    def _preview_expired() -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "code": "preview_expired",
+                "message": "This preview has expired. Re-check the album again.",
+            },
+        )
 
     @app.post("/api/v1/albums/recheck/apply")
     def recheck_apply(req: RecheckApplyRequest) -> dict[str, Any]:
         """Write the preview named by ``req.token``, then rescan once.
 
         409 when the files changed since the preview (the user would get
-        writes they never saw) or another Re-check is running. The playing
-        and queued-next files are left alone and listed as skipped.
+        writes they never saw), the preview is no longer held
+        (``preview_expired``: never a silent re-plan, which could pick
+        another release), a Review accept or undo is writing the album, or
+        another Re-check of the same album is running. The playing and
+        queued-next files are left alone and listed as skipped. A flagged
+        or held album gets a review row (KAMP-863).
         """
-        if not _recheck_lock.acquire(blocking=False):
+        from kamp_core.recheck_apply import RecheckBusy, apply_recheck
+
+        unit = _recheck_unit(req.album_artist, req.album)
+        if req.local_only:
+            # KAMP-838's apply: re-plan locally and compare the token.
+            plan, lookup = _recheck_run("plan", unit, local_only=True)
+            if plan.get("token") != req.token:
+                raise HTTPException(
+                    status_code=409, detail="Files changed since the preview"
+                )
+        else:
+            entry = app.state.recheck_cache.get(req.token)
+            if entry is None or not entry.unit.holds(req.album_artist, req.album):
+                raise _preview_expired()
+            if entry.unit != unit:
+                # A file came or went since the preview: its plan is stale.
+                raise HTTPException(
+                    status_code=409, detail="Files changed since the preview"
+                )
+            plan, lookup = entry.plan, entry.lookup
+        lock = _recheck_unit_lock(unit.root)
+        if not lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Re-check is already running")
-        left: list[tuple[str, str]] = []
         try:
-            unit = _recheck_unit(req.album_artist, req.album)
-            # KAMP-840: the apply re-plans in a child process, so which fields
-            # it will write is only known after. Leave heuristic for every
-            # field Re-check can write, before the write (a scan may land
-            # mid-apply), then drop what it did not write.
-            left = [(rel, name) for rel in unit.files for name in RECHECK_FIELDS]
-            _leave_recheck_sources(Path(unit.root), left)
-            before = getattr(app.state, "before_tags_rewrite", None)
-            if before is not None:
-                try:
-                    before([Path(unit.root) / rel for rel in unit.files])
-                except Exception:
-                    logger.exception("before_tags_rewrite callback raised")
-            result = _recheck_run(
-                "apply", unit, token=req.token, locked=_recheck_locked_paths()
+            result = apply_recheck(
+                index,
+                unit,
+                token=req.token,
+                plan=plan,
+                lookup=lookup,
+                run_apply=_recheck_apply_run,
+                locked=_recheck_locked_paths(),
+                before_write=_recheck_before_write,
             )
-        except BaseException:
-            if left:
-                _drop_recheck_sources(Path(unit.root), left)
-            raise
+        except RecheckBusy:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "review_write_running",
+                    "message": "A review of this album is being written. Try again shortly.",
+                },
+            )
         finally:
-            _recheck_lock.release()
-        written = recheck_written(result)
-        _drop_recheck_sources(
-            Path(unit.root), [pair for pair in left if pair not in written]
-        )
+            lock.release()
         if result.get("status") == "stale":
             raise HTTPException(
                 status_code=409, detail="Files changed since the preview"
             )
+        app.state.recheck_cache.pop(req.token)
         if result.get("written"):
             root = Path(result["root"])
             _recheck_rescan([root / w["path"] for w in result["written"]])
@@ -5769,6 +5897,7 @@ def create_app(
         write_accept=_review_accept_writer,
         write_undo=_review_undo_writer,
         before_write=_review_before_write,
+        gate=mb_gate,
     )
 
     return app

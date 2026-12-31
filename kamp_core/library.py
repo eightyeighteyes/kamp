@@ -4917,6 +4917,82 @@ class LibraryIndex:
         self._flush_review_notice()
         return rid
 
+    def save_recheck_review(
+        self,
+        track_ids: "Iterable[int]",
+        payload: Mapping[str, Any],
+        changes: "Iterable[cr.ReviewChange | Mapping[str, Any]]" = (),
+    ) -> int:
+        """Store a re-checked album's review; return its id. Commits.
+
+        KAMP-863: *payload* is ``recheck.review_payload``'s (the decision,
+        the album's evidence, ``not_undoable``, the candidates), read through
+        :func:`review_evidence` like an import's pending row. Every active
+        review of the tracks is superseded in the same transaction (its
+        un-undone changes carried forward, so undo still restores the state
+        before both), because Re-check's write has just made them stale.
+        """
+        self._require_store()
+        ids = list(dict.fromkeys(int(t) for t in track_ids))
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            replaces = sorted({m["review_id"] for m in self._active_memberships(ids)})
+            rid = self._save_review_locked(
+                ids,
+                decision=payload["decision"],
+                evidence=review_evidence(payload),
+                candidate_mbid=str(payload.get("candidate_mbid", "")),
+                changes=changes,
+                replaces=replaces,
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            self._drop_review_notice()
+            raise
+        self._review_changed()
+        self._flush_review_notice()
+        return rid
+
+    def claim_reviews_for_recheck(self, track_ids: "Iterable[int]") -> list[int] | None:
+        """Take the write claim of every active review of *track_ids*.
+
+        KAMP-863 review F9: a Re-check apply writes the same files a Review
+        accept or undo does, so it takes the same claim (``write_claim =
+        'recheck'``) and an accept or undo meanwhile is refused, as is this
+        call while one of them runs (None). [] when no review holds the
+        tracks (nothing to race) or the store is unavailable. Commits.
+        """
+        if not self._curation_tables_present():
+            return []
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            ids = sorted(
+                {m["review_id"] for m in self._active_memberships(list(track_ids))}
+            )
+            for rid in ids:
+                if not self._take_write_claim(rid, cr.CLAIM_RECHECK):
+                    self._conn.rollback()
+                    return None
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return ids
+
+    def release_recheck_claims(self, review_ids: "Iterable[int]") -> None:
+        """Release the claims :meth:`claim_reviews_for_recheck` took. Commits."""
+        ids = list(review_ids)
+        if not ids:
+            return
+        ph = ",".join("?" * len(ids))
+        self._conn.execute(
+            "UPDATE curation_reviews SET undo_claimed_at = NULL, write_claim = NULL"
+            f" WHERE id IN ({ph}) AND write_claim = ?",
+            (*ids, cr.CLAIM_RECHECK),
+        )
+        self._conn.commit()
+
     def _save_review_locked(
         self,
         track_ids: "Iterable[int]",
@@ -5210,14 +5286,7 @@ class LibraryIndex:
             for uri, name, old, new in payload.get("changes", [])
             if uri in resolved
         ]
-        evidence = {
-            "album": payload.get("evidence"),
-            "not_undoable": list(payload.get("not_undoable", [])),
-            # KAMP-845 (evidence version 2): the import's top ranked
-            # releases. A row an older pipeline left has none, and reads as
-            # a version 1 row would (the best release in the evidence).
-            "candidates": list(payload.get("candidates", [])),
-        }
+        evidence = review_evidence(payload)
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             if (
@@ -14625,6 +14694,24 @@ def _decision_json(decision: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise TypeError(f"a decision must be a mapping, got {type(data).__name__}")
     return data
+
+
+def review_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """A review row's ``evidence`` from a writer's payload.
+
+    The one shape for every writer of a flagged album's review: the import's
+    pending row (KAMP-862) and Re-check's apply (KAMP-863) both pass their
+    payload's ``evidence`` (the album's), ``not_undoable`` and
+    ``candidates`` through here, so the Review API reads them alike.
+    """
+    return {
+        "album": payload.get("evidence"),
+        "not_undoable": list(payload.get("not_undoable", [])),
+        # KAMP-845 (evidence version 2): the top ranked releases. A row an
+        # older pipeline left has none, and reads as a version 1 row would
+        # (the best release in the evidence).
+        "candidates": list(payload.get("candidates", [])),
+    }
 
 
 def _review_change(value: "cr.ReviewChange | Mapping[str, Any]") -> cr.ReviewChange:

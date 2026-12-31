@@ -163,6 +163,8 @@ REVIEW_DROPPED = "review_dropped"
 #: An accept of this album holds the write claim (undo's own words would
 #: say "undo", which is not what is running).
 ACCEPT_IN_PROGRESS = "accept_in_progress"
+#: A Re-check apply of this album holds the write claim (KAMP-863).
+RECHECK_IN_PROGRESS = "recheck_in_progress"
 
 #: Every refusal code, stable on the wire (KAMP-845 shows the words).
 REFUSALS: tuple[str, ...] = (
@@ -180,6 +182,7 @@ REFUSALS: tuple[str, ...] = (
     RELEASE_NOT_FOUND,
     REVIEW_DROPPED,
     ACCEPT_IN_PROGRESS,
+    RECHECK_IN_PROGRESS,
 )
 
 REFUSAL_TEXT: Mapping[str, str] = {
@@ -197,6 +200,8 @@ REFUSAL_TEXT: Mapping[str, str] = {
     RELEASE_NOT_FOUND: "MusicBrainz has no release with that ID.",
     REVIEW_DROPPED: "This album is no longer under review.",
     ACCEPT_IN_PROGRESS: "Kamp is already writing this album's changes.",
+    # Working wording, flagged for the user's confirmation (KAMP-863).
+    RECHECK_IN_PROGRESS: "Re-check is writing this album's tags. Try again shortly.",
 }
 
 # ---------------------------------------------------------------- the list
@@ -254,6 +259,8 @@ def primary_reason(reasons: Iterable[str]) -> str:
 #: the kind says which one a refusal should name.
 CLAIM_UNDO = "undo"
 CLAIM_ACCEPT = "accept"
+#: Re-check's apply (KAMP-863) writes the same files, so it takes the claim too.
+CLAIM_RECHECK = "recheck"
 
 
 class ReleaseUnavailable(Exception):
@@ -275,6 +282,8 @@ class ReleaseNotFound(Exception):
 
 def claim_refusal(kind: str | None) -> ProposalCheck:
     """The refusal for a claim another writer holds (undo unless said)."""
+    if kind == CLAIM_RECHECK:
+        return refuse(RECHECK_IN_PROGRESS)
     return refuse(ACCEPT_IN_PROGRESS if kind == CLAIM_ACCEPT else UNDO_IN_PROGRESS)
 
 

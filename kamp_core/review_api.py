@@ -121,10 +121,18 @@ class MusicBrainzGate:
         self._busy = threading.Lock()
 
     def retry_after(self) -> float:
+        """Seconds left in the cooldown (0: MusicBrainz may be asked)."""
         with self._lock:
             return max(0.0, self._until - self.clock())
 
-    def _start_cooldown(self, retry_after: float | None) -> float:
+    def start_cooldown(self, retry_after: float | None = None) -> float:
+        """Start (or restart) the cooldown; the seconds it lasts.
+
+        Public since KAMP-863: Re-check's preview checks :meth:`retry_after`
+        before it spawns a lookup and calls this when the lookup could not
+        reach MusicBrainz, so the Review API and Re-check share one cooldown.
+        Never call it for a refused request (KAMP-808).
+        """
         wait = max(self.cooldown, retry_after or 0.0)
         with self._lock:
             self._until = self.clock() + wait
@@ -155,11 +163,11 @@ class MusicBrainzGate:
                     " cooling down",
                     self.deadline,
                 )
-                raise CoolingDown(self._start_cooldown(None))
+                raise CoolingDown(self.start_cooldown(None))
             error = box.get("error")
             if isinstance(error, cr.ReleaseUnavailable):
                 logger.warning("MusicBrainz release fetch failed: %s", error)
-                raise CoolingDown(self._start_cooldown(error.retry_after))
+                raise CoolingDown(self.start_cooldown(error.retry_after))
             if error is not None:
                 raise error
             value: tuple[ae.ReleaseValues, str] = box["value"]

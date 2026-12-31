@@ -310,7 +310,24 @@ class Proposal:
         return not any(t.changes for t in self.tracks)
 
 
-def _same(name: str, current: Any, proposed: Any) -> bool:
+def column_changes(
+    release: ae.ReleaseValues, column: str, current: Any, proposed: Any
+) -> bool:
+    """Whether writing *proposed* to a track's *column* is a real change.
+
+    The one rule for a MusicBrainz write over a library track, shared by
+    the Review API's proposals and Re-check (KAMP-863), so an accepted
+    review and a re-checked album agree on what "already right" means.
+    """
+    if column == "disc_number" and not current and len(release.audio_media) == 1:
+        # "Disc 1 of 1" on a file with no disc says nothing new, and
+        # undo can never clear a number again (cannot_clear_number), so
+        # an accepted album would never read fully undone.
+        return False
+    return not same_value(column, current, proposed)
+
+
+def same_value(name: str, current: Any, proposed: Any) -> bool:
     """Exact equality, with a missing value read as its column's empty one.
 
     Not ``album_evidence._same``'s normalised text: a case-only difference
@@ -343,7 +360,6 @@ def track_proposal(release: ae.ReleaseValues, member: MemberTrack) -> TrackPropo
         if track is not None
         else ae.release_level_values(release)
     )
-    single_disc = len(release.audio_media) == 1
     changes: dict[str, tuple[Any, Any]] = {}
     kept: list[str] = []
     for name, value in proposed.items():
@@ -351,12 +367,7 @@ def track_proposal(release: ae.ReleaseValues, member: MemberTrack) -> TrackPropo
         if column is None or column not in cr.UNDOABLE_FIELDS:
             continue
         current = member.values.get(column)
-        if column == "disc_number" and not current and single_disc:
-            # "Disc 1 of 1" on a file with no disc says nothing new, and
-            # undo can never clear a number again (cannot_clear_number), so
-            # an accepted album would never read fully undone.
-            continue
-        if _same(column, current, value):
+        if not column_changes(release, column, current, value):
             continue
         if not mb_may_overwrite(parse_source(member.sources.get(column))):
             kept.append(column)

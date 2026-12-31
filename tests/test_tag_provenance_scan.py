@@ -8,6 +8,7 @@ scan again (the KAMP-759 lesson) and asserts after the second scan.
 from __future__ import annotations
 
 import os
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -20,6 +21,7 @@ from kamp_core.library import (
     LibraryIndex,
     LibraryScanner,
     Track,
+    read_indexable_track,
     write_title_to_file,
 )
 from kamp_core.tag_provenance import TAG_FIELDS
@@ -315,3 +317,72 @@ def test_a_download_merged_into_its_stream_keeps_the_users_title(
     scanner.scan(lib)
     assert index.get_track_by_id(stream_id).title == "Mine"  # type: ignore[union-attr]
     assert index.tag_sources(stream_id)["title"] == "user"
+
+
+def test_an_overlapping_upsert_waits_and_keeps_the_pending_mb_rows(
+    tmp_path: Path,
+    make_audio: MakeAudio,
+    index: LibraryIndex,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A guard, green on main (KAMP-873): the ticket suspected a second scan
+    # could take a new track's pending rows between the first scan's take and
+    # its upsert. _upsert_many holds BEGIN IMMEDIATE across both, so the peer
+    # waits. Pausing A inside its take proves it: B must not finish meanwhile,
+    # and A's take must still find the rows. (The real loss was the view
+    # rebuild race, tests/test_library_view_rebuild.py.)
+    db = tmp_path / "library.db"
+    # A blank album (the KAMP-789 lesson): with a named album, step 1's album
+    # INSERT starts the write transaction before the id_map read, which hides
+    # a missing BEGIN IMMEDIATE.
+    path = _file(make_audio, tmp_path / "lib" / "x.mp3", album="", album_artist="")
+    index.add_pending_tag_sources([(path, "title", "mb"), (path, "track_number", "mb")])
+    track = read_indexable_track(path)
+    assert track is not None and track.album == ""
+
+    real_take = LibraryIndex._take_pending_tag_sources
+    paused, release = threading.Event(), threading.Event()
+    a_ident: list[int] = []
+
+    def take(self: LibraryIndex, uris: Any) -> Any:
+        if threading.get_ident() in a_ident and not paused.is_set():
+            paused.set()
+            release.wait(5)
+        return real_take(self, uris)
+
+    monkeypatch.setattr(LibraryIndex, "_take_pending_tag_sources", take)
+    errors: list[BaseException] = []
+    # Opened up front: an open rebuilds the view under the write lock, so an
+    # open inside the threads would make B wait on the open, not the upsert.
+    # Each thread then gets its own connection lazily, with no rebuild.
+    peers = [LibraryIndex(db), LibraryIndex(db)]
+
+    def upsert(peer: LibraryIndex, record: bool) -> None:
+        if record:
+            a_ident.append(threading.get_ident())
+        try:
+            peer.upsert_many([track])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    a = threading.Thread(target=upsert, args=(peers[0], True))
+    a.start()
+    try:
+        assert paused.wait(5), "A never reached its take"
+        b = threading.Thread(target=upsert, args=(peers[1], False))
+        b.start()
+        b.join(0.3)
+        assert b.is_alive(), "B's upsert ran inside A's transaction"
+    finally:
+        release.set()
+        a.join(60)
+    b.join(60)
+    for peer in peers:
+        peer.close()
+
+    assert errors == []
+    tracks = index.all_tracks()
+    assert len(tracks) == 1
+    sources = index.tag_sources(tracks[0].id)
+    assert (sources["title"], sources["track_number"]) == ("mb", "mb")
+    assert _pending(index) == []

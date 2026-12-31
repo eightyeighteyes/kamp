@@ -120,6 +120,12 @@ await withKamp(async (app) => {
 
   // 4. Restart into Playlists.
   await app.reload({ afterLoad: () => app.waitFor(`${TABS}.length >= 3`, 'tabs after reload', 30000) })
+  // The tab, not the pane: Library shows an .album-grid-container too, and it
+  // is what is on screen until the saved view arrives.
+  await app.waitFor(
+    `${TABS}.some((b) => b.classList.contains('active') && b.textContent.trim() === 'Playlists')`,
+    'the restored Playlists tab'
+  )
   await app.waitForSelector('.view-pane--active .album-grid-container', 'restored pane')
   check((await activeTab()) === 'Playlists', 'a reload restores the Playlists view', await activeTab())
 

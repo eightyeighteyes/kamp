@@ -117,12 +117,13 @@ class TestFileVersion:
     def test_it_moves_with_the_mtime_and_with_the_size(self, tmp_path: Path) -> None:
         f = tmp_path / "x"
         f.write_bytes(b"abc")
-        os.utime(f, ns=(1, 1))
+        # Whole seconds: NTFS keeps mtimes in 100 ns ticks, so closer times collapse.
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))
         first = te.file_version(f)
-        os.utime(f, ns=(2, 2))
+        os.utime(f, ns=(2_000_000_000, 2_000_000_000))
         touched = te.file_version(f)
         f.write_bytes(b"abcd")
-        os.utime(f, ns=(2, 2))
+        os.utime(f, ns=(2_000_000_000, 2_000_000_000))
         assert len({first, touched, te.file_version(f)}) == 3
 
     def test_a_missing_file_has_none(self, tmp_path: Path) -> None:

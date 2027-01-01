@@ -319,6 +319,10 @@ class MusicBrainzCache:
             return status, ctype, body
 
 
+#: A status and headers the server answers itself, without the cache.
+Answer = tuple[int, dict[str, str]]
+
+
 @dataclass(frozen=True)
 class CacheRequest:
     """One request a client made to the cache server (KAMP-854)."""
@@ -344,10 +348,19 @@ class CacheServer:
     only one cache can hold a directory, so a stage that must prove what
     *it* asked for (a beets pass) takes ``len(requests)`` before it starts
     and reads :meth:`requests_since` after.
+
+    *answer* (KAMP-895) may answer a request itself, by its path: a 503 with
+    a Retry-After, now and then or always. Unlike the cache's ``force`` it
+    sees every request, in order, and sets headers. None lets it through.
     """
 
-    def __init__(self, cache: MusicBrainzCache) -> None:
+    def __init__(
+        self,
+        cache: MusicBrainzCache,
+        answer: Callable[[str], Answer | None] | None = None,
+    ) -> None:
         self.cache = cache
+        self.answer = answer
         self.requests: list[CacheRequest] = []
         self._log_lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -368,7 +381,12 @@ class CacheServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - http.server API
                 at = time.time()
-                if not self.path.startswith("/ws/2/"):
+                headers: dict[str, str] = {}
+                own = outer.answer(self.path) if outer.answer is not None else None
+                if own is not None:
+                    status, headers = own
+                    ctype, body = "application/json", b'{"error": "busy"}'
+                elif not self.path.startswith("/ws/2/"):
                     status, ctype, body = 400, "text/plain", b"not a /ws/2 path"
                 else:
                     status, ctype, body = cache.get(self.path)
@@ -384,6 +402,8 @@ class CacheServer:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
+                for name, value in headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 

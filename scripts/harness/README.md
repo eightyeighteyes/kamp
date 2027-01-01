@@ -235,9 +235,9 @@ priority mutant must fail B3, and a no-restart mutant B4.
 
 The same daemon, stand-in and guard hooks as examples 4 and 5, plus two:
 the cache forces H7's lookup to 503 and H7b's to 400 (`MusicBrainzCache(
-force=)`), and `KAMP_HARNESS_MB_INNER_RETRIES=1` makes musicbrainzngs try
-once per broker call, so a forced 503 costs 4 requests and about 7 s, not
-32 requests and minutes. The knob rewrites `BrokerConfig.__init__`'s
+force=)`), and `KAMP_HARNESS_MB_INNER_RETRIES=1` makes one broker call one
+try, so a forced 503 costs 1 request and no wait, not up to 20 requests over
+90 s. The knob rewrites `BrokerConfig.__init__`'s
 default (a frozen dataclass binds it at class creation, so the class
 attribute does nothing) and writes `markers/broker-config.<pid>` with the
 value a fresh `BrokerConfig()` reads; KNOB fails unless the daemon and a
@@ -313,18 +313,18 @@ mutants and the pure checks.
 .venv/bin/python -m scripts.harness.examples.kamp845_review_api --controls
 ```
 
-Example 6's daemon, stand-in and cache (`KAMP_HARNESS_MB_INNER_RETRIES=1`),
-with its own seven albums (five held with every length 40 s off, one not in
+Example 6's daemon, stand-in and cache (production's retries, no knob), with
+its own seven albums (five held with every length 40 s off, one not in
 the catalogue, one flagged for a year conflict), then `/api/v1/reviews` over
 HTTP only: R1 list and badge, R2 an item's diff and candidates, R3 accept
 (MBIDs on disk, the DB current at the response, at most one scan), R4 undo,
 R5 a partial failure (one file read-only) and a retry that writes only it
 (mtimes), R6 a tag edited between GET and accept (409, then the new token),
 R7 a deleted file (dropped, `tracks_missing`), R8 a pick of an MBID the
-cache forces to 503 (one request, `retry_after`, nothing sent in the
-cooldown), R9 `library.changed` on dismiss and restore, R10 a `user` artist
-that survives accept. `--controls`: no cooldown, the `_mb_call` retry loop
-and production's eight inner tries fail R8; resolve-on-partial fails R5;
+cache forces to 503 (at most 8 requests, `retry_after` inside 20 s, nothing
+sent after the answer or in the cooldown), R9 `library.changed` on dismiss and restore, R10 a `user` artist
+that survives accept. `--controls`: no cooldown and no click limit fail
+R8; resolve-on-partial fails R5;
 overwriting user fields fails R10; no token check fails R6.
 `tests/test_harness_example_845.py` pins the mutants and the fixtures.
 
@@ -352,6 +352,29 @@ that survives a rescan. `--controls`: origin/main, a re-looking apply, no
 review, a hold that writes the release, no user mark, a UI preview in the
 CLI pool, and no cooldown. `tests/test_harness_example_863.py` pins the
 mutants and the fixtures.
+
+### 10. KAMP-895 a busy MusicBrainz is asked again (committed, process and daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp895_busy_retries --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp895_busy_retries --compare
+.venv/bin/python -m scripts.harness.examples.kamp895_busy_retries --controls
+```
+
+`CacheServer(answer=)` refuses requests itself, in the order they come, with
+a 503 and the Retry-After a scenario asks for. Waits and the 1 request/s
+limit are real. `kamp895_lookup_child.py` runs under `harness_env` with the
+tree under test first on `PYTHONPATH` and starts that tree's real broker
+process; ten of them run side by side, each with its own server. L1 waits
+follow Retry-After, L2 never under 1 s, L3 spacing over every request of 20
+lookups, L4 at most one of those fails, L5 a lookup gives up after about 90 s,
+L6 Retry-After 30 is one request, L7 a refused pick ends inside 20 s and then
+sends nothing, L8 a pick stuck behind an import is never sent late, L9 mixed
+failures stay within 32 requests. Then one daemon: D1 an album imported under
+shedding is written, D2 a refused pick over HTTP, D3 the import's spacing.
+`--compare` prints the before/after table. `--controls` runs the commit
+before KAMP-895 and six HEAD mutants, one per protection (about 45 minutes).
+`tests/test_harness_example_895.py` pins the mutants and the pure checks.
 
 ## Windows notes
 

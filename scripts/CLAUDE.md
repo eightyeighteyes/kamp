@@ -115,7 +115,15 @@ Read the README's KAMP-884 worked example (`kamp884_recheck_modal`).
 Read the README's worked example 8 (`kamp845_review_api`).
 - **A mutant whose effect the end state hides is not a harness control.** The plan's "drop `expected_hash`" mutant changes only what a reader sees between the write and `finish_apply`, which sets the status itself. It stays a unit test (a scan paused inside the writer); pick controls whose damage reaches the files or the response.
 - **A harness that edits through Kamp's endpoints must scan before the next write.** The edit endpoints leave the stored mtime behind, and accept answers `files_changed` until a scan.
-- **Count requests at the cache key for a click.** One forced 503 is one request on the branch, four with `_mb_call`'s loop, eight with production's inner retries; the count tells the three apart where a status code can't.
+- **Count requests at the cache key for a click, and again after the answer.** A busy click is at most 8 requests and none once it is answered (KAMP-895); a status code can't tell that from a call that is still sending.
+
+## Measuring waits against a busy server — KAMP-895
+Read the README's worked example 10 (`kamp895_busy_retries`).
+- **Measure spacing over every request the server saw, across calls.** Gaps inside one lookup looked right on a build that sent the next lookup's request 0.02 s after the last retry.
+- **Refuse by request number, from a seed, at the ingress** (`CacheServer(answer=)`). Both trees then meet the same answers in the same order, so a before/after differs only in the waiting. The cache's `force=` can't say "now and then" or send a Retry-After.
+- **A `Retry-After: 1` scenario can't show the 1 s floor.** It needs a `Retry-After: 0` of its own, or the no-floor mutant passes.
+- **Ask a spawned broker where its code came from.** Its log records carry `pathname`, and the child fails when that is outside the tree under test.
+- **Run scenarios side by side, one server and one broker each.** Ten real-time scenarios take as long as the slowest.
 
 ## A daemon harness on macOS dev can sync live; worktrees have no venv — KAMP-806
 - **A scratch `HOME` does not isolate a real daemon from Bandcamp.** `core.start()` starts the Syncer, which calls `sync_once()` immediately. On macOS dev the session can come from the Login Keychain (the ctypes path, KAMP-743), and pointing `HOME` at a scratch dir doesn't change that. A "scratch" daemon can therefore walk the live collection, spending the `fancollection` budget (KAMP-637/639) and possibly raising a keychain prompt. For behaviour that doesn't need the sync, run the real `create_app` under uvicorn on a free port, over a `LibraryIndex` on a scratch DB copy, with `requests.Session.get`/`post` patched to raise. Give the mocked engine a real `PlaybackState`, or the WS accept frame fails on its first `>` comparison.

@@ -1,6 +1,6 @@
 """KAMP-845: the Review API daemon harness stays able to fail.
 
-A ``--controls`` run is seven daemon runs, so it is a manual step
+A ``--controls`` run is six daemon runs, so it is a manual step
 (scripts/harness/README.md). This pins what keeps it meaningful: each
 mutant's edit still matches exactly once in the file it names, every
 control is expected to fail named checks, and the fixtures carry the
@@ -27,7 +27,7 @@ def test_each_mutant_edit_matches_exactly_once() -> None:
 
 def test_every_control_fails_named_checks_and_the_branch_none() -> None:
     assert k845.EXPECTED_FAILURES["branch"] == set()
-    assert set(k845.EXPECTED_FAILURES) == {"branch", *k845.MUTANTS, k845.KNOB_OFF}
+    assert set(k845.EXPECTED_FAILURES) == {"branch", *k845.MUTANTS}
     for tree, names in k845.EXPECTED_FAILURES.items():
         assert names <= set(k845.CHECKS), tree
         if tree != "branch":

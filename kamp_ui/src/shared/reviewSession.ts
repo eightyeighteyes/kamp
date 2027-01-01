@@ -128,6 +128,8 @@ export type ReviewsState = {
   away: boolean
   /** The receipt has been on screen, so leaving ends the sitting. */
   receiptSeen: boolean
+  /** Goes up with each accept, at the press; the detail card settles on it. */
+  accepted: number
 }
 
 export const INITIAL_REVIEWS: ReviewsState = {
@@ -152,7 +154,8 @@ export const INITIAL_REVIEWS: ReviewsState = {
   focus: 0,
   sorted: {},
   away: false,
-  receiptSeen: false
+  receiptSeen: false,
+  accepted: 0
 }
 
 export type ReviewSession = {

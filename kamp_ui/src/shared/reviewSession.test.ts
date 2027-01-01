@@ -871,6 +871,37 @@ test('a receipt that is waiting on return is read out then', async () => {
   assert.equal(t.state().said.text, RECEIPT)
 })
 
+// ---------------------------------------------------------------- the settle (KAMP-852)
+
+test('each accept asks for one settle, at the press and with the move', async () => {
+  const t = await opened([1, 2, 3, 4])
+  const release = t.hold('accept', 1)
+  t.history.length = 0
+  t.session.acceptReview(1)
+  assert.equal(t.state().accepted, 1)
+  assert.equal(t.state().selectedId, 2)
+  release()
+  await t.settle()
+  assert.equal(t.state().accepted, 1)
+  t.session.extendReviewRange(1)
+  t.session.askBatch('accept')
+  assert.equal(t.state().accepted, 1)
+  t.session.confirmBatch()
+  assert.equal(t.state().accepted, 2) // one for the batch
+})
+
+test('a blocked accept, a dismissal and a skip ask for none', async () => {
+  const t = setup([1, 2, 3])
+  t.over.set(1, { musicbrainz: { available: false, retry_after: 30 } })
+  await t.session.loadReviews()
+  await t.session.openReview(1)
+  t.session.acceptReview(1)
+  t.session.dismissReviews([2])
+  t.session.skipReviews([3])
+  await t.settle()
+  assert.equal(t.state().accepted, 0)
+})
+
 test('an album that leaves while the dialog is open leaves the batch', async () => {
   const t = await opened([1, 2, 3])
   t.session.extendReviewRange(1)

@@ -288,6 +288,26 @@ class TestPauseResume:
                 syncer.pause()
                 assert syncer._thread is None or not syncer._thread.is_alive()
 
+    def test_pause_before_the_wake_clear_does_not_sleep(self, tmp_path: Path) -> None:
+        """A pause() landing just before the loop clears _wake is not lost.
+
+        Its wake-up is wiped by the clear, so the loop must not sleep out the
+        whole interval with the stop event already set.
+        """
+        syncer = Syncer(_make_config(tmp_path, poll_interval=60))
+        real_clear = syncer._wake.clear
+
+        def pause_then_clear() -> None:
+            syncer.pause()
+            real_clear()
+
+        with patch.object(syncer, "sync_once"):
+            with patch.object(syncer._wake, "clear", side_effect=pause_then_clear):
+                with patch.object(syncer._wake, "wait") as wait:
+                    syncer._run()
+
+        wait.assert_not_called()
+
     def test_pause_when_no_thread_is_safe(self, tmp_path: Path) -> None:
         """pause() is safe when no polling thread was ever started."""
         syncer = Syncer(_make_config_no_bandcamp(tmp_path))

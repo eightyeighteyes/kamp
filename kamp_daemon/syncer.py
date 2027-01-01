@@ -889,7 +889,10 @@ class Syncer:
                 # interval 0 still performs its single iteration.
                 logger.info("Bandcamp polling disabled; syncer thread exiting.")
                 break
-            self._wake.wait(timeout=interval)
+            # A pause()/stop() landing before the clear() above had its wake-up
+            # wiped, so check the stop event rather than sleep on _wake alone.
+            if not self._stop_event.is_set():
+                self._wake.wait(timeout=interval)
 
 
 def logout() -> None:

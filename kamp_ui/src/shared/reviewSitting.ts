@@ -50,7 +50,10 @@ export function sittingView(s: SittingState): SittingView {
   const listed = new Set(rows.map((r) => r.id))
   const skipped = new Set(s.skipped)
   const left = rows.filter((r) => skipped.has(r.id)).length
-  const filed = Object.keys(s.sorted).length > 0
+  const filings = Object.keys(s.sorted).length
+  const filed = filings > 0
+  // Skipped rows are left too, so this agrees with the "N left." toast.
+  const total = rows.length + filings
   // The list can lose an album before the reply that counts it.
   const writing = Object.keys(s.busy)
     .map(Number)
@@ -59,6 +62,9 @@ export function sittingView(s: SittingState): SittingView {
   return {
     receipt: done ? receiptText(s.sorted, left) : null,
     pending: rows.length === 0 && (writing || (s.away && filed)),
-    count: null
+    count:
+      rows.length > 0
+        ? { text: `${rows.length} of ${total} left`, fraction: filings / total }
+        : null
   }
 }

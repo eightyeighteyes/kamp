@@ -106,7 +106,7 @@ function lastChecked(receivedAt: number): string {
 export function ReviewList(): React.JSX.Element {
   const reviews = useStore((s) => s.reviews)
   const { filter, groups, loaded, failed, receivedAt, selectedId, range } = reviews
-  const { receipt, pending } = sittingView(reviews)
+  const { receipt, pending, count } = sittingView(reviews)
   const loadReviews = useStore((s) => s.loadReviews)
   const setReviewFilter = useStore((s) => s.setReviewFilter)
   const tooltip = useTooltip()
@@ -122,6 +122,7 @@ export function ReviewList(): React.JSX.Element {
     <div className="review-list" data-review-state={state}>
       <div className="review-list__header">
         <h1 className="review-list__title">Needs Review</h1>
+        {count && <span className="review-list__count">{count.text}</span>}
         <button
           className="mb-filter__btn"
           aria-pressed={dismissed}
@@ -131,6 +132,12 @@ export function ReviewList(): React.JSX.Element {
           Dismissed
         </button>
       </div>
+      {/* The count says it; the rule is the same thing drawn. */}
+      {count && (
+        <div className="review-list__rule" aria-hidden="true">
+          <div className="review-list__filled" style={{ width: `${count.fraction * 100}%` }} />
+        </div>
+      )}
       {state === 'rows' && failed && (
         <div className="review-list__note" role="status">
           Couldn’t refresh this list. {retry}

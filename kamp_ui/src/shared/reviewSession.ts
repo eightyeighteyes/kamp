@@ -123,6 +123,10 @@ export type ReviewsState = {
    * so a retry, a batch or an undo can't count one twice.
    */
   sorted: Record<number, Filing>
+  /** The view has been left, and the list not read since it came back. */
+  away: boolean
+  /** The receipt has been on screen, so leaving ends the sitting. */
+  receiptSeen: boolean
 }
 
 export const INITIAL_REVIEWS: ReviewsState = {
@@ -145,7 +149,9 @@ export const INITIAL_REVIEWS: ReviewsState = {
   said: { key: 0, text: '' },
   confirm: null,
   focus: 0,
-  sorted: {}
+  sorted: {},
+  away: false,
+  receiptSeen: false
 }
 
 export type ReviewSession = {
@@ -153,6 +159,12 @@ export type ReviewSession = {
   // badge, and the list and the open item when the view is showing.
   refreshReviews: () => Promise<void>
   loadReviews: () => Promise<void>
+  /** The view came on screen: read the list. */
+  visitReviews: () => Promise<void>
+  /** The view left the screen, for another tab, a search or the editor. */
+  leaveReviews: () => void
+  /** The view is showing the receipt. */
+  seeReceipt: () => void
   setReviewFilter: (filter: ReviewFilter) => void
   selectReview: (id: number, openDrawer: boolean) => void
   /** Shift-click: everything from the anchor to *id*. */
@@ -729,6 +741,9 @@ export function createReviewSession({
         set(() => ({ failed: true }))
       }
     },
+    visitReviews: async () => {},
+    leaveReviews: () => {},
+    seeReceipt: () => {},
     setReviewFilter: (filter) => {
       if (filter === get().filter) return
       set(() => emptied(filter))

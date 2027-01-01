@@ -17,7 +17,9 @@ const REQUIRED: Pair[] = [
   { id: 'mbSafe/surface', fg: (t) => t.mbSafe, bg: (t) => t.surface },
   { id: 'error/surface', fg: (t) => t.error, bg: (t) => t.surface },
   // The neutral reason chip is text on a surfaceHover pill.
-  { id: 'text/surfaceHover', fg: (t) => t.text, bg: (t) => t.surfaceHover }
+  { id: 'text/surfaceHover', fg: (t) => t.text, bg: (t) => t.surfaceHover },
+  // A changed cell in the advanced grid (KAMP-849).
+  { id: 'text/accentDim', fg: (t) => t.text, bg: (t) => t.accentDim }
 ]
 
 // Pairs that already fail on screens this ticket does not touch. Fixing them

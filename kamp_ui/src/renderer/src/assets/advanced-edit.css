@@ -1,0 +1,316 @@
+/* Advanced edit (KAMP-849): a grid in place of the album page's track rows. --- */
+
+/* The grid is opaque where the track rows are not: cells are read and compared,
+   and the art behind them would make that hard. */
+.adv-edit {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 2;
+  background: var(--surface);
+  border-top: 2px solid var(--accent);
+}
+
+.adv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+/* `separate`, because a collapsed border does not move with a sticky cell. */
+.adv-grid {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+}
+
+.adv-grid th,
+.adv-grid td {
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Header row and first column stay in view; their corner is above both. */
+.adv-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.adv-head {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  width: 30%;
+  min-width: 150px;
+  max-width: 260px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  font-weight: 400;
+}
+
+.adv-grid thead .adv-head {
+  z-index: 3;
+  vertical-align: bottom;
+}
+
+.adv-head__line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.adv-head__number {
+  flex-shrink: 0;
+  min-width: 30px;
+  font-variant-numeric: tabular-nums;
+}
+
+.adv-head__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adv-head__locked {
+  font-size: 12px;
+  color: var(--text);
+  opacity: 0.8;
+}
+
+.adv-column--disc_number,
+.adv-column--track_number {
+  width: 110px;
+}
+
+.adv-column__name {
+  margin-bottom: 4px;
+}
+
+/* One value for the whole column ------------------------------------------- */
+
+.adv-all {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.adv-all__input,
+.adv-cell-input {
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+}
+
+.adv-all__input {
+  border-color: var(--border);
+}
+
+.adv-all__input--mixed::placeholder {
+  color: var(--text);
+  opacity: 1;
+  font-style: italic;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+
+/* Cells -------------------------------------------------------------------- */
+
+.adv-cell__box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.adv-cell-input:hover:not([readonly]),
+.adv-all__input:hover:not([readonly]) {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+/* The caret's own border, drawn for a click too: the app's focus ring leaves
+   text inputs alone, and this is their mark. */
+.adv-cell-input:focus,
+.adv-all__input:focus {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+/* The bar is a shadow, so marking a cell moves nothing. */
+.adv-cell--changed .adv-cell__box {
+  background: var(--accent-dim);
+  box-shadow: inset 2px 0 0 var(--accent);
+  border-radius: 3px;
+}
+
+.adv-cell--changed .adv-cell-input {
+  padding-right: 26px;
+}
+
+.adv-cell--changed .adv-cell-input:focus {
+  background: transparent;
+}
+
+.adv-cell-input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+
+/* What Auto-number would stage: not a change yet, so not drawn as one. */
+.adv-cell--preview .adv-cell-input {
+  border: 1px dashed var(--accent);
+  font-style: italic;
+}
+
+.adv-cell--locked {
+  padding-left: 15px;
+  line-height: 24px;
+  opacity: 0.6;
+}
+
+.adv-cell__reset {
+  position: absolute;
+  right: 3px;
+  display: inline-flex;
+  padding: 3px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* RetryIcon turns clockwise; putting a value back goes the other way. */
+.adv-cell__reset svg {
+  transform: scaleX(-1);
+}
+
+.adv-cell__reset:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.adv-cell__problem {
+  padding: 2px 6px 0;
+  font-size: 12px;
+  color: var(--error);
+}
+
+/* Auto-number strip and the bar -------------------------------------------- */
+
+.adv-strip,
+.adv-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.adv-strip {
+  border-bottom: 1px solid var(--border);
+}
+
+.adv-bar {
+  border-top: 1px solid var(--border);
+}
+
+.adv-strip__option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.adv-strip__box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--text);
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.adv-strip__note {
+  flex: 1;
+}
+
+.adv-bar__count {
+  font-variant-numeric: tabular-nums;
+}
+
+.adv-bar__banner {
+  flex: 1;
+}
+
+.adv-bar__banner--error {
+  color: var(--error);
+}
+
+.adv-btn {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.adv-btn--small {
+  padding: 3px 8px;
+}
+
+.adv-btn:hover:not([aria-disabled='true']) {
+  background: var(--surface-hover);
+}
+
+.adv-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.adv-btn--primary:hover:not([aria-disabled='true']) {
+  background: var(--accent);
+  filter: brightness(1.1);
+}
+
+/* aria-disabled, not disabled: the button keeps the focus and its tooltip. */
+.adv-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: default;
+}

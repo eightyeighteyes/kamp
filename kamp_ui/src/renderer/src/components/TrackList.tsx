@@ -14,6 +14,7 @@ import { TrackContextMenu } from './TrackContextMenu'
 import { EditableTrackField } from './EditableTrackField'
 import { EditableAlbumField } from './EditableAlbumField'
 import { CollisionModal } from './CollisionModal'
+import { AdvancedEditGrid } from './AdvancedEditGrid'
 import { AlbumMetaPanel } from './AlbumMetaPanel'
 import { MusicBrainzModal } from './MusicBrainzModal'
 import type { MBApplyPayload } from './MusicBrainzModal'
@@ -22,6 +23,7 @@ import { UndoToast } from './UndoToast'
 import { RecheckModal } from './RecheckModal'
 import { isFollowTarget, type AlbumKey } from '../../../shared/recheck'
 import { UNDO_TOAST_MS } from '../../../shared/toastTimes'
+import { isDirty } from '../../../shared/advancedEdit'
 import { AlbumHero, AlbumPlayControls, HERO_DEFAULT } from './AlbumHero'
 import {
   BandcampIcon,
@@ -83,6 +85,11 @@ export function TrackList(): React.JSX.Element | null {
 
   const albumEditMode = useStore((s) => s.albumEditMode)
   const setAlbumEditMode = useStore((s) => s.setAlbumEditMode)
+  const advanced = useStore((s) => s.advanced)
+  const advancedOpen = useStore((s) => s.advancedEdit.album !== null)
+  const advancedDirty = useStore(
+    (s) => s.advancedEdit.draft !== null && isDirty(s.advancedEdit.draft)
+  )
   const albumMetaExpanded = useStore((s) => s.albumMetaExpanded)
   const setAlbumMetaExpanded = useStore((s) => s.setAlbumMetaExpanded)
   const patchAlbumMeta = useStore((s) => s.patchAlbumMeta)
@@ -106,6 +113,7 @@ export function TrackList(): React.JSX.Element | null {
   // element focused when it opened: the pill is disabled while searching, so
   // focus may already have left it.
   const mbPillRef = useRef<HTMLButtonElement>(null)
+  const advancedBtnRef = useRef<HTMLButtonElement>(null)
   const didDragRef = useRef(false)
   const dragStartYRef = useRef(0)
   const heroAtDragStartRef = useRef(HERO_DEFAULT)
@@ -497,15 +505,38 @@ export function TrackList(): React.JSX.Element | null {
         )}
       </nav>
 
-      {/* Edit toggle */}
-      <button
-        className={`breadcrumb-edit-btn${albumEditMode ? ' active' : ''}`}
-        aria-pressed={albumEditMode}
-        onClick={() => setAlbumEditMode(!albumEditMode)}
-      >
-        <PencilIcon size={11} />
-        {albumEditMode ? 'Done' : 'Edit tags'}
-      </button>
+      {/* Edit toggles. Advanced needs files to write, so a streaming-only album
+          has quick edit alone, which changes only how it is shown. */}
+      <div className="edit-modes">
+        <button
+          className={`breadcrumb-edit-btn${albumEditMode ? ' active' : ''}`}
+          aria-pressed={albumEditMode}
+          aria-disabled={advancedDirty}
+          {...(advancedDirty ? tooltip(TOOLTIPS.ADVANCED_QUICK_BLOCKED) : undefined)}
+          onClick={() => !advancedDirty && setAlbumEditMode(!albumEditMode)}
+        >
+          <PencilIcon size={11} />
+          {albumEditMode ? 'Done' : 'Quick edit'}
+        </button>
+        {album.source !== 'bandcamp' && (
+          <button
+            ref={advancedBtnRef}
+            className={`breadcrumb-edit-btn${advancedOpen ? ' active' : ''}`}
+            aria-pressed={advancedOpen}
+            {...tooltip(advancedOpen ? TOOLTIPS.ADVANCED_CANCEL : TOOLTIPS.ADVANCED_OPEN)}
+            onClick={() => {
+              if (advancedOpen) {
+                advanced.close()
+                return
+              }
+              setAlbumEditMode(false)
+              void advanced.open(album)
+            }}
+          >
+            Advanced
+          </button>
+        )}
+      </div>
 
       {/* MusicBrainz fetch pill — only for local albums in edit mode */}
       {album.source === 'local' && albumEditMode && (
@@ -752,138 +783,145 @@ export function TrackList(): React.JSX.Element | null {
         onHandleDoubleClick={handleResizeReset}
       />
 
-      {/* Scrollable body */}
-      <div className="track-list-body">
-        <ol className="track-rows">
-          {tracks.map((track, i) => {
-            const isCurrent = currentTrack?.id === track.id
-            const isRemoteTrack = track.source !== 'local'
-            const isTrackOffline = isRemoteTrack && !connected
-            const isPreorderUnavailable = track.is_available === false
-            const isSelected = selectedIndices.has(i)
-            return (
-              <li
-                key={track.id}
-                className={[
-                  'track-row',
-                  isCurrent ? 'current' : '',
-                  isTrackOffline ? 'track-row--offline' : '',
-                  isPreorderUnavailable ? 'track-row--preorder-unavailable' : '',
-                  flashTrackId === track.id ? 'track-row--new-flash' : '',
-                  isSelected ? 'selected' : ''
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-                tabIndex={0}
-                onMouseDown={(e) => handleRowMouseDown(e, i)}
-                onMouseUp={() => handleRowMouseUp(i)}
-                onDoubleClick={() => {
-                  if (isTrackOffline || isPreorderUnavailable) return
-                  if (isCurrent) {
-                    togglePlayPause()
-                  } else {
-                    playTrack(album.album_artist, album.album, i, album.track_id)
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key !== 'Enter') return
-                  if (isTrackOffline || isPreorderUnavailable) return
-                  if (isCurrent) togglePlayPause()
-                  else playTrack(album.album_artist, album.album, i, album.track_id)
-                }}
-                {...(!isTrackOffline && !isPreorderUnavailable
-                  ? {
-                      draggable: true,
-                      onDragStart: (e: React.DragEvent) => handleDragStart(e, i, track)
+      {advancedOpen ? (
+        <AdvancedEditGrid returnFocusTo={advancedBtnRef} />
+      ) : (
+        <div className="track-list-body">
+          <ol className="track-rows">
+            {tracks.map((track, i) => {
+              const isCurrent = currentTrack?.id === track.id
+              const isRemoteTrack = track.source !== 'local'
+              const isTrackOffline = isRemoteTrack && !connected
+              const isPreorderUnavailable = track.is_available === false
+              const isSelected = selectedIndices.has(i)
+              return (
+                <li
+                  key={track.id}
+                  className={[
+                    'track-row',
+                    isCurrent ? 'current' : '',
+                    isTrackOffline ? 'track-row--offline' : '',
+                    isPreorderUnavailable ? 'track-row--preorder-unavailable' : '',
+                    flashTrackId === track.id ? 'track-row--new-flash' : '',
+                    isSelected ? 'selected' : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                  tabIndex={0}
+                  onMouseDown={(e) => handleRowMouseDown(e, i)}
+                  onMouseUp={() => handleRowMouseUp(i)}
+                  onDoubleClick={() => {
+                    if (isTrackOffline || isPreorderUnavailable) return
+                    if (isCurrent) {
+                      togglePlayPause()
+                    } else {
+                      playTrack(album.album_artist, album.album, i, album.track_id)
                     }
-                  : {})}
-                onContextMenu={(e) => {
-                  e.preventDefault()
-                  if (!isSelected) {
-                    setSelectedIndices(new Set([i]))
-                    setAnchorIdx(i)
-                  }
-                  setMenu({ x: e.clientX, y: e.clientY, track })
-                }}
-              >
-                <span className="track-row-fav">
-                  <button
-                    className={`track-row-fav-btn${track.favorite ? ' active' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void setFavorite(track, !track.favorite)
-                    }}
-                    aria-label={track.favorite ? 'Remove from favorites' : 'Add to favorites'}
-                    aria-pressed={track.favorite}
-                  >
-                    <FavoriteIcon active={track.favorite} size={10} />
-                  </button>
-                </span>
-                <span className="track-row-num">
-                  {isRemoteTrack && !isCurrent && (
-                    <span className="track-row-cloud" aria-hidden="true">
-                      <CloudIcon size={8} />
-                    </span>
-                  )}
-                  {isCurrent ? (
-                    playing ? (
-                      <PlayIcon size={11} />
-                    ) : (
-                      <PauseIcon size={11} />
-                    )
-                  ) : (
-                    track.track_number
-                  )}
-                </span>
-                <span className="track-row-title-cell">
-                  {isTrackOffline && (
-                    <span
-                      className="track-row-offline-icon"
-                      title="Track unavailable offline"
-                      aria-hidden="true"
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return
+                    if (isTrackOffline || isPreorderUnavailable) return
+                    if (isCurrent) togglePlayPause()
+                    else playTrack(album.album_artist, album.album, i, album.track_id)
+                  }}
+                  {...(!isTrackOffline && !isPreorderUnavailable
+                    ? {
+                        draggable: true,
+                        onDragStart: (e: React.DragEvent) => handleDragStart(e, i, track)
+                      }
+                    : {})}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    if (!isSelected) {
+                      setSelectedIndices(new Set([i]))
+                      setAnchorIdx(i)
+                    }
+                    setMenu({ x: e.clientX, y: e.clientY, track })
+                  }}
+                >
+                  <span className="track-row-fav">
+                    <button
+                      className={`track-row-fav-btn${track.favorite ? ' active' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void setFavorite(track, !track.favorite)
+                      }}
+                      aria-label={track.favorite ? 'Remove from favorites' : 'Add to favorites'}
+                      aria-pressed={track.favorite}
                     >
-                      <WarnIcon size={11} />
-                    </span>
-                  )}
+                      <FavoriteIcon active={track.favorite} size={10} />
+                    </button>
+                  </span>
+                  <span className="track-row-num">
+                    {isRemoteTrack && !isCurrent && (
+                      <span className="track-row-cloud" aria-hidden="true">
+                        <CloudIcon size={8} />
+                      </span>
+                    )}
+                    {isCurrent ? (
+                      playing ? (
+                        <PlayIcon size={11} />
+                      ) : (
+                        <PauseIcon size={11} />
+                      )
+                    ) : (
+                      track.track_number
+                    )}
+                  </span>
+                  <span className="track-row-title-cell">
+                    {isTrackOffline && (
+                      <span
+                        className="track-row-offline-icon"
+                        title="Track unavailable offline"
+                        aria-hidden="true"
+                      >
+                        <WarnIcon size={11} />
+                      </span>
+                    )}
+                    <EditableTrackField
+                      trackId={track.id}
+                      value={track.title}
+                      className="track-row-title"
+                      editMode={albumEditMode}
+                      deferred={track.id in deferredOps}
+                      onSave={async (trackId, newTitle) => {
+                        if (isRemoteTrack) {
+                          await patchTrackDisplay(trackId, { display_title: newTitle })
+                          return
+                        }
+                        const result = await patchTrackTitle(trackId, newTitle)
+                        if (result?.collision) {
+                          setCollision({
+                            ...result,
+                            pendingTrackId: trackId,
+                            pendingTitle: newTitle
+                          })
+                        }
+                      }}
+                    />
+                  </span>
                   <EditableTrackField
                     trackId={track.id}
-                    value={track.title}
-                    className="track-row-title"
+                    value={track.artist}
+                    className="track-row-artist"
                     editMode={albumEditMode}
-                    deferred={track.id in deferredOps}
-                    onSave={async (trackId, newTitle) => {
+                    onSave={async (trackId, newArtist) => {
                       if (isRemoteTrack) {
-                        await patchTrackDisplay(trackId, { display_title: newTitle })
+                        await patchTrackDisplay(trackId, { display_artist: newArtist })
                         return
                       }
-                      const result = await patchTrackTitle(trackId, newTitle)
-                      if (result?.collision) {
-                        setCollision({ ...result, pendingTrackId: trackId, pendingTitle: newTitle })
-                      }
+                      await patchTrackArtist(trackId, newArtist)
                     }}
                   />
-                </span>
-                <EditableTrackField
-                  trackId={track.id}
-                  value={track.artist}
-                  className="track-row-artist"
-                  editMode={albumEditMode}
-                  onSave={async (trackId, newArtist) => {
-                    if (isRemoteTrack) {
-                      await patchTrackDisplay(trackId, { display_artist: newArtist })
-                      return
-                    }
-                    await patchTrackArtist(trackId, newArtist)
-                  }}
-                />
-                <span className="track-row-duration">
-                  {track.duration > 0 ? formatTime(track.duration) : '—'}
-                </span>
-              </li>
-            )
-          })}
-        </ol>
-      </div>
+                  <span className="track-row-duration">
+                    {track.duration > 0 ? formatTime(track.duration) : '—'}
+                  </span>
+                </li>
+              )
+            })}
+          </ol>
+        </div>
+      )}
 
       {menu && (
         <TrackContextMenu

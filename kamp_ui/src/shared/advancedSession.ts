@@ -107,9 +107,10 @@ export function createAdvancedSession({
         tell('Kamp couldn’t read this album’s files.')
       }
     },
-    close: () => session.guard(reset),
+    close: () => session.guard(() => undefined),
     guard: (leave) => {
       if (!pending()) {
+        if (get().album) reset()
         leave()
         return
       }

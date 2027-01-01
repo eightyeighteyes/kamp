@@ -135,6 +135,7 @@ test('with nothing pending, leaving runs at once', async () => {
   let ran = 0
   s.session.guard(() => ran++)
   assert.equal(ran, 1)
+  assert.equal(s.state().album, null)
   assert.equal(s.state().asking, false)
 })
 

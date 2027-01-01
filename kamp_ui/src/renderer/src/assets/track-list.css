@@ -241,6 +241,25 @@
   }
 }
 
+/* Quick edit and Advanced (KAMP-849): the pair takes the single pill's place. */
+.edit-modes {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 10;
+  display: flex;
+  gap: 6px;
+}
+
+.edit-modes .breadcrumb-edit-btn {
+  position: static;
+}
+
+.breadcrumb-edit-btn[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* MusicBrainz pill — stacked directly below the Edit/Done pill */
 .mb-pill {
   top: 46px; /* Edit pill is top:12px + ~27px height + 7px gap */

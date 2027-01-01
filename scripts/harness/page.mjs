@@ -1,7 +1,7 @@
 // What a renderer driver needs on top of electron.mjs: real mouse and key
 // input, waits that say what the page looked like when they gave up, a stub
 // for the renderer's own requests, and key spies. Shared by the drivers of
-// KAMP-844, 846 and 847; the Needs Review view's own helpers are in
+// KAMP-844, 846, 847 and 884; the Needs Review view's own helpers are in
 // reviewPage.mjs.
 
 import { check, sleep } from './electron.mjs'
@@ -40,13 +40,21 @@ function onEvent(app, fn) {
  * Answer the renderer's requests to *urlPattern* over CDP Fetch.
  *
  * *answer({ method, path, request })* returns `{ status, body }`, or null to
- * let the request go to the daemon. *hold({ method, path })* true keeps a
- * request paused until releaseHeld(). The renderer runs from file:// (Origin
- * null) and sends X-Kamp-Token, so every stubbed response carries CORS headers
- * and a paused OPTIONS preflight is answered 204. Every paused request is
- * answered or held, or the renderer would hang.
+ * let the request go to the daemon. *hold({ method, path, request })* true
+ * keeps a request paused until releaseHeld(); *holdReply* (the same argument)
+ * lets it reach the daemon and keeps the answer back instead, so the page can
+ * see what the daemon did before it hears about it (KAMP-884).
+ * releaseHeld(which) lets go only those *which* accepts.
+ *
+ * The renderer runs from file:// (Origin null) and sends X-Kamp-Token, so
+ * every stubbed response carries CORS headers and a paused OPTIONS preflight
+ * is answered 204. Every paused request is answered or held, or the renderer
+ * would hang.
  */
-export async function stubFetch(app, { urlPattern, answer, hold = () => false }) {
+export async function stubFetch(
+  app,
+  { urlPattern, answer, hold = () => false, holdReply = () => false }
+) {
   // Every request Fetch paused, answered or not: "paused but never served"
   // and "never paused" are different failures.
   const paused = []
@@ -64,31 +72,44 @@ export async function stubFetch(app, { urlPattern, answer, hold = () => false })
         body === null ? cors : [...cors, { name: 'Content-Type', value: 'application/json' }],
       ...(body === null ? {} : { body: Buffer.from(JSON.stringify(body)).toString('base64') })
     })
-  const settle = async ({ requestId, request }) => {
+  const about = ({ request }) => ({
+    method: request.method,
+    path: new URL(request.url).pathname,
+    request
+  })
+  // Paused again on its way back, when its reply was asked for.
+  const isReply = (params) => 'responseStatusCode' in params || 'responseErrorReason' in params
+  const settle = async (params) => {
+    const { requestId, request } = params
     try {
-      const { method } = request
-      if (method === 'OPTIONS') return await reply(requestId, 204, null)
-      const path = new URL(request.url).pathname
-      const stubbed = await answer({ method, path, request })
+      if (isReply(params)) return await app.send('Fetch.continueRequest', { requestId })
+      if (request.method === 'OPTIONS') return await reply(requestId, 204, null)
+      const stubbed = await answer(about(params))
       if (stubbed) await reply(requestId, stubbed.status, stubbed.body)
-      else await app.send('Fetch.continueRequest', { requestId })
+      else if (holdReply(about(params))) {
+        await app.send('Fetch.continueRequest', { requestId, interceptResponse: true })
+      } else await app.send('Fetch.continueRequest', { requestId })
     } catch (e) {
       console.log(`stub: could not answer: ${e.message}`)
     }
   }
   onEvent(app, ({ method, params }) => {
     if (method !== 'Fetch.requestPaused') return
-    const { request } = params
-    const path = new URL(request.url).pathname
-    paused.push(`${request.method} ${path}`)
-    if (request.method !== 'OPTIONS' && hold({ method: request.method, path })) held.push(params)
+    if (isReply(params)) return void held.push(params)
+    const at = about(params)
+    paused.push(`${at.method} ${at.path}`)
+    if (at.method !== 'OPTIONS' && hold(at)) held.push(params)
     else void settle(params)
   })
   await app.send('Fetch.enable', { patterns: [{ urlPattern, requestStage: 'Request' }] })
   return {
     paused,
-    heldCount: () => held.length,
-    releaseHeld: () => Promise.all(held.splice(0).map(settle))
+    heldCount: (which = () => true) => held.filter((p) => which(about(p))).length,
+    releaseHeld: (which = () => true) => {
+      const going = held.filter((p) => which(about(p)))
+      for (const p of going) held.splice(held.indexOf(p), 1)
+      return Promise.all(going.map(settle))
+    }
   }
 }
 
@@ -212,10 +233,7 @@ export async function createPage(app, { targets = [], stubState = () => null } =
           targets: Object.fromEntries(selectors.map((s) => [s, target(s)])),
           dialogs: [...document.querySelectorAll('[role="dialog"], .modal')].map(desc),
           buttons: texts(document.querySelectorAll('button'), 40),
-          errors: texts(
-            document.querySelectorAll('[role="alert"], .toast, [class*="error"]'),
-            10
-          ),
+          errors: texts(document.querySelectorAll('[role="alert"], .toast, [class*="error"]'), 10),
           activeElement: desc(document.activeElement)
         }
       }, targets)

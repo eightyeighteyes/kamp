@@ -470,6 +470,106 @@ def test_a_held_album_with_nothing_to_repair_still_gets_a_review(
     assert summary.track_count == len(clean.files)
 
 
+# ---------------------------------------------------------------- KAMP-884
+
+
+def _dismissed_hold(client: TestClient, db: LibraryIndex) -> int:
+    """Hold Clean Album through a Re-check, then dismiss its review."""
+    with _no_match():
+        _preview_apply(client, CLEAN)
+    (summary,) = _reviews(db)
+    assert client.post(f"/api/v1/reviews/{summary.id}/dismiss").status_code == 200
+    return int(summary.id)
+
+
+def test_an_apply_says_the_album_is_in_needs_review(setup: Any) -> None:
+    client, *_ = setup
+    with _no_match():
+        body, resp = _preview_apply(client, CLEAN)
+    assert "review_dismissed" not in body
+    assert resp.json()["review"] == "open"
+
+
+def test_an_apply_that_needs_no_review_says_nothing_about_one(setup: Any) -> None:
+    client, *_ = setup
+    with stub_resolve(release=_release()):
+        body, resp = _preview_apply(client, CLEAN)
+    assert body["creates_review"] is False
+    assert resp.json()["status"] == "applied" and "review" not in resp.json()
+
+
+def test_a_dismissed_album_with_the_same_tags_is_said_to_stay_dismissed(
+    setup: Any,
+) -> None:
+    client, _, db, *_ = setup
+    _dismissed_hold(client, db)
+    with _no_match():
+        body, resp = _preview_apply(client, CLEAN)
+    # The outcome still asks for a review; the album's owner already said no.
+    assert body["creates_review"] is True and body["review_dismissed"] is True
+    assert resp.json()["review"] == "dismissed"
+    assert _reviews(db) == []
+
+
+def test_a_dismissed_album_the_apply_changes_is_flagged_again(setup: Any) -> None:
+    client, _, db, _, _, _, _, clean = setup
+    root = Path(clean.root)
+    write_track_fields(root / clean.files[2], {"date": "1987"})
+    LibraryScanner(db).scan(root.parent.parent)
+    with _no_match():
+        client.post(PREVIEW, params=CLEAN)
+    from kamp_core.recheck import build_units, unit_for_album
+
+    # Dismissed as it is on disk, before any repair.
+    unit = unit_for_album(build_units(db.recheck_rows()), "The Band", "Clean Album")
+    assert unit is not None
+    rid = db.save_recheck_review(
+        [t for t in unit.track_ids if t is not None],
+        {
+            "decision": {"outcome": "hold", "reasons": ["no_match_found"]},
+            "evidence": {},
+        },
+    )
+    assert client.post(f"/api/v1/reviews/{rid}/dismiss").status_code == 200
+    with _no_match():
+        body, resp = _preview_apply(client, CLEAN)
+    assert body["change_count"] > 0 and "review_dismissed" not in body
+    assert resp.json()["review"] == "open"
+    assert len(_reviews(db)) == 1
+
+
+def test_a_review_that_could_not_be_saved_is_reported(setup: Any) -> None:
+    client, _, db, *_ = setup
+    with (
+        _no_match(),
+        patch.object(db, "save_recheck_review", side_effect=RuntimeError("full")),
+    ):
+        _, resp = _preview_apply(client, CLEAN)
+    assert resp.status_code == 200
+    assert resp.json()["review"] == "not_saved"
+
+
+def test_an_album_with_no_indexed_track_reports_its_review_as_not_saved() -> None:
+    from types import SimpleNamespace
+
+    from kamp_core.recheck_apply import REVIEW_NOT_SAVED, _save_review
+
+    unit: Any = SimpleNamespace(root="/x", track_ids=(None, None))
+    index = MagicMock()
+    assert _save_review(index, unit, {}, {}) == REVIEW_NOT_SAVED
+    index.save_recheck_review.assert_not_called()
+
+
+def test_a_preview_survives_a_failed_look_at_the_albums_review(setup: Any) -> None:
+    client, _, db, *_ = setup
+    with (
+        _no_match(),
+        patch.object(db, "stays_dismissed", side_effect=RuntimeError("locked")),
+    ):
+        resp = client.post(PREVIEW, params=CLEAN)
+    assert resp.status_code == 200 and "review_dismissed" not in resp.json()
+
+
 def test_a_new_review_supersedes_the_old_and_carries_its_previous(
     setup: Any,
 ) -> None:

@@ -541,6 +541,28 @@ What it adds:
 - **Return early once the wrong outcome is certain.** Looking for a row the
   mistake removed ends as "nothing to click", which says nothing.
 
+### Worked example: KAMP-884 the Re-check dialog, with a daemon that asks a stand-in
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp884_recheck_modal --controls
+```
+
+`scripts/drive_recheck_modal.mjs` records 12 checks on what the dialog says,
+what Apply does, and the album page following a rename. Twelve mutants.
+
+- **`UiExample(daemon=)` gives a tree its own daemon.** It is a context
+  manager over the tree's scratch folder that yields a daemon factory. Here it
+  starts the MusicBrainz stand-in and its cache and points the daemon at them,
+  so the outcomes are Kamp's own and nothing leaves the machine.
+- **The driver takes MusicBrainz down by making a file.** The cache's `force`
+  hook answers 503 while `musicbrainz/down` exists, and writes every request to
+  `asked.log` for the driver to count.
+- **`stubFetch({ holdReply })` keeps an answer back** after the daemon has done
+  the work; `hold` keeps the request itself. `releaseHeld(which)` lets go of
+  some of them, so two replies can arrive in the order a check needs.
+- **"Never empty" needs an observer.** A `MutationObserver` keeps the fewest
+  rows the page ever had; polling would miss one empty frame.
+
 ### What is guaranteed, and how
 
 | Guard | Where | Test |

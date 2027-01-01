@@ -35,14 +35,48 @@
   gap: 16px;
 }
 
+/* Holds the focus only after "Check again" took its own button away. */
+.recheck-modal:focus {
+  outline: none;
+}
+
 .recheck-modal .modal-body {
   max-height: 60vh;
   overflow-y: auto;
+  /* Everything in here is a decision's evidence, so none of it is dim. */
+  color: var(--text);
 }
 
-.recheck-modal__banner,
-.recheck-modal__refused {
+.recheck-modal .modal-body > p {
   margin: 0 0 8px;
+}
+
+.recheck-modal__banner {
+  font-weight: 600;
+}
+
+.recheck-modal .mb-warning-banner {
+  margin: 0 0 12px;
+}
+
+.recheck-modal__reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.recheck-modal__edited {
+  font-weight: 600;
+}
+
+/* Outside the scrolling body, so it is always in view beside Apply. */
+.recheck-modal__overwrite {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
 }
 
 .recheck-modal__folder {
@@ -72,10 +106,6 @@
 
 .recheck-modal__kept {
   font-style: italic;
-}
-
-.recheck-modal__failed {
-  color: var(--text);
 }
 
 /* Merge-genre target picker (KAMP-607) */

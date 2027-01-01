@@ -123,27 +123,47 @@ def catalogue() -> Catalogue:
     return Catalogue.of([_release_obj(s, s.release) for s in CATALOGUED])
 
 
-def write_album(spec: EvidenceControl, dest: Path) -> None:
-    """Silent MP3s; no recording ids anywhere, release ids only if claimed."""
+def write_files(
+    spec: EvidenceControl,
+    dest: Path,
+    *,
+    album: str | None = None,
+    lower_titles: bool = False,
+    longer_ms: int = 0,
+    dated_1987: bool = False,
+    claimed: bool = False,
+) -> None:
+    """*spec*'s silent MP3s, agreeing with its release except where told; no
+    recording ids anywhere. *dated_1987* is track 2's date; *claimed* gives
+    every file the release's MBID. KAMP-884 writes its albums with it too."""
     for i in range(1, spec.tracks + 1):
         path = dest / f"{i:02d} - {spec.title(i)}.mp3"
-        off = 40_000 if spec is C8 else 0
-        write_silent_mp3(path, _LENGTHS_MS[i - 1] + off)
-        title = spec.title(i).lower() if spec is C4 else spec.title(i)
+        write_silent_mp3(path, _LENGTHS_MS[i - 1] + longer_ms)
         write_mp3_tags(
             path,
             TrackTags(
                 rel_path="",
-                album=spec.album,
+                album=album or spec.album,
                 album_artist=spec.release_artist,
                 artist=spec.release_artist,
-                title=title,
+                title=spec.title(i).lower() if lower_titles else spec.title(i),
                 track_number=i,
                 track_total=spec.tracks,
-                date="1987" if (spec in DATED_1987 and i == 2) else "2010-06-01",
-                release_mbid=_mbid(spec.release) if spec in CLAIMED else "",
+                date="1987" if dated_1987 and i == 2 else "2010-06-01",
+                release_mbid=_mbid(spec.release) if claimed else "",
             ),
         )
+
+
+def write_album(spec: EvidenceControl, dest: Path) -> None:
+    write_files(
+        spec,
+        dest,
+        lower_titles=spec is C4,
+        longer_ms=40_000 if spec is C8 else 0,
+        dated_1987=spec in DATED_1987,
+        claimed=spec in CLAIMED,
+    )
 
 
 CHECKS = ["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9"]

@@ -344,6 +344,23 @@
   color: var(--text);
 }
 
+/* The same banner with a button, which may have to wait (KAMP-884) */
+.mb-warning-banner--action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mb-warning-banner--action button {
+  flex-shrink: 0;
+}
+
+.mb-warning-banner--action button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* Unmatched track row */
 .mb-cmp-row--unmatched .mb-cmp-row__label,
 .mb-cmp-row--unmatched .mb-cmp-row__local {

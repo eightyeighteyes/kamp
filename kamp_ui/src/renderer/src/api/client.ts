@@ -10,6 +10,7 @@ import { trackArtPath } from '../../../shared/wishlistTrack'
 import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
 import type { RecheckPlan, RecheckResult } from '../../../shared/recheck'
+import { errorMessage } from '../../../shared/recheck'
 import type { ActionReply } from '../../../shared/reviewActions'
 import type { ReviewAction, ReviewPickReply } from '../../../shared/reviewSession'
 import type { ReviewFilter, ReviewItem, ReviewList } from '../../../shared/reviewView'
@@ -1298,9 +1299,10 @@ export async function fetchMusicBrainzCandidates(
   return data.candidates
 }
 
-// KAMP-838: Re-check tags. Local only (no MusicBrainz): the daemon plans a
-// repair from the album's own files and writes it back on Apply. The token
-// ties Apply to the files the preview read; a 409 means they changed.
+// KAMP-838, KAMP-863: Re-check tags. The daemon plans a repair from the
+// album's own files and MusicBrainz, and Apply writes that plan. The token
+// ties Apply to the files the preview read; a 409 means they changed, or the
+// daemon no longer holds the preview.
 async function _recheckPost<T>(path: string, init: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: 'POST',
@@ -1310,8 +1312,7 @@ async function _recheckPost<T>(path: string, init: RequestInit): Promise<T> {
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`
     try {
-      const json = (await res.json()) as { detail?: string }
-      if (json.detail && typeof json.detail === 'string') message = json.detail
+      message = errorMessage(((await res.json()) as { detail?: unknown }).detail, message)
     } catch {
       // ignore: keep the status line
     }

@@ -20,7 +20,7 @@ import type { MBApplyPayload } from './MusicBrainzModal'
 import { AlbumArtModal } from './AlbumArtModal'
 import { UndoToast } from './UndoToast'
 import { RecheckModal } from './RecheckModal'
-import { followAlbum, type AlbumKey } from '../../../shared/recheck'
+import { isFollowTarget, type AlbumKey } from '../../../shared/recheck'
 import { UNDO_TOAST_MS } from '../../../shared/toastTimes'
 import { AlbumHero, AlbumPlayControls, HERO_DEFAULT } from './AlbumHero'
 import {
@@ -137,22 +137,11 @@ export function TrackList(): React.JSX.Element | null {
   const [albumRenameToast, setAlbumRenameToast] = useState<AlbumRenameToast | null>(null)
   const [mbState, setMbState] = useState<MBFetchState>({ status: 'idle' })
   const [artSearchOpen, setArtSearchOpen] = useState(false)
-  // KAMP-838: Re-check tags. `recheckFollow` is the album key a repair led
-  // to; once the rescan lists it, the page switches to it, so a stripped
-  // "(Disc 1)" doesn't leave the page on an album that no longer exists.
-  const [recheckOpen, setRecheckOpen] = useState(false)
-  // `from` scopes the follow to the page the repair ran on: once the page
-  // has moved (to the target or anywhere else) it never fires again, with
-  // no state reset inside the effect.
-  const [recheckFollow, setRecheckFollow] = useState<{ from: AlbumKey; to: AlbumKey } | null>(null)
-  const libraryAlbums = useStore((s) => s.library.albums)
-  useEffect(() => {
-    if (!album || !recheckFollow) return
-    const { from, to } = recheckFollow
-    if (album.album_artist !== from.album_artist || album.album !== from.album) return
-    const target = followAlbum(album, to, libraryAlbums)
-    if (target) void selectAlbum(target)
-  }, [album, recheckFollow, libraryAlbums, selectAlbum])
+  // KAMP-838: Re-check tags. The album the dialog was opened on, not the open
+  // one: a repair can rename the album, and the page follows (KAMP-884) while
+  // the dialog still shows that repair's result.
+  const [recheckTarget, setRecheckTarget] = useState<AlbumKey | null>(null)
+  const recheckFollow = useStore((s) => s.recheckFollow)
   const tooltip = useTooltip()
 
   // Reset MB state when navigating to a different album (derived state from props).
@@ -163,6 +152,7 @@ export function TrackList(): React.JSX.Element | null {
     setPrevAlbumKey(albumKey)
     setMbState({ status: 'idle' })
     setArtSearchOpen(false)
+    if (!album || !isFollowTarget(recheckFollow, album)) setRecheckTarget(null)
     setSelectedIndices(new Set())
     setAnchorIdx(null)
     const savedOffset = album
@@ -568,7 +558,7 @@ export function TrackList(): React.JSX.Element | null {
         <button
           className="breadcrumb-edit-btn mb-pill mb-pill--third"
           {...tooltip(TOOLTIPS.LIBRARY_RECHECK)}
-          onClick={() => setRecheckOpen(true)}
+          onClick={() => setRecheckTarget({ album_artist: album.album_artist, album: album.album })}
           type="button"
         >
           Re-check tags
@@ -929,19 +919,8 @@ export function TrackList(): React.JSX.Element | null {
           }}
         />
       )}
-      {recheckOpen && (
-        <RecheckModal
-          albumArtist={album.album_artist}
-          album={album.album}
-          onClose={() => setRecheckOpen(false)}
-          onApplied={(after) =>
-            setRecheckFollow(
-              after
-                ? { from: { album_artist: album.album_artist, album: album.album }, to: after }
-                : null
-            )
-          }
-        />
+      {recheckTarget && (
+        <RecheckModal target={recheckTarget} onClose={() => setRecheckTarget(null)} />
       )}
       {collision && (
         <CollisionModal

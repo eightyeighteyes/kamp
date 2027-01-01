@@ -37,6 +37,8 @@ import type {
 import { sameWishlistItem, wishlistKey } from '../../shared/wishlistView'
 import type { WishlistIdentity } from '../../shared/wishlistView'
 import { wishlistRefOf } from '../../shared/wishlistTrack'
+import { mayShowTracks, renameFollow, renameStep } from '../../shared/recheck'
+import type { AlbumKey, RecheckPlan, RecheckResult, RenameFollow } from '../../shared/recheck'
 import { flattenGroups } from '../../shared/reviewView'
 import { INITIAL_REVIEWS, createReviewSession } from '../../shared/reviewSession'
 import type { ReviewSession, ReviewsState } from '../../shared/reviewSession'
@@ -482,6 +484,10 @@ type PlayerStore = ReviewSession & {
   clearDeferredOp: (trackId: number) => void
   setAlbumRenameProgress: (progress: { done: number; total: number } | null) => void
   refreshOpenAlbum: () => Promise<void>
+  // KAMP-884: a Re-check that renames the open album. Kept until the user
+  // opens another one, so the page knows which move was the rename's.
+  recheckFollow: RenameFollow | null
+  applyRecheck: (album: AlbumKey, plan: RecheckPlan) => Promise<RecheckResult>
   patchOpenAlbum: (album: Album) => void
   scanLibrary: () => Promise<void>
   startGenreBackfill: () => Promise<void>
@@ -636,6 +642,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
     playlistTracks: [],
     playlistTracksLoading: false
   },
+  recheckFollow: null,
   serverStatus: 'reconnecting',
   scanStatus: 'idle',
   lastScanResult: null,
@@ -1715,22 +1722,50 @@ export const useStore = create<PlayerStore>((set, get) => ({
     // Force-reload the track list for the currently open album, bypassing the
     // key guard in loadTracks. Called after background scans so additions and
     // deletions are reflected immediately without the user having to navigate away.
-    const { selectedAlbum } = get().library
+    const { selectedAlbum, albums } = get().library
     if (!selectedAlbum) return
+    // KAMP-884: a Re-check may be renaming this album. Its new name takes over
+    // in one update, with its tracks, so the page is never empty in between.
+    const next = renameStep(selectedAlbum, get().recheckFollow, albums)
+    if (next.step === 'keep') return
+    const album = next.step === 'swap' ? next.album : selectedAlbum
     try {
-      const tracks = await api.getTracksForAlbum(
-        selectedAlbum.album_artist,
-        selectedAlbum.album,
-        selectedAlbum.track_id
-      )
-      const key = _albumTracksKey(
-        selectedAlbum.album_artist,
-        selectedAlbum.album,
-        selectedAlbum.track_id
-      )
-      set((s) => ({ library: { ...s.library, tracks, tracksAlbumKey: key } }))
+      const tracks = await api.getTracksForAlbum(album.album_artist, album.album, album.track_id)
+      const now = get()
+      const { selectedAlbum: open } = now.library
+      if (!mayShowTracks(selectedAlbum, open, now.recheckFollow, tracks.length)) return
+      const key = _albumTracksKey(album.album_artist, album.album, album.track_id)
+      set((s) => ({
+        library: {
+          ...s.library,
+          ...(next.step === 'swap' ? { selectedAlbum: album } : {}),
+          tracks,
+          tracksAlbumKey: key
+        },
+        ...(next.step === 'swap' ? { albumEditMode: false } : {})
+      }))
     } catch {
       // Best-effort — stale track list is better than a broken UI.
+    }
+  },
+
+  applyRecheck: async (album, plan) => {
+    // Recorded before the request: the daemon renames the album, and may tell
+    // us to reload, before it answers.
+    const follow = renameFollow(album, plan.album_after)
+    set({ recheckFollow: follow })
+    // Not awaited: the dialog shows its result while the page catches up.
+    const reload = (): void => void get().loadLibrary().then(get().refreshOpenAlbum)
+    try {
+      const result = await api.recheckAlbumApply(album.album_artist, album.album, plan.token)
+      const wrote = result.written.length > 0
+      set({ recheckFollow: follow && wrote ? { ...follow, done: true } : null })
+      if (wrote) reload()
+      return result
+    } catch (err) {
+      set({ recheckFollow: null })
+      reload()
+      throw err
     }
   },
 
@@ -1787,7 +1822,10 @@ export const useStore = create<PlayerStore>((set, get) => ({
   selectAlbum: async (album) => {
     set((s) => ({
       library: { ...s.library, selectedAlbum: album },
-      albumEditMode: false
+      albumEditMode: false,
+      // A finished rename has nothing more to follow; one still being written
+      // does, if the user comes back to that album.
+      recheckFollow: s.recheckFollow?.done ? null : s.recheckFollow
     }))
     if (album) await get().loadTracks(album.album_artist, album.album, album.track_id)
   },
@@ -1798,6 +1836,9 @@ export const useStore = create<PlayerStore>((set, get) => ({
     const key = _albumTracksKey(albumArtist, album, trackId)
     if (get().library.tracksAlbumKey === key) return
     const tracks = await api.getTracksForAlbum(albumArtist, album, trackId)
+    const asked = { album_artist: albumArtist, album, track_id: trackId }
+    const now = get()
+    if (!mayShowTracks(asked, now.library.selectedAlbum, now.recheckFollow, tracks.length)) return
     set((s) => ({ library: { ...s.library, tracks, tracksAlbumKey: key } }))
   },
 

@@ -4986,6 +4986,18 @@ class LibraryIndex:
         self._flush_review_notice()
         return rid
 
+    def stays_dismissed(self, track_ids: "Iterable[int]") -> bool:
+        """Whether :meth:`save_recheck_review` would store nothing for these
+        tracks as they are now: dismissed, with unchanged tags (KAMP-884).
+
+        A read for Re-check's preview, so it takes no lock and a store that
+        is not there reads as False.
+        """
+        ids = list(dict.fromkeys(int(t) for t in track_ids))
+        if not ids or not self._curation_tables_present():
+            return False
+        return self._unmoved_dismissed_review(ids) is not None
+
     def _unmoved_dismissed_review(self, track_ids: list[int]) -> int | None:
         """The dismissed review that holds all of *track_ids*, unchanged.
 

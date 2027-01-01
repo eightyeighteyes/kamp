@@ -819,7 +819,25 @@ class BrokerTransport:
         patience = 3 * self.config.heartbeat_s + _REPLY_GRACE_S
         gone = False  # our go is sent: the request may be going out
         while True:
-            if not conn.poll(patience):
+            try:
+                # Inside the try: a Windows pipe whose peer died raises from
+                # poll itself rather than reading as readable.
+                answered = conn.poll(patience)
+                if answered:
+                    reply: tuple[Any, ...] = conn.recv()
+                    if reply[0] == "started":
+                        conn.send(("go",))
+                        gone = True
+                        patience = self.config.call_budget_s + _REPLY_GRACE_S
+                        continue
+            except (OSError, EOFError) as exc:
+                if not gone:
+                    raise _Unsent(f"{type(exc).__name__} while queued") from exc
+                mb_http_log.add_to_total(limits.requests)
+                raise musicbrainzngs.NetworkError(
+                    f"broker died mid-call: {type(exc).__name__}"
+                ) from exc
+            if not answered:
                 # Only a wedged broker gets here. Stay off it for a while.
                 with _health.lock:
                     _health.unhealthy_until = time.time() + _UNHEALTHY_S
@@ -829,20 +847,6 @@ class BrokerTransport:
                 # It can't say what it sent: assume all it was allowed.
                 mb_http_log.add_to_total(limits.requests)
                 raise musicbrainzngs.NetworkError("broker did not answer")
-            try:
-                reply: tuple[Any, ...] = conn.recv()
-                if reply[0] == "started":
-                    conn.send(("go",))
-                    gone = True
-                    patience = self.config.call_budget_s + _REPLY_GRACE_S
-                    continue
-            except (OSError, EOFError) as exc:
-                if not gone:
-                    raise _Unsent(f"{type(exc).__name__} while queued") from exc
-                mb_http_log.add_to_total(limits.requests)
-                raise musicbrainzngs.NetworkError(
-                    f"broker died mid-call: {type(exc).__name__}"
-                ) from exc
             if reply[0] == "dropped":
                 raise _Unsent("the broker dropped the request unsent")
             if reply[0] != "queued":

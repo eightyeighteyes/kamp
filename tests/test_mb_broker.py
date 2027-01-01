@@ -630,6 +630,13 @@ def _read(conn: Any) -> Any:
             return message
 
 
+@dataclasses.dataclass
+class _FromPoll:
+    """A dead Windows pipe raises from poll, not recv."""
+
+    error: Exception
+
+
 class _Scripted:
     """A connection that answers from a script; None is silence, an
     exception is raised."""
@@ -646,9 +653,9 @@ class _Scripted:
         self.sent.append(obj)
 
     def poll(self, timeout: float) -> bool:
-        if self.script and self.script[0] is not None:
-            return True
-        return False
+        if self.script and isinstance(self.script[0], _FromPoll):
+            raise self.script.pop(0).error
+        return bool(self.script) and self.script[0] is not None
 
     def recv(self) -> Any:
         item = self.script.pop(0)
@@ -718,15 +725,26 @@ class TestNothingIsSentWithoutAGo:
         assert error is None and result["release"]["id"] == _mbid(1)
         assert charged == 1 == len(standin.log)  # the fallback's own request
 
-    @pytest.mark.parametrize("failure", [EOFError(), OSError("reset")])
+    @pytest.mark.parametrize(
+        "failure", [EOFError(), OSError("reset"), _FromPoll(BrokenPipeError())]
+    )
     def test_losing_the_broker_while_queued_costs_nothing(
-        self, standin: StandIn, failure: Exception
+        self, standin: StandIn, failure: Any
     ) -> None:
         # A supervisor restart ends every queued caller's connection at once;
         # charging each would hold albums that never sent a request.
         result, error, charged = _through(_Scripted(("queued",), failure), standin)
         assert error is None and result["release"]["id"] == _mbid(1)
         assert charged == 1 == len(standin.log)
+
+    def test_a_request_that_cannot_be_sent_costs_nothing(
+        self, standin: StandIn
+    ) -> None:
+        conn = _Scripted()
+        with patch.object(conn, "send", side_effect=BrokenPipeError):
+            result, error, charged = _through(conn, standin)
+        assert error is None and result["release"]["id"] == _mbid(1)
+        assert charged == 1
 
     def test_a_go_that_cannot_be_sent_costs_nothing(self, standin: StandIn) -> None:
         conn = _Scripted(("started",))

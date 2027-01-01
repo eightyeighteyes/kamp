@@ -8,7 +8,7 @@
 
 export type Choice = 'local' | 'mb'
 
-/** Per-field or per-track choice, keyed by field id or `trackKey`. */
+/** Per-field or per-track choice, keyed by field id or local track id. */
 export type Selection = Record<string, Choice>
 
 /**
@@ -26,6 +26,7 @@ export const CHOICE_OPTIONS: readonly [
 export type AlbumFieldId = 'title' | 'album_artist' | 'release_date' | 'label'
 
 type LocalTrackLike = {
+  id: number
   disc_number: number
   track_number: number
   title: string
@@ -53,38 +54,51 @@ type CandidateLike = {
   label: string
 }
 
-export function trackKey(disc: number, num: number): string {
-  return `${disc}-${num}`
-}
+/** An MB track, and how many discs away from the local track it was found. */
+export type MBPair<M> = { mb: M; discShift: number }
 
 /**
- * The MB track that matches a local track, and how far the match had to move
- * between discs: 0 for an exact match, +1 or -1 for the disc fallback
- * (disc=0 vs disc=1 is common). The one matcher: `findMBTrack` is its `mb`,
- * so the dialog, Apply and anything that reuses them can never pair tracks
- * differently. A shift is shown loudly (KAMP-844): it may be a wrong pair.
+ * Which MB track each local track is, by local track id. The one matcher: the
+ * rows, the defaults and Apply all read it, so they can't pair differently.
+ *
+ * By number first, on the same disc or one either side (disc 0 against disc 1
+ * is common). A shift is shown loudly (KAMP-844): it may be a wrong pair. Then
+ * a track with no number is paired by its exact title, when that title is the
+ * only one of its kind on both sides and nothing else has its MB track
+ * (KAMP-849). That pair has no shift: the title found it, not the disc.
  */
-export function matchMBTrack<M extends MBTrackLike>(
+export function pairTracks<M extends MBTrackLike>(
   release: { tracks: M[] },
-  local: { disc_number: number; track_number: number }
-): { mb: M; discShift: number } | undefined {
-  for (const shift of [0, 1, -1]) {
-    const mb = release.tracks.find(
-      (t) => t.disc_number === local.disc_number + shift && t.track_number === local.track_number
-    )
-    if (mb) return { mb, discShift: shift }
+  localTracks: readonly LocalTrackLike[]
+): Map<number, MBPair<M>> {
+  const pairs = new Map<number, MBPair<M>>()
+  const taken = new Set<M>()
+  const pair = (local: LocalTrackLike, mb: M, discShift: number): void => {
+    pairs.set(local.id, { mb, discShift })
+    taken.add(mb)
   }
-  return undefined
+  for (const local of localTracks) {
+    for (const shift of [0, 1, -1]) {
+      const mb = release.tracks.find(
+        (t) => t.disc_number === local.disc_number + shift && t.track_number === local.track_number
+      )
+      if (!mb) continue
+      pair(local, mb, shift)
+      break
+    }
+  }
+  for (const local of localTracks) {
+    if (local.track_number > 0 || local.title === '' || pairs.has(local.id)) continue
+    const named = release.tracks.filter((t) => t.title === local.title)
+    const alone = localTracks.filter((t) => t.title === local.title).length === 1
+    if (alone && named.length === 1 && !taken.has(named[0])) pair(local, named[0], 0)
+  }
+  return pairs
 }
 
-// Look up the MB track that matches a local track, with disc-normalisation
-// fallback (disc=0 vs disc=1 mismatch is common).
-export function findMBTrack<M extends MBTrackLike>(
-  release: { tracks: M[] },
-  local: { disc_number: number; track_number: number }
-): M | undefined {
-  return matchMBTrack(release, local)?.mb
-}
+/** True when a disc shift casts doubt on the pair: both sides have a disc. */
+export const doubtsPair = (local: { disc_number: number }, pair: { discShift: number }): boolean =>
+  pair.discShift !== 0 && local.disc_number > 0
 
 // MB must actually have a credit, and it must differ from what we hold.
 export function artistDiffers(mb: { artist: string }, local: { artist: string }): boolean {
@@ -154,34 +168,58 @@ export function defaultAlbumSelection(
   }
 }
 
-export function defaultTrackSelection(
-  release: { tracks: MBTrackLike[] },
-  localTracks: LocalTrackLike[]
-): Selection {
-  const tracks: Selection = {}
-  for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb) continue
-    // An empty MB title would patch the title to '' on Apply: keep local.
-    tracks[trackKey(local.disc_number, local.track_number)] =
-      mb.title !== '' && mb.title !== local.title ? 'mb' : 'local'
-  }
-  return tracks
+export type TrackChoices = {
+  tracks: Selection
+  trackArtists: Selection
+  trackDiscs: Selection
+  trackNumbers: Selection
 }
 
-// An artist row only exists where MB and local disagree, so its default is
-// always 'mb' — there is nothing to choose on rows that already agree.
-export function defaultTrackArtistSelection(
+/** Nothing chosen yet: a release's tracks arrive after the dialog opens. */
+export const NO_TRACK_CHOICES: TrackChoices = {
+  tracks: {},
+  trackArtists: {},
+  trackDiscs: {},
+  trackNumbers: {}
+}
+
+/**
+ * MB where it differs and has a value: an empty title would be written as ''.
+ * Only the title row is always there; the others exist where the two disagree.
+ * A disc that casts doubt on the pair stays local until the user says so.
+ */
+export function defaultTrackChoices(
   release: { tracks: MBTrackLike[] },
-  localTracks: LocalTrackLike[]
-): Selection {
-  const artists: Selection = {}
+  localTracks: readonly LocalTrackLike[]
+): TrackChoices {
+  const out: TrackChoices = { tracks: {}, trackArtists: {}, trackDiscs: {}, trackNumbers: {} }
+  const pairs = pairTracks(release, localTracks)
   for (const local of localTracks) {
-    const mb = findMBTrack(release, local)
-    if (!mb || !artistDiffers(mb, local)) continue
-    artists[trackKey(local.disc_number, local.track_number)] = 'mb'
+    const pair = pairs.get(local.id)
+    if (!pair) continue
+    const { mb } = pair
+    out.tracks[local.id] = mb.title !== '' && mb.title !== local.title ? 'mb' : 'local'
+    if (artistDiffers(mb, local)) out.trackArtists[local.id] = 'mb'
+    if (mb.track_number !== local.track_number) out.trackNumbers[local.id] = 'mb'
+    if (mb.disc_number !== local.disc_number) {
+      out.trackDiscs[local.id] = doubtsPair(local, pair) ? 'local' : 'mb'
+    }
   }
-  return artists
+  return out
+}
+
+/**
+ * One local track's MB track and what was chosen for it. The pair is made once
+ * and travels with the choices: Apply used to derive its own, and silently
+ * skipped the tracks of a disc-shifted album (KAMP-583).
+ */
+export type MBTrackApply<M> = {
+  localId: number
+  mb: M
+  title: Choice
+  artist: Choice
+  disc: Choice
+  number: Choice
 }
 
 export function isDiff(local: string, mb: string): boolean {

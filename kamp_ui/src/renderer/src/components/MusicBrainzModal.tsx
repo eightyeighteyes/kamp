@@ -7,19 +7,19 @@ import type {
   Track
 } from '../api/client'
 import {
+  NO_TRACK_CHOICES,
   defaultAlbumSelection,
-  defaultTrackArtistSelection,
-  defaultTrackSelection,
-  describeReadOnly,
-  findMBTrack,
-  trackKey
+  defaultTrackChoices,
+  describeReadOnly
 } from '../../../shared/mbCompare'
-import type { Choice } from '../../../shared/mbCompare'
+import type { AlbumFieldId, Choice, TrackChoices } from '../../../shared/mbCompare'
+import type { MBApply } from '../../../shared/mbApply'
 import {
   applyAll,
   buildRows,
   bulkState,
   choiceOf,
+  chosenTracks,
   countDiffering,
   dialogKeyAction,
   differLabel,
@@ -38,38 +38,11 @@ import { CandidateNav } from './CandidateNav'
 import { FieldDiffRow } from './FieldDiffRow'
 import { ReasonChip } from './ReasonChip'
 
-// Fields that can be toggled between local and MB values.
-type FieldId = 'title' | 'album_artist' | 'release_date' | 'label'
+type SelectionState = { album: Record<AlbumFieldId, Choice> } & TrackChoices
 
-// Per-track selection key: "disc-track"
-type TrackKey = string
-
-type SelectionState = {
-  album: Record<FieldId, 'local' | 'mb'>
-  tracks: Record<TrackKey, 'local' | 'mb'>
-  // Per-track artist choice, keyed like `tracks` (KAMP-583).
-  trackArtists: Record<TrackKey, 'local' | 'mb'>
-}
-
-// One entry per local track the modal could resolve to an MB track. Resolution
-// happens HERE, once, and the resolved MB track travels with the choice —
-// previously the modal resolved with findMBTrack's disc normalisation but the
-// apply path re-derived its own key from raw MB coords, so on a disc-shifted
-// album the modal showed a toggle and Apply silently skipped the track.
-export type MBTrackApply = {
-  localId: number
-  mb: MusicBrainzTrack
-  title: 'local' | 'mb'
-  artist: 'local' | 'mb'
-}
-
-export type MBApplyPayload = {
-  album: Record<FieldId, 'local' | 'mb'>
-  tracks: MBTrackApply[]
-  // Full release only: applying a shallow candidate would stamp a new
-  // mb_release_id while leaving every track's recording id stale (KAMP-584).
-  release: MusicBrainzRelease
-}
+// A full release only: applying a shallow candidate would stamp a new
+// mb_release_id while leaving every track's recording id stale (KAMP-584).
+export type MBApplyPayload = MBApply<MusicBrainzTrack>
 
 type Props = {
   candidates: MusicBrainzCandidate[]
@@ -83,6 +56,11 @@ type Props = {
 type MoreOverride = { album: boolean | null; tracks: boolean | null }
 
 const NO_MORE_OVERRIDE: MoreOverride = { album: null, tracks: null }
+
+const MORE_NOTES = {
+  album: 'Comparison only: Apply doesn’t write the disc count, original date or release group yet.',
+  tracks: 'Comparison only: disc numbers that agree, and totals, which Apply doesn’t write yet.'
+}
 
 export function MusicBrainzModal({
   candidates,
@@ -135,11 +113,11 @@ export function MusicBrainzModal({
     }
   }, [])
 
-  const [sel, setSel] = useState<SelectionState>(() => ({
+  const defaults = (): SelectionState => ({
     album: defaultAlbumSelection(candidate, localTracks),
-    tracks: release ? defaultTrackSelection(release, localTracks) : {},
-    trackArtists: release ? defaultTrackArtistSelection(release, localTracks) : {}
-  }))
+    ...(release ? defaultTrackChoices(release, localTracks) : NO_TRACK_CHOICES)
+  })
+  const [sel, setSel] = useState<SelectionState>(defaults)
 
   // Diffs-only is on for every open and stays as the user set it while they
   // page through candidates (not reset per candidate, not persisted).
@@ -157,22 +135,14 @@ export function MusicBrainzModal({
   )
   if (candidate.mbid !== prevMbid) {
     setPrevMbid(candidate.mbid)
-    setSel({
-      album: defaultAlbumSelection(candidate, localTracks),
-      tracks: release ? defaultTrackSelection(release, localTracks) : {},
-      trackArtists: release ? defaultTrackArtistSelection(release, localTracks) : {}
-    })
+    setSel(defaults())
     setTrackDefaultsFor(release ? candidate.mbid : null)
     setMoreOverride(NO_MORE_OVERRIDE)
   } else if (release && trackDefaultsFor !== candidate.mbid) {
     // Hydration just resolved for the viewed candidate: merge in the
     // per-track defaults without touching album-field selections.
     setTrackDefaultsFor(candidate.mbid)
-    setSel((s) => ({
-      ...s,
-      tracks: defaultTrackSelection(release, localTracks),
-      trackArtists: defaultTrackArtistSelection(release, localTracks)
-    }))
+    setSel((s) => ({ ...s, ...defaultTrackChoices(release, localTracks) }))
   }
 
   const currentReleaseGroup = candidates.find((c) => c.is_current)?.release_group_mbid
@@ -192,31 +162,12 @@ export function MusicBrainzModal({
   }
 
   const setChoice = (where: { group: SelGroup; key: string }, v: Choice): void =>
-    setSel((s) => {
-      if (where.group === 'album') return { ...s, album: { ...s.album, [where.key]: v } }
-      if (where.group === 'tracks') return { ...s, tracks: { ...s.tracks, [where.key]: v } }
-      return { ...s, trackArtists: { ...s.trackArtists, [where.key]: v } }
-    })
-
-  // Resolve local → MB once, at Apply, so the caller never re-derives keys.
-  const buildApplyTracks = (r: MusicBrainzRelease): MBTrackApply[] => {
-    const out: MBTrackApply[] = []
-    for (const local of localTracks) {
-      const mb = findMBTrack(r, local)
-      if (!mb) continue
-      const key = trackKey(local.disc_number, local.track_number)
-      out.push({
-        localId: local.id,
-        mb,
-        title: sel.tracks[key] ?? 'local',
-        artist: sel.trackArtists[key] ?? 'local'
-      })
-    }
-    return out
-  }
+    setSel((s) => ({ ...s, [where.group]: { ...s[where.group], [where.key]: v } }))
 
   const apply = (): void => {
-    if (release) onApply({ album: sel.album, tracks: buildApplyTracks(release), release })
+    if (release) {
+      onApply({ album: sel.album, tracks: chosenTracks(release, localTracks, sel), release })
+    }
   }
 
   useDialogKeys(dialogRef, (e, dialog) => {
@@ -335,9 +286,7 @@ export function MusicBrainzModal({
         {/* An instant display toggle: no height animation (kamp_ui/CLAUDE.md). */}
         {expanded && (
           <>
-            <div className="mb-more__note">
-              Comparison only: Apply doesn&apos;t write these yet.
-            </div>
+            <div className="mb-more__note">{MORE_NOTES[section]}</div>
             {visibleMoreRows(moreRows, diffsOnly).map(renderRow)}
           </>
         )}

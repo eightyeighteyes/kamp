@@ -4,7 +4,7 @@
 real daemon, with MusicBrainz answered by a CDP ``Fetch`` stub in the driver
 (no network, no product change; ``kamp_harness_server.py`` is not used
 because check 14 needs a real Apply that writes tags). This script runs it on
-three trees and checks each failed exactly what it must:
+four trees and checks each failed exactly what it must:
 
     python -m scripts.harness.examples.kamp844_mb_dialog --tree branch
     python -m scripts.harness.examples.kamp844_mb_dialog --controls
@@ -12,7 +12,8 @@ three trees and checks each failed exactly what it must:
 The branch must pass all 15 checks. ``mutant-applyall`` makes ``applyAll``
 leave every row as it was: it must fail only the three checks a bulk choice
 decides. ``mutant-nostop`` removes the dialog's ``stopPropagation``: it must
-fail only the window key-spy check. Each tree gets its OWN synthetic library,
+fail only the window key-spy check. ``mutant-numbers`` leaves the numbers out
+of the batch Apply sends (KAMP-849): it must fail only the Apply check. Each tree gets its OWN synthetic library,
 because check 14 writes tags into it (KAMP-844 review, B4). All need 47483
 free: next to a running Kamp every tree refuses, exit 3, before anything is
 built or started.
@@ -30,7 +31,7 @@ from .. import (
     SyntheticLibrary,
     build_library,
 )
-from ..media import set_mp3_date
+from ..media import set_mp3_date, set_mp3_numbers
 from ..ui_example import UiExample, failure_detail
 
 DRIVER = REPO_ROOT / "scripts" / "drive_mb_dialog.mjs"
@@ -40,8 +41,8 @@ ALBUM = "MBAlbum"
 
 STUB = "the MusicBrainz stub served the search and the release; the daemon made no MusicBrainz call"
 PRE = "before the release loads, the bulk controls and Apply are disabled, the count says Loading, and L does nothing"
-COUNT = "the header counts the 5 applicable differing rows"
-INITIAL = "the dialog opens on All MusicBrainz"
+COUNT = "the header counts the 6 applicable differing rows"
+INITIAL = "the dialog opens on Mixed: every row on MusicBrainz but the shifted disc"
 ALL_LOCAL = (
     "All local sets every applicable row to Local and leaves an agreeing row alone"
 )
@@ -49,13 +50,13 @@ MIXED = "one row set apart shows Mixed"
 TRACKS_MB = (
     "Tracks All MusicBrainz moves the track rows to MB and leaves the album rows alone"
 )
-FILTER = "diffs-only hides the 2 agreeing tracks and says so; off shows them"
+FILTER = "diffs-only hides the one agreeing track and says so; off shows it"
 SPLIT = 'the release date row says "differs across tracks" with a 2024 x4 / 2023 x1 breakdown'
-MORE = "More fields opened by itself with 3 differ; the track 4 disc shift is loud, has no toggle and is not in the header count"
+MORE = "More fields opened by itself with 2 differ; the track 4 disc shift is a loud row with a toggle, above them"
 WARNING = "the track-count warning says 5 in library, 4 on MusicBrainz"
 KEYS = "L and A set every applicable row; ArrowRight and ArrowLeft switch candidates"
 ESCAPE = "Escape closes the dialog and focus returns to the MusicBrainz pill"
-APPLY = "Enter on the dialog applies: chosen MB title and date written, local choices and disc/track numbers unchanged"
+APPLY = "Enter on the dialog applies: chosen MB title, date and disc number written, local choices and other numbers unchanged"
 NO_LEAK = (
     "while the dialog is open no key reaches the window (ArrowRight, Space, Q, C, ?, L)"
 )
@@ -95,6 +96,12 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "e.stopPropagation() // KAMP-844: no key reaches App while the dialog is open",
         "// mutant: the stop is removed",
     ),
+    # Apply's batch has the titles and artists, and no number (KAMP-849).
+    "mutant-numbers": (
+        "kamp_ui/src/shared/mbApply.ts",
+        "} else fields[field] = n",
+        "} // mutant: the number is not sent",
+    ),
 }
 
 #: Written before the first run, from the final check sequence (review
@@ -106,10 +113,12 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
 #: Under mutant-nostop only the window spy (15) can tell: the earlier keys
 #: reach App with nothing for it to do (no search, nothing queued, L and A
 #: unbound), and ?, Q and C, which open things, are pressed only in 15.
+#: mutant-numbers changes what Apply sends and nothing the dialog shows (14).
 EXPECTED_FAILURES: dict[str, set[str]] = {
     "branch": set(),
     "mutant-applyall": {ALL_LOCAL, TRACKS_MB, KEYS},
     "mutant-nostop": {NO_LEAK},
+    "mutant-numbers": {APPLY},
 }
 
 
@@ -119,10 +128,15 @@ def library_root(scratch: Path, label: str) -> Path:
 
 
 def build_fixture(scratch: Path, label: str) -> SyntheticLibrary:
-    """Harness / MBAlbum, five tracks; track 5 dated 2023, the rest 2024."""
+    """Harness / MBAlbum, five tracks; track 5 dated 2023, the rest 2024.
+
+    Track 4's file has no disc total: with "1/1", disc 2 would be past it
+    and Apply would leave it out (KAMP-849).
+    """
     lib = build_library(
         library_root(scratch, label), {ALBUM: 5}, artist=ARTIST, seconds=20
     )
+    set_mp3_numbers(lib.tracks[3].path, track="4/5", disc="1")
     set_mp3_date(lib.tracks[4].path, "2023")
     return lib
 
@@ -137,6 +151,9 @@ def check_mutant_reasons(results: dict[str, list[Outcome]]) -> None:
         raise ControlMismatch(
             f"mutant-applyall failed {ALL_LOCAL!r} another way: {local}"
         )
+    applied = failure_detail(results, "mutant-numbers", APPLY)
+    if '"written":true,"discWritten":false' not in applied:
+        raise ControlMismatch(f"mutant-numbers failed {APPLY!r} another way: {applied}")
 
 
 EXAMPLE = UiExample(

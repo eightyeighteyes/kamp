@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
-import { artUrl, fetchAlbumGenres, fetchMusicBrainzCandidates, patchTrackMeta } from '../api/client'
+import { artUrl, fetchAlbumGenres, fetchMusicBrainzCandidates } from '../api/client'
 import type {
   AlbumTagsCollision,
   MusicBrainzCandidate,
@@ -98,7 +98,7 @@ export function TrackList(): React.JSX.Element | null {
   const patchTrackArtist = useStore((s) => s.patchTrackArtist)
   const patchAlbumTags = useStore((s) => s.patchAlbumTags)
   const patchAlbumDisplay = useStore((s) => s.patchAlbumDisplay)
-  const refreshOpenAlbum = useStore((s) => s.refreshOpenAlbum)
+  const applyMusicBrainz = useStore((s) => s.applyMusicBrainz)
   const patchOpenAlbum = useStore((s) => s.patchOpenAlbum)
   const albumRenameProgress = useStore((s) => s.albumRenameProgress)
   const deferredOps = useStore((s) => s.deferredOps)
@@ -312,50 +312,7 @@ export function TrackList(): React.JSX.Element | null {
   const handleMBApply = async (payload: MBApplyPayload): Promise<void> => {
     if (!album) return
     setMbState({ status: 'idle' })
-
-    const mbRelease = payload.release
-
-    // 1. Album meta (release_date, label, mb_release_id)
-    const metaOpts: { release_date?: string; label?: string; mb_release_id?: string } = {
-      mb_release_id: mbRelease.mbid
-    }
-    if (payload.album.release_date === 'mb' && mbRelease.release_date)
-      metaOpts.release_date = mbRelease.release_date
-    if (payload.album.label === 'mb' && mbRelease.label) metaOpts.label = mbRelease.label
-    await patchAlbumMeta(album.album_artist, album.album, metaOpts)
-
-    // 2. Album tags (title, album_artist)
-    const tagOpts: { album?: string; album_artist?: string } = {}
-    if (payload.album.title === 'mb') tagOpts.album = mbRelease.title
-    if (payload.album.album_artist === 'mb') tagOpts.album_artist = mbRelease.album_artist
-    if (tagOpts.album || tagOpts.album_artist) {
-      await patchAlbumTags(album.album_artist, album.album, tagOpts)
-    }
-
-    // 3. Track titles + artists (sequential) + recording MBIDs (parallel).
-    // The modal already resolved each local track to its MB counterpart, so
-    // there is no key derivation here to drift from the modal's (KAMP-583).
-    const localById = new Map(tracks.map((t) => [t.id, t]))
-    const mbidPromises: Promise<unknown>[] = []
-    for (const entry of payload.tracks) {
-      const local = localById.get(entry.localId)
-      if (!local) continue
-      const mbTrack = entry.mb
-      // Title and artist both rewrite this file's tags: keep them sequential
-      // (never in mbidPromises) so two mutagen writes can't race on one file.
-      if (entry.title === 'mb' && local.title !== mbTrack.title) {
-        await patchTrackTitle(local.id, mbTrack.title)
-      }
-      if (entry.artist === 'mb' && mbTrack.artist && local.artist !== mbTrack.artist) {
-        await patchTrackArtist(local.id, mbTrack.artist)
-      }
-      if (mbTrack.recording_mbid && local.mb_recording_id !== mbTrack.recording_mbid) {
-        mbidPromises.push(patchTrackMeta(local.id, mbTrack.recording_mbid))
-      }
-    }
-    if (mbidPromises.length > 0) await Promise.allSettled(mbidPromises)
-
-    await refreshOpenAlbum()
+    await applyMusicBrainz(album, payload)
   }
 
   const handleRowMouseDown = (e: React.MouseEvent, idx: number): void => {

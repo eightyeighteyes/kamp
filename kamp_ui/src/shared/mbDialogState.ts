@@ -6,17 +6,12 @@
  * so the input shapes are structural minimums the renderer's types satisfy.
  */
 
-import { albumFieldComparison, artistDiffers, matchMBTrack, trackKey } from './mbCompare.ts'
-import type { AlbumFieldId, Choice } from './mbCompare.ts'
+import { albumFieldComparison, artistDiffers, doubtsPair, pairTracks } from './mbCompare.ts'
+import type { AlbumFieldId, Choice, MBTrackApply, Selection, TrackChoices } from './mbCompare.ts'
 
-export type SelGroup = 'album' | 'tracks' | 'trackArtists'
-
-/** The modal's selection state: album fields, track titles, track artists. */
-export type DialogSelection = {
-  album: Record<string, Choice>
-  tracks: Record<string, Choice>
-  trackArtists: Record<string, Choice>
-}
+/** The modal's choices: album fields by name, the tracks' by local track id. */
+export type DialogSelection = { album: Selection } & TrackChoices
+export type SelGroup = keyof DialogSelection
 
 export type BulkState = 'local' | 'mb' | 'mixed' | 'none'
 
@@ -115,8 +110,13 @@ export const SPLIT_TEXT = 'differs across tracks'
 export const NOT_STORED = 'not stored'
 
 export function trackLabel(t: { disc_number: number; track_number: number }): string {
+  // 0 is the library's "no number".
+  if (t.track_number < 1) return '–'
   return `${t.disc_number > 1 ? `${t.disc_number}-` : ''}${t.track_number}`
 }
+
+/** A number as text; 0 is none. */
+const numberText = (n: number): string => (n > 0 ? String(n) : '')
 
 // The library stores 0 for "no disc number"; it is disc 1 for counting.
 const discOf = (d: number): number => (d > 0 ? d : 1)
@@ -135,7 +135,7 @@ const row = (
  * hydrated release once it exists (Apply writes the release's values, not the
  * search result's), and with the shallow candidate until then. Track and More
  * rows need the release's track list, so they are empty before hydration.
- * More rows are read-only: Apply writes no numbers.
+ * More rows are read-only: what Apply doesn't write, and numbers that agree.
  */
 export function buildRows(input: {
   localTracks: LocalTrackLike[]
@@ -167,10 +167,12 @@ export function buildRows(input: {
 
   const tracks: DialogRow[] = []
   const moreTracks: DialogRow[] = []
+  const pairs = pairTracks(release, localTracks)
   for (const local of localTracks) {
-    const key = trackKey(local.disc_number, local.track_number)
+    const key = String(local.id)
     const label = trackLabel(local)
-    const m = matchMBTrack(release, local)
+    const name = local.track_number > 0 ? `Track ${label}` : `Track “${local.title}”`
+    const m = pairs.get(local.id)
     if (!m) {
       tracks.push(
         row({
@@ -179,7 +181,7 @@ export function buildRows(input: {
           kind: 'unmatched',
           track: local.id,
           label,
-          a11yName: `Track ${label}`,
+          a11yName: name,
           local: local.title,
           mb: '',
           differs: false,
@@ -197,51 +199,67 @@ export function buildRows(input: {
         sel: { group: 'tracks', key },
         track: local.id,
         label,
-        a11yName: `Track ${label} title`,
+        a11yName: `${name} title`,
         local: local.title,
         mb: m.mb.title,
         differs: titleDiffers,
         applicable: titleDiffers && m.mb.title !== ''
       })
     )
-    // The artist row exists only where MB has a differing credit (KAMP-583),
-    // so it always has a value to apply.
-    if (artistDiffers(m.mb, local)) {
+    // The rows below exist only where MB has another value, so there is always
+    // one to apply.
+    const sub = (
+      field: string,
+      group: SelGroup,
+      label: string,
+      values: [local: string, mb: string],
+      loud = false
+    ): void => {
       tracks.push(
         row({
-          id: `track:${local.id}:artist`,
+          id: `track:${local.id}:${field}`,
           section: 'tracks',
           kind: 'sub',
-          sel: { group: 'trackArtists', key },
+          sel: { group, key },
           track: local.id,
-          label: 'artist',
-          a11yName: `Track ${label} artist`,
-          local: local.artist,
-          mb: m.mb.artist,
+          label,
+          a11yName: `${name} ${label}`,
+          local: values[0],
+          mb: values[1],
           differs: true,
-          applicable: true
+          applicable: true,
+          loud
         })
       )
     }
-    // Track numbers always agree: the matcher pairs by number. A disc shift
-    // is the visible number difference, and loud, because the fallback may
-    // have paired the wrong track. From an unset disc (0) it is the ordinary
-    // normalisation, so it differs quietly.
-    moreTracks.push(
-      row({
-        id: `more:${local.id}:disc`,
-        section: 'tracks',
-        kind: 'more',
-        track: local.id,
-        label: `${label} disc`,
-        a11yName: `Track ${label} disc number`,
-        local: local.disc_number > 0 ? String(local.disc_number) : NOT_STORED,
-        mb: String(m.mb.disc_number),
-        differs: m.discShift !== 0,
-        loud: m.discShift !== 0 && local.disc_number > 0,
-        applicable: false
-      })
-    )
+    const { mb } = m
+    if (mb.track_number !== local.track_number) {
+      const values = [local, mb].map((t) => numberText(t.track_number))
+      sub('number', 'trackNumbers', 'track number', [values[0], values[1]])
+    }
+    if (mb.disc_number !== local.disc_number) {
+      // Loud when the disc fallback found the pair: it may be the wrong track.
+      const values = [local, mb].map((t) => numberText(t.disc_number))
+      sub('disc', 'trackDiscs', 'disc number', [values[0], values[1]], doubtsPair(local, m))
+    } else {
+      moreTracks.push(
+        row({
+          id: `more:${local.id}:disc`,
+          section: 'tracks',
+          kind: 'more',
+          track: local.id,
+          label: `${label} disc`,
+          a11yName: `${name} disc number`,
+          local: numberText(local.disc_number),
+          mb: numberText(mb.disc_number),
+          differs: false,
+          applicable: false
+        })
+      )
+    }
+    if (artistDiffers(mb, local)) {
+      sub('artist', 'trackArtists', 'artist', [local.artist, mb.artist])
+    }
   }
 
   // Per-disc track totals: the library's count on each disc against MB's.
@@ -354,12 +372,30 @@ export function applyAll<S extends DialogSelection>(rows: DialogRow[], sel: S, c
     ...sel,
     album: { ...sel.album },
     tracks: { ...sel.tracks },
-    trackArtists: { ...sel.trackArtists }
+    trackArtists: { ...sel.trackArtists },
+    trackDiscs: { ...sel.trackDiscs },
+    trackNumbers: { ...sel.trackNumbers }
   }
   for (const r of rows) {
     if (r.applicable && r.sel) next[r.sel.group][r.sel.key] = choice
   }
   return next
+}
+
+/** What Apply gets: every paired track with its MB track and its choices. */
+export function chosenTracks<M extends ReleaseLike['tracks'][number]>(
+  release: { tracks: M[] },
+  localTracks: readonly LocalTrackLike[],
+  sel: TrackChoices
+): MBTrackApply<M>[] {
+  return [...pairTracks(release, localTracks)].map(([localId, { mb }]) => ({
+    localId,
+    mb,
+    title: sel.tracks[localId] ?? 'local',
+    artist: sel.trackArtists[localId] ?? 'local',
+    disc: sel.trackDiscs[localId] ?? 'local',
+    number: sel.trackNumbers[localId] ?? 'local'
+  }))
 }
 
 /**

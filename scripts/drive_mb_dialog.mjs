@@ -3,9 +3,10 @@
 //
 // Never run it directly:
 //   python -m scripts.harness.examples.kamp844_mb_dialog --controls
-// builds the synthetic library (Harness / MBAlbum, five tracks, track 5 dated
-// 2023), starts a harness daemon on 47483 and Electron on a scratch profile,
-// and refuses next to a running Kamp. Run alone it refuses (exit 3).
+// builds the synthetic library (Harness / MBAlbum, five tracks, track 4 with no
+// disc total, track 5 dated 2023), starts a harness daemon on 47483 and Electron
+// on a scratch profile, and refuses next to a running Kamp. Run alone it refuses
+// (exit 3).
 //
 // MusicBrainz is never reached: CDP's Fetch domain answers the renderer's two
 // MusicBrainz endpoints from the fixture below, so the daemon never sees them.
@@ -29,21 +30,21 @@ const STUB =
   'the MusicBrainz stub served the search and the release; the daemon made no MusicBrainz call'
 const PRE =
   'before the release loads, the bulk controls and Apply are disabled, the count says Loading, and L does nothing'
-const COUNT = 'the header counts the 5 applicable differing rows'
-const INITIAL = 'the dialog opens on All MusicBrainz'
+const COUNT = 'the header counts the 6 applicable differing rows'
+const INITIAL = 'the dialog opens on Mixed: every row on MusicBrainz but the shifted disc'
 const ALL_LOCAL = 'All local sets every applicable row to Local and leaves an agreeing row alone'
 const MIXED = 'one row set apart shows Mixed'
 const TRACKS_MB =
   'Tracks All MusicBrainz moves the track rows to MB and leaves the album rows alone'
-const FILTER = 'diffs-only hides the 2 agreeing tracks and says so; off shows them'
+const FILTER = 'diffs-only hides the one agreeing track and says so; off shows it'
 const SPLIT = 'the release date row says "differs across tracks" with a 2024 x4 / 2023 x1 breakdown'
 const MORE =
-  'More fields opened by itself with 3 differ; the track 4 disc shift is loud, has no toggle and is not in the header count'
+  'More fields opened by itself with 2 differ; the track 4 disc shift is a loud row with a toggle, above them'
 const WARNING = 'the track-count warning says 5 in library, 4 on MusicBrainz'
 const KEYS = 'L and A set every applicable row; ArrowRight and ArrowLeft switch candidates'
 const ESCAPE = 'Escape closes the dialog and focus returns to the MusicBrainz pill'
 const APPLY =
-  'Enter on the dialog applies: chosen MB title and date written, local choices and disc/track numbers unchanged'
+  'Enter on the dialog applies: chosen MB title, date and disc number written, local choices and other numbers unchanged'
 const NO_LEAK = 'while the dialog is open no key reaches the window (ArrowRight, Space, Q, C, ?, L)'
 
 // ---------------------------------------------------------------- fixture
@@ -72,7 +73,8 @@ const CANDIDATES = [
 ]
 
 // Track 1 agrees, 2 and 3 are renamed, 3 credits a guest, 4 sits on disc 2
-// (the +1 disc fallback: loud), 5 is missing (unmatched, count warning).
+// (the +1 disc fallback: loud, starts on Local), 5 is missing (unmatched,
+// count warning).
 const mbTrack = (disc, num, title, artist, total) => ({
   disc_number: disc,
   track_number: num,
@@ -202,7 +204,8 @@ await withKamp(async (app) => {
   const T2 = `track:${id[2]}:title`
   const T3 = `track:${id[3]}:title`
   const A3 = `track:${id[3]}:artist`
-  const TRACK_ROWS = [T2, T3, A3]
+  const D4 = `track:${id[4]}:disc`
+  const TRACK_ROWS = [T2, T3, A3, D4]
   const ALBUM_ROWS = ['album:release_date', 'album:label']
   const APPLICABLE = [...ALBUM_ROWS, ...TRACK_ROWS]
 
@@ -244,7 +247,8 @@ await withKamp(async (app) => {
   await stub.releaseHeld()
   const loaded = await until(hydrated, 20000)
   if (!loaded) await giveUp('the release never hydrated')
-  pre.after = await pressed('page')
+  // The track choices are made on load, so only the album's can show a leaked L.
+  pre.albumAfter = await choices(ALBUM_ROWS)
 
   await step(STUB, async () => {
     const log = join(app.handoff.state_dir, 'logs', 'daemon.log')
@@ -262,16 +266,20 @@ await withKamp(async (app) => {
       pre.tracksMbDisabled === true &&
       pre.applyDisabled === true &&
       pre.count === 'Loading…' &&
-      pre.after === 'All MusicBrainz',
+      all(pre.albumAfter, 'MB'),
     detail: JSON.stringify(pre)
   }))
   await step(COUNT, async () => {
     const c = await text('[data-scope="page"] .mb-bulk__count')
-    return { ok: c === '5 differ', detail: c }
+    return { ok: c === '6 differ', detail: c }
   })
   await step(INITIAL, async () => {
     const p = await pressed('page')
-    return { ok: p === 'All MusicBrainz', detail: p }
+    const { [D4]: disc, ...rest } = await choices(APPLICABLE)
+    return {
+      ok: p === 'Mixed' && disc === 'Local' && all(rest, 'MB'),
+      detail: `page=${p} disc=${disc} rest=${JSON.stringify(rest)}`
+    }
   })
 
   // ------------------------------------------------------------ 5-7: bulk, each from a per-row state
@@ -325,9 +333,9 @@ await withKamp(async (app) => {
     await sleep(150)
     return {
       ok:
-        on.hidden === '2 tracks match, hidden' &&
+        on.hidden === '1 track matches, hidden' &&
         !on.t1 &&
-        !on.t4 &&
+        on.t4 &&
         on.unmatched &&
         off.hidden === null &&
         off.t1 &&
@@ -363,31 +371,28 @@ await withKamp(async (app) => {
       }, section)
     const tracks = await more('tracks')
     const albumMore = await more('album')
-    const shift = await app.call(
-      (s) => {
-        const r = document.querySelector(s)
-        return r
-          ? {
-              loud: r.classList.contains('mb-cmp-row--loud'),
-              flag: r.querySelector('.mb-cmp-row__flag')?.textContent.trim() ?? null,
-              toggle: !!r.querySelector('.mb-toggle')
-            }
-          : null
-      },
-      rowSel(`more:${id[4]}:disc`)
-    )
-    const header = await text('[data-scope="page"] .mb-bulk__count')
+    const shift = await app.call((s) => {
+      const r = document.querySelector(s)
+      return r
+        ? {
+            loud: r.classList.contains('mb-cmp-row--loud'),
+            flag: r.querySelector('.mb-cmp-row__flag')?.textContent.trim() ?? null,
+            toggle: !!r.querySelector('.mb-toggle')
+          }
+        : null
+    }, rowSel(D4))
+    const inMore = await exists(rowSel(`more:${id[4]}:disc`))
     return {
       ok:
         tracks.expanded === 'true' &&
-        tracks.count === '3 differ' &&
+        tracks.count === '2 differ' &&
         albumMore.expanded === 'true' &&
         albumMore.count === '1 differ' &&
         shift?.loud === true &&
         shift.flag === 'Disc differs' &&
-        shift.toggle === false &&
-        header === '5 differ',
-      detail: JSON.stringify({ tracks, album: albumMore, shift, header })
+        shift.toggle === true &&
+        !inMore,
+      detail: JSON.stringify({ tracks, album: albumMore, shift, inMore })
     }
   })
   await step(WARNING, async () => {
@@ -429,7 +434,7 @@ await withKamp(async (app) => {
   await step(APPLY, async () => {
     await openDialog()
     if (!(await until(hydrated, 20000))) await giveUp('the reopened dialog never hydrated')
-    await setRows(['album:release_date', T2], 'MB')
+    await setRows(['album:release_date', T2, D4], 'MB')
     await setRows(['album:label', T3, A3], 'Local')
     await focusDialog()
     await press('Enter')
@@ -444,19 +449,26 @@ await withKamp(async (app) => {
         after.every((t) => t.release_date === '2024')
       )
     }, 20000)
+    // The batch writes one file after another: track 4's comes after track 2's.
+    await until(async () => {
+      after = (await app.api(`/api/v1/tracks?${q}`)).body ?? []
+      return byNum()[4]?.disc_number === 2
+    }, 5000)
     const n = byNum()
     const was = Object.fromEntries(before.map((t) => [t.track_number, t]))
     const titlesKept = [1, 3, 4, 5].every((k) => n[k]?.title === was[k].title)
     const artistKept = n[3]?.artist === was[3].artist
     const labelsKept = after.every((t) => t.label === was[t.track_number]?.label)
+    const discWritten = n[4]?.disc_number === 2
     const numbersKept =
       JSON.stringify(after.map((t) => t.track_number).sort()) === '[1,2,3,4,5]' &&
-      after.every((t) => t.disc_number === was[t.track_number]?.disc_number)
+      [1, 2, 3, 5].every((k) => n[k]?.disc_number === was[k].disc_number)
     return {
-      ok: closed && written && titlesKept && artistKept && labelsKept && numbersKept,
+      ok: closed && written && discWritten && titlesKept && artistKept && labelsKept && numbersKept,
       detail: JSON.stringify({
         closed,
         written,
+        discWritten,
         titlesKept,
         artistKept,
         labelsKept,

@@ -9,8 +9,8 @@ name: Harness (Electron)
 #
 # KAMP-844 adds the MusicBrainz dialog driver: MusicBrainz is stubbed with CDP
 # Fetch inside the driver (no network), each tree gets its own library, and
-# two mutants (applyAll a no-op, the key stop removed) must each fail only
-# their own checks.
+# three mutants (applyAll a no-op, the key stop removed, numbers left out of
+# Apply) must each fail only their own checks.
 #
 # KAMP-846 adds the Needs Review driver: synthetic reviews in the scratch
 # library, a run with none of them, and two mutants (no refresh on
@@ -98,7 +98,7 @@ jobs:
           --controls --scratch "$RUNNER_TEMP/kamp-795"
 
       # Runs even if the step above failed, so one PR run shows both.
-      - name: KAMP-844 driver, branch and two mutants
+      - name: KAMP-844 driver, branch and three mutants
         if: success() || failure()
         run: >
           xvfb-run -a poetry run python -m scripts.harness.examples.kamp844_mb_dialog

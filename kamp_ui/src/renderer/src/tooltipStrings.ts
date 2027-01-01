@@ -36,7 +36,8 @@ export const TOOLTIPS = {
   MB_ALL_MB: 'Use every MusicBrainz value that differs (A)',
   MB_MIXED: 'Shows when some rows use local and some MusicBrainz; not a choice',
   MB_DIFFS_ONLY: 'Show only the rows that differ',
-  MB_MORE_FIELDS: 'Disc and track numbers, totals, original date, release group',
+  MB_MORE_FIELDS:
+    'For comparison: totals, original date, release group, and disc numbers that agree',
 
   // Needs Review (KAMP-846)
   REVIEW_CONFIDENCE:

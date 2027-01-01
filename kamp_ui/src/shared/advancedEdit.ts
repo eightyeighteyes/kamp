@@ -311,6 +311,10 @@ export const applyNumbering = (draft: Draft): Draft =>
 /** The batch's own ceiling: an MP4 file stores 16-bit numbers. */
 const MAX_NUMBER = 65535
 
+/** "1 disc", "5 tracks": what a file's own total says. */
+export const totalText = (field: 'track_number' | 'disc_number', total: number): string =>
+  `${total} ${field === 'track_number' ? 'track' : 'disc'}${total === 1 ? '' : 's'}`
+
 /** What the daemon would refuse about a staged value, or null. */
 function invalid(row: GridRow, field: GridField, value: string): string | null {
   if (field === 'title') return value === '' ? 'Enter a title.' : null
@@ -322,8 +326,7 @@ function invalid(row: GridRow, field: GridField, value: string): string | null {
   }
   const total = row.totals[field]
   if (!total || n <= total) return null
-  const what = `${field === 'track_number' ? 'track' : 'disc'}${total === 1 ? '' : 's'}`
-  return `This file says ${total} ${what}. Totals can’t be edited yet.`
+  return `This file says ${totalText(field, total)}. Totals can’t be edited yet.`
 }
 
 const invalidAt = (draft: Draft, row: GridRow, field: GridField): string | null => {

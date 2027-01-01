@@ -467,10 +467,13 @@ it needs, all in `stubFetch` (`scripts/harness/page.mjs`, see below):
   the driver has checked the pre-hydration state, then answered.
 
 Each tree builds its own synthetic library (check 14 writes tags), with
-`media.set_mp3_date` re-dating one track for a split album. The mutants:
+`media.set_mp3_date` re-dating one track for a split album, and
+`media.set_mp3_numbers` taking the disc total off another, so MusicBrainz's
+disc 2 can be written to it (KAMP-849). The mutants:
 `applyAll` made a no-op must fail only the three checks a bulk choice
 decides; the dialog's `stopPropagation` removed must fail only the window
-key-spy check, which is last because a leaked `?` opens an overlay. Every
+key-spy check, which is last because a leaked `?` opens an overlay; numbers
+left out of Apply's batch must fail only the Apply check. Every
 bulk check starts from a state set by per-row clicks, so a failed check
 can't change what the next one sees. `tests/test_harness_example_844.py`
 pins the names, mutants and expectations.

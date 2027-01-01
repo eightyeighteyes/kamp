@@ -43,7 +43,9 @@ import { flattenGroups } from '../../shared/reviewView'
 import { INITIAL_REVIEWS, createReviewSession } from '../../shared/reviewSession'
 import type { ReviewSession, ReviewsState } from '../../shared/reviewSession'
 import { CLOSED_ADVANCED, createAdvancedSession } from '../../shared/advancedSession'
-import type { AdvancedSession, AdvancedState } from '../../shared/advancedSession'
+import type { AdvancedSession, AdvancedState, AlbumRef } from '../../shared/advancedSession'
+import { applyRelease } from '../../shared/mbApply'
+import type { MBApply } from '../../shared/mbApply'
 import { albumForTrackNav } from './utils/albumFromTrack'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
@@ -486,6 +488,8 @@ type PlayerStore = ReviewSession & {
     displayAlbum: string | null,
     displayAlbumArtist: string | null
   ) => Promise<void>
+  // Write what the MusicBrainz dialog chose, and say what could not be written.
+  applyMusicBrainz: (album: AlbumRef, payload: MBApply) => Promise<void>
   deferredOps: Record<number, number> // track_id → op_id
   loadDeferredOps: () => Promise<void>
   clearDeferredOp: (trackId: number) => void
@@ -2401,6 +2405,22 @@ export const useStore = create<PlayerStore>((set, get) => ({
       await get().loadTracks(newArtist, newAlbum)
     }
     return null
+  },
+
+  applyMusicBrainz: async (album, payload) => {
+    const told = await applyRelease(album, payload, {
+      patchMeta: (a, fields) => get().patchAlbumMeta(a.album_artist, a.album, fields),
+      rename: (a, fields) => get().patchAlbumTags(a.album_artist, a.album, fields),
+      getTracks: (a) =>
+        api.getTracksForAlbum(a.album_artist, a.album, a.track_id, { versions: true }),
+      batchTags: api.batchTags,
+      setRecording: api.patchTrackMeta
+    })
+    // The batch may have left changes waiting for playback to end.
+    void get().loadDeferredOps()
+    void get().loadQueue()
+    await get().refreshOpenAlbum()
+    if (told) get().showFlashToast(told, 'error')
   },
 
   patchAlbumDisplay: async (albumArtist, album, displayAlbum, displayAlbumArtist) => {

@@ -109,3 +109,36 @@ test('an empty list stays quiet while it can’t yet say why', () => {
   // Nothing is claimed either while that write is out.
   assert.equal(sittingView(state({ busy: { 7: 'writing' } })).receipt, null)
 })
+
+// ---------------------------------------------------------------- how many are left
+
+test('the count is what is listed, out of that and what was filed', () => {
+  const ids = Array.from({ length: 34 }, (_, i) => i + 1)
+  const s = state({ groups: rows(ids), sorted: sorted(60, 18) })
+  assert.deepEqual(sittingView(s).count, { text: '34 of 112 left', fraction: 78 / 112 })
+})
+
+test('a newly flagged album raises the total', () => {
+  const s = state({ groups: rows([1]), sorted: sorted(1, 0) })
+  assert.equal(sittingView(s).count?.text, '1 of 2 left')
+  assert.equal(sittingView({ ...s, groups: rows([1, 2]) }).count?.text, '2 of 3 left')
+})
+
+test('skipped albums are still left, and before any filing the rule is empty', () => {
+  assert.equal(sittingView(skipping(2)).count?.text, '2 of 3 left')
+  const fresh = state({ groups: rows([1, 2]), sorted: {} })
+  assert.deepEqual(sittingView(fresh).count, { text: '2 of 2 left', fraction: 0 })
+})
+
+test('no count while loading, after a failed load, on Dismissed or with none left', () => {
+  const none: Partial<SittingState>[] = [
+    { loaded: false },
+    { failed: true },
+    { filter: 'dismissed' },
+    { groups: [] }
+  ]
+  for (const change of none) {
+    const s = state({ groups: rows([1]), ...change })
+    assert.equal(sittingView(s).count, null, JSON.stringify(change))
+  }
+})

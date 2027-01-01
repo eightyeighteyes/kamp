@@ -9,6 +9,8 @@ export type SittingView = {
   receipt: { title: string; tally: string } | null
   /** The list is empty but can't say why yet, so it says nothing. */
   pending: boolean
+  /** The header's count; *fraction* is how far the rule has filled. */
+  count: { text: string; fraction: number } | null
 }
 
 export type SittingState = Pick<
@@ -16,7 +18,7 @@ export type SittingState = Pick<
   'filter' | 'loaded' | 'failed' | 'away' | 'groups' | 'skipped' | 'sorted' | 'busy'
 >
 
-const QUIET: SittingView = { receipt: null, pending: false }
+const QUIET: SittingView = { receipt: null, pending: false, count: null }
 
 // Skipped albums stay listed, so a list with skips is done when only they are
 // left. The number sorted includes them, so that the parts add up to it.
@@ -56,6 +58,7 @@ export function sittingView(s: SittingState): SittingView {
   const done = rows.length === left && filed && !writing && !s.away
   return {
     receipt: done ? receiptText(s.sorted, left) : null,
-    pending: rows.length === 0 && (writing || (s.away && filed))
+    pending: rows.length === 0 && (writing || (s.away && filed)),
+    count: null
   }
 }

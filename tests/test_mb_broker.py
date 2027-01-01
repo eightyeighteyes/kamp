@@ -404,6 +404,34 @@ class TestErrorsKeepTheirMeaning:
                     tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
         assert len(standin.log) == 32
 
+    def test_the_served_line_counts_the_attempts_it_made(
+        self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
+    ) -> None:
+        # KAMP-892: one call is not one request, and each call counts its own.
+        respond = standin.answers.respond
+        refusals = [503, 503]
+
+        def flaky(path: str) -> tuple[int, bytes, Any]:
+            if refusals:
+                return refusals.pop(), b"", None
+            answer: tuple[int, bytes, Any] = respond(path)
+            return answer
+
+        with patch.object(standin.answers, "respond", flaky):
+            with broker(fast(standin)) as ep:
+                transport = BrokerTransport(ep, Priority.BATCH)
+                transport(*_get(_mbid(1)))
+                transport(*_get(_mbid(1)))
+                standin.answers.force_status = {"/ws/2/release/": 503}
+                with pytest.raises(musicbrainzngs.NetworkError):
+                    transport(*_get(_mbid(1)))
+        served = [m for m in debug_logs.messages if m.startswith("mb-broker: served")]
+        assert [m.rsplit(" ", 1)[-1] for m in served] == [
+            "attempts=3",
+            "attempts=1",
+            "attempts=8",
+        ]
+
     def test_a_non_musicbrainz_error_comes_back_as_an_error(
         self, standin: StandIn
     ) -> None:

@@ -211,3 +211,6 @@ Variables captured at daemon startup (e.g. `lib_path`, `lib_watcher`) are NOT au
 - **The pipeline module imports `read_indexable_track` at call time**, like `LibraryIndex`: it stays importable without the library module.
 - **A stub with no ranking is held.** `stub_resolve(enriched=)` gives a choice without a ranking, which is not evidence. Tests that need a written match pass `stub_resolve(release=raw_release(...))` or `stub_choose(raw=...)`, which rank the real body against the files.
 - **The `offline` fixture answers a 404, not an AssertionError.** An all-tagged test album now makes one MBID lookup, which must hold quietly; the fixture records every attempt so a test can count them.
+
+## Why MusicBrainz refused — KAMP-892
+- **musicbrainzngs discards a refusal's headers and body** in `_safe_read`; `mb_http_log` wraps its opener to keep them. It installs from `apply_user_agent`, so spawn children get it. Any other wrapper over `_safe_read` needs `functools.wraps`, or a later `install()` wraps twice and logs each refusal twice.

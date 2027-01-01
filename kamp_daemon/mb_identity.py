@@ -63,8 +63,13 @@ def apply_user_agent() -> None:
     """Set Kamp's identity on this process's musicbrainzngs.
 
     Spawn workers start with a clean interpreter, so each one calls this
-    itself; the parent's setting does not carry over.
+    itself; the parent's setting does not carry over. Every process that
+    calls MusicBrainz comes through here, so refusal logging is installed
+    here too (KAMP-892).
     """
     import musicbrainzngs
 
+    from .mb_http_log import install
+
     musicbrainzngs.set_useragent(APP_NAME, kamp_version(), CONTACT)
+    install()

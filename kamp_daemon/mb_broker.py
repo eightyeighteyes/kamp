@@ -42,6 +42,7 @@ Design notes (the review that shaped them is KAMP-861-2-review.md):
 from __future__ import annotations
 
 import enum
+import functools
 import hashlib
 import hmac
 import itertools
@@ -62,6 +63,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from . import mb_http_log
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +385,7 @@ def _execute(state: _BrokerState, req: _Request) -> None:
         req.reply = ("expired",)
         return
     state.busy_since = now
+    mb_http_log.reset_total()
     try:
         result = getattr(musicbrainzngs, req.fn_name)(*req.args, **req.kwargs)
         req.reply = ("ok", result)
@@ -390,11 +394,13 @@ def _execute(state: _BrokerState, req: _Request) -> None:
     finally:
         state.busy_since = None
         state.last_served_at = time.time()
+    # New fields go on the end: harnesses match this line's prefix.
     logger.debug(
-        "mb-broker: served seq=%d waited=%.2fs took=%.2fs",
+        "mb-broker: served seq=%d waited=%.2fs took=%.2fs attempts=%d",
         req.seq,
         now - req.enqueued_at,
         time.time() - now,
+        mb_http_log.total(),
     )
 
 
@@ -530,8 +536,13 @@ def apply_config(config: BrokerConfig) -> Callable[[], None]:
     if config.hostname:
         musicbrainzngs.set_hostname(config.hostname, use_https=config.use_https)
     mbz.do_rate_limit = config.rate_limit
+    # After *saved*, so undo removes it; before *original*, so the knobs wrap
+    # the logging (KAMP-892). It is what counts the served line's attempts.
+    mb_http_log.install()
     original = mbz._safe_read
 
+    # wraps also copies the logging marker, so a later install() is a no-op.
+    @functools.wraps(original)
     def _safe_read(
         opener: Any,
         req: Any,

@@ -64,6 +64,9 @@ import { retrySecondsLeft } from './wishlistView.ts'
 
 export type ReviewAction = 'accept' | 'dismiss' | 'restore' | 'undo' | 'reopen'
 
+/** *fixed*: accepted and tags written. *kept*: filed with nothing changed. */
+export type Filing = 'fixed' | 'kept'
+
 export type ReviewPickReply =
   | { kind: 'item'; item: ReviewItem }
   | { kind: 'limited'; retryAfter: number; item: ReviewItem | null }
@@ -115,6 +118,11 @@ export type ReviewsState = {
   confirm: { action: BatchAction; ids: number[] } | null
   /** Changes when the selected row should take the focus. */
   focus: number
+  /**
+   * Albums filed this sitting (KAMP-852). By review id, never a running number,
+   * so a retry, a batch or an undo can't count one twice.
+   */
+  sorted: Record<number, Filing>
 }
 
 export const INITIAL_REVIEWS: ReviewsState = {
@@ -136,7 +144,8 @@ export const INITIAL_REVIEWS: ReviewsState = {
   toasts: { shown: null, waiting: null },
   said: { key: 0, text: '' },
   confirm: null,
-  focus: 0
+  focus: 0,
+  sorted: {}
 }
 
 export type ReviewSession = {

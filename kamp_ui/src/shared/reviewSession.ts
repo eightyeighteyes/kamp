@@ -835,6 +835,7 @@ export function createReviewSession({
         return
       }
       const { item } = e
+      set((s) => ({ accepted: s.accepted + 1 }))
       runBatch([id], 'Filed', (_, key, name) => sendAccept(id, key, item, name))
     },
     dismissReviews: (ids) => {
@@ -917,6 +918,7 @@ export function createReviewSession({
         session.dismissReviews(confirm.ids)
         return
       }
+      set((s) => ({ accepted: s.accepted + 1 }))
       const picks = new Map(confirm.ids.map((id) => [id, entries[id]?.picked ?? null]))
       runBatch(confirm.ids, 'Filed', (id, k, name) =>
         acceptInBatch(id, k, picks.get(id) ?? null, name)

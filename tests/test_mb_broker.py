@@ -604,6 +604,50 @@ class TestDeadline:
         assert "did not answer" not in caplog.text
 
 
+# ------------------------------------------------------------------ queue time
+
+
+class TestQueueTime:
+    def test_a_long_queue_costs_no_caller_anything(
+        self,
+        standin: StandIn,
+        debug_logs: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # KAMP-893: 12 x 0.4 s queues the last caller for longer than both a
+        # call's budget and the client's patience with silence.
+        monkeypatch.setattr(mb_broker, "_REPLY_GRACE_S", 2.0)
+        config = fast(
+            standin, inner_retries=1, socket_timeout_s=2.0, queue_allowance_s=0.3
+        )
+        standin.slow_word = "/ws/2/release/"
+        standin.slow_s = 0.4
+        results: list[Any] = []
+        errors: list[BaseException] = []
+
+        def call() -> None:
+            try:
+                results.append(
+                    tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
+                )
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with broker(config) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH, config))
+            threads = [threading.Thread(target=call) for _ in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        assert errors == []
+        assert len(results) == 12
+        assert len(standin.log) == 12
+        assert len(_seqs(debug_logs, "served")) == 12
+        assert _fallback_warnings(debug_logs) == 0
+        assert "request failed" not in debug_logs.text
+
+
 # ------------------------------------------------------------------ priority
 
 

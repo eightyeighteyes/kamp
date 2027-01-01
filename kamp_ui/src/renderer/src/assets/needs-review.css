@@ -45,6 +45,27 @@
   margin: 0;
 }
 
+/* How far through the sitting (KAMP-852). It sits by the Dismissed button. */
+.review-list__count {
+  margin-left: auto;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* No transition: it moves when the list does. */
+.review-list__rule {
+  flex-shrink: 0;
+  height: 2px;
+  margin: 0 8px 8px;
+  background: var(--border);
+}
+
+.review-list__filled {
+  height: 100%;
+  background: var(--accent);
+}
+
 .review-list__note {
   display: flex;
   align-items: center;
@@ -497,6 +518,13 @@
 .review-empty__text {
   font-size: 12px;
   margin: 0;
+}
+
+/* The receipt over the skipped albums (KAMP-852): less room, and it never
+   shrinks under the list. */
+.review-cleared--above {
+  flex-shrink: 0;
+  padding: 16px 16px 20px;
 }
 
 .review-skeleton {

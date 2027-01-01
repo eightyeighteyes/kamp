@@ -130,6 +130,15 @@ Every sentence comes from `shared/recheck.ts` (`outcomeBanner`, `changeLine`, `r
 - **One bad field fails the whole row of a batch, its title too.** Apply leaves out a number past the file's total and names it in the toast.
 - **A rescan announces nothing when only a file's mtime changed.** A harness that needs the page to reread has to make a change that sends `library.changed`, and prove the reread happened before it saves.
 
+## The sitting's count and receipt — KAMP-852
+`shared/reviewSitting.ts` derives the header count and the cleared line from the session; the session stores only `sorted` (review id to `fixed`/`kept`), so retries, batches and undo can't count twice.
+- **Record a filing in the same `set` that removes the row,** and show nothing while a write is out for a row the list has already lost (`library.changed` can beat the reply), or "Nothing to review" flashes before the receipt. The session test keeps every `set` and checks each one.
+- **`isShowing()` (`activeView`) is still true while search, an extension panel or the editor covers the view.** For "is the user looking", use the view's `active` prop: `visitReviews`/`leaveReviews`.
+- **A hidden pane keeps its old list.** Anything that claims the list's state waits for the first read after the return (`away`).
+- **One live region means a later message replaces an earlier one.** `say` carries the receipt along, whichever of the toast and the view's effect runs first.
+- **To play something once per event under StrictMode, compare a counter with the last one seen** (`settleFor`); a "first run" boolean ref is spent by the double mount.
+- **The pre-commit hook typechecks, so a red commit needs type-only stubs** for the state and functions its tests name.
+
 ## Sandboxed iframes (community extensions)
 
 - **srcdoc iframes inherit the parent document's CSP** — even if the srcdoc has its own `<meta http-equiv=Content-Security-Policy>`, the parent's CSP overrides script-src. To allow an inline script, hash-whitelist it in the parent CSP (`'sha256-...'` in `src/renderer/index.html`). Recompute the hash every time the shim changes: `node -e "const s='...';console.log('sha256-'+require('crypto').createHash('sha256').update(s,'utf8').digest('base64'))"`.

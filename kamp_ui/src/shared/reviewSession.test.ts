@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { INITIAL_REVIEWS, createReviewSession } from './reviewSession.ts'
 import type { ReviewAction, ReviewsState } from './reviewSession.ts'
 import type { ActionReply } from './reviewActions.ts'
+import { sittingView } from './reviewSitting.ts'
 import { flattenGroups } from './reviewView.ts'
 import type { ReviewCandidate, ReviewItem, ReviewRow } from './reviewView.ts'
 
@@ -66,6 +67,9 @@ function setup(ids: number[]) {
   const timers: { ms: number; fn: () => void }[] = []
   let state: ReviewsState = INITIAL_REVIEWS
   let showing = true
+  let listFails = false
+  /** Every state the view could have drawn. */
+  const history: ReviewsState[] = []
   const act = async (
     id: number,
     action: ReviewAction,
@@ -91,6 +95,7 @@ function setup(ids: number[]) {
     get: () => state,
     set: (change) => {
       state = { ...state, ...change(state) }
+      history.push(state)
     },
     isShowing: () => showing,
     now: () => 1000,
@@ -99,6 +104,7 @@ function setup(ids: number[]) {
       getReviews: async (filter) => {
         const items = ids.filter((id) => status.get(id) === filter).map((id) => row(id, filter))
         await holds.get('list 0') // what it read is already fixed
+        if (listFails) throw new Error('offline')
         return {
           status: filter,
           groups: items.length ? [{ reason: 'year_conflict', text: 'Year', items }] : [],
@@ -130,7 +136,11 @@ function setup(ids: number[]) {
     over,
     timers,
     listed,
+    history,
     state: () => state,
+    failList: () => {
+      listFails = true
+    },
     hide: () => {
       showing = false
     },
@@ -577,6 +587,319 @@ test('a batch leaves what it may not accept, and counts it', async () => {
     'Filed 1. 3 still need you. This album changed, so it’s off the list.'
   )
   assert.equal(t.state().entries[1]?.problem, 'Scan first.')
+})
+
+// ---------------------------------------------------------------- the sitting's tally (KAMP-852)
+
+const WROTE_NOTHING: ActionReply = {
+  ok: true,
+  status: 200,
+  body: { status: 'resolved', results: [] }
+}
+/** Some tracks written, one failed: the album stays listed. */
+const partly = (t: ReturnType<typeof setup>): ActionReply => ({
+  ok: true,
+  status: 200,
+  body: {
+    status: 'open',
+    results: [
+      { track_id: 1, status: 'written', written: ['album'] },
+      { track_id: 2, status: 'failed', written: [] }
+    ],
+    item: t.state().entries[1].item!
+  }
+})
+
+test('an accept that wrote is fixed; one with nothing to write, and a dismissal, are kept', async () => {
+  const t = await opened([1, 2, 3])
+  t.replies.set('accept 2', WROTE_NOTHING)
+  t.session.acceptReview(1)
+  await t.settle()
+  t.session.acceptReview(2)
+  await t.settle()
+  t.session.dismissReviews([3])
+  await t.settle()
+  assert.deepEqual(t.state().sorted, { 1: 'fixed', 2: 'kept', 3: 'kept' })
+})
+
+test('a batch counts each of its albums', async () => {
+  const t = await opened([1, 2, 3, 4])
+  t.session.extendReviewRange(1)
+  t.session.askBatch('accept')
+  t.session.confirmBatch()
+  await t.settle()
+  t.session.extendReviewRange(1)
+  t.session.askBatch('dismiss')
+  t.session.confirmBatch()
+  await t.settle()
+  assert.deepEqual(t.state().sorted, { 1: 'fixed', 2: 'fixed', 3: 'kept', 4: 'kept' })
+})
+
+test('an album an earlier partial accept wrote to is fixed, whatever ends it', async () => {
+  for (const end of ['retry', 'dismiss']) {
+    const t = await opened([1, 2])
+    t.replies.set('accept 1', partly(t))
+    t.session.acceptReview(1)
+    await t.settle()
+    assert.deepEqual(t.state().sorted, {})
+    t.replies.set('accept 1', WROTE_NOTHING)
+    if (end === 'retry') t.session.acceptReview(1)
+    else t.session.dismissReviews([1])
+    await t.settle()
+    assert.deepEqual(t.state().sorted, { 1: 'fixed' }, end)
+  }
+})
+
+test('no answer counts nothing, and a retry counts what the lost accept had written', async () => {
+  const t = await opened([1, 2])
+  t.replies.set('accept 1', new Error('connection lost'))
+  t.over.set(1, { last_apply: [{ track_id: 1, status: 'written', message: '' }] })
+  t.session.acceptReview(1)
+  await t.settle()
+  assert.deepEqual(t.state().sorted, {})
+  t.replies.set('accept 1', WROTE_NOTHING)
+  t.session.acceptReview(1)
+  await t.settle()
+  assert.deepEqual(t.state().sorted, { 1: 'fixed' })
+})
+
+test('undo takes the album out of the tally, and forgets what was written', async () => {
+  const t = await opened([1, 2])
+  t.session.acceptReview(1)
+  await t.settle()
+  t.session.undoReview()
+  await t.settle()
+  assert.deepEqual(t.state().sorted, {})
+  await t.session.openReview(1) // the view reads the selection
+  t.replies.set('accept 1', WROTE_NOTHING)
+  t.session.acceptReview(1)
+  await t.settle()
+  assert.deepEqual(t.state().sorted, { 1: 'kept' })
+  t.session.undoReview() // reopen
+  await t.settle()
+  assert.deepEqual(t.state().sorted, {})
+})
+
+test('a restore from the Dismissed list takes the album out of the tally', async () => {
+  const t = await opened([1, 2])
+  t.session.dismissReviews([1])
+  await t.settle()
+  t.session.setReviewFilter('dismissed')
+  await t.settle()
+  t.session.restoreReview(1)
+  await t.settle()
+  assert.deepEqual(t.state().sorted, {})
+})
+
+test('a refused or unanswered undo leaves the tally', async () => {
+  const t = await opened([1, 2])
+  t.session.acceptReview(1)
+  await t.settle()
+  t.replies.set('undo 1', { ok: false, status: 409, body: { code: 'files_changed' } })
+  t.session.undoReview()
+  await t.settle()
+  t.replies.set('undo 1', new Error('connection lost'))
+  t.session.undoReview()
+  await t.settle()
+  assert.deepEqual(t.state().sorted, { 1: 'fixed' })
+})
+
+test('albums that changed or were dropped are not counted', async () => {
+  const t = await opened([1, 2, 3])
+  t.replies.set('accept 1', { ok: false, status: 404, body: {} })
+  t.replies.set('dismiss 2', { ok: false, status: 404, body: {} })
+  t.session.acceptReview(1)
+  await t.settle()
+  t.session.dismissReviews([2])
+  await t.settle()
+  for (const id of [1, 2, 3]) t.status.set(id, 'stale')
+  await t.session.loadReviews()
+  assert.deepEqual(t.listed(), [])
+  assert.deepEqual(t.state().sorted, {})
+})
+
+test('an old read leaves the tally; an album listed again is taken out of it', async () => {
+  const t = await opened([1, 2])
+  const letList = t.hold('list', 0)
+  const reading = t.session.loadReviews()
+  t.session.acceptReview(1)
+  await t.settle()
+  letList()
+  await reading
+  assert.deepEqual(t.state().sorted, { 1: 'fixed' })
+  t.status.set(1, 'open') // flagged again
+  await t.session.loadReviews()
+  assert.deepEqual(t.state().sorted, {})
+})
+
+// ---------------------------------------------------------------- the receipt (KAMP-852)
+
+const RECEIPT = 'That’s the lot. Nothing left to sort. Sorted 1 album: 1 fixed.'
+const receiptOf = (t: ReturnType<typeof setup>): string => {
+  const r = sittingView(t.state()).receipt
+  return r ? `${r.title} ${r.tally}` : ''
+}
+/** Filed the only album; *seen*: its receipt was on screen. */
+async function done(seen: boolean): Promise<ReturnType<typeof setup>> {
+  const t = await opened([1])
+  t.session.acceptReview(1)
+  await t.settle()
+  if (seen) t.session.seeReceipt()
+  return t
+}
+
+test('the list is never empty without its receipt on the way there', async () => {
+  for (const listFirst of [false, true]) {
+    const t = await opened([1])
+    const release = t.hold('accept', 1)
+    t.session.acceptReview(1)
+    if (listFirst) {
+      t.status.set(1, 'resolved') // written, and library.changed came first
+      await t.session.loadReviews()
+    }
+    release()
+    await t.settle()
+    for (const s of [...t.history]) {
+      if (!s.loaded || s.groups.length > 0) continue
+      const view = sittingView(s)
+      assert.ok(view.pending || view.receipt, `listFirst=${listFirst}`)
+    }
+    assert.equal(receiptOf(t), RECEIPT)
+  }
+})
+
+test('leaving before the receipt has been seen keeps the count', async () => {
+  const t = await opened([1, 2])
+  t.session.acceptReview(1)
+  await t.settle()
+  t.session.leaveReviews() // another tab, a search, the editor
+  await t.session.visitReviews()
+  assert.deepEqual(t.state().sorted, { 1: 'fixed' })
+})
+
+test('leaving after the receipt ends the sitting, skipped albums or not', async () => {
+  const t = await done(true)
+  t.session.leaveReviews()
+  assert.deepEqual(t.state().sorted, {})
+
+  const u = await opened([1, 2])
+  u.session.skipReviews([2])
+  u.session.acceptReview(1)
+  await u.settle()
+  u.session.seeReceipt()
+  u.session.leaveReviews()
+  assert.deepEqual(u.state().sorted, {})
+  assert.deepEqual(u.state().skipped, [2])
+})
+
+test('a receipt that was never on screen does not end the sitting', async () => {
+  const unseen = await done(false)
+  unseen.session.leaveReviews()
+  assert.deepEqual(unseen.state().sorted, { 1: 'fixed' })
+
+  const dismissed = await done(false)
+  dismissed.session.setReviewFilter('dismissed')
+  await dismissed.settle()
+  dismissed.session.seeReceipt()
+  dismissed.session.leaveReviews()
+  assert.deepEqual(dismissed.state().sorted, { 1: 'fixed' })
+
+  const failed = await done(false)
+  failed.failList()
+  await failed.session.loadReviews()
+  failed.session.seeReceipt()
+  failed.session.leaveReviews()
+  assert.deepEqual(failed.state().sorted, { 1: 'fixed' })
+})
+
+test('a receipt seen before switching to Dismissed still ends the sitting', async () => {
+  const t = await done(true)
+  t.session.setReviewFilter('dismissed')
+  await t.settle()
+  t.session.leaveReviews()
+  assert.deepEqual(t.state().sorted, {})
+})
+
+test('coming back shows no receipt until the list has been read again', async () => {
+  const t = await opened([1])
+  const release = t.hold('accept', 1)
+  t.session.acceptReview(1)
+  t.session.leaveReviews()
+  release()
+  await t.settle()
+  assert.equal(receiptOf(t), '')
+  // A read while a search covers the view is not a visit.
+  await t.session.loadReviews()
+  assert.equal(receiptOf(t), '')
+  await t.session.visitReviews()
+  assert.equal(receiptOf(t), RECEIPT)
+  // It was not seen before leaving, so the count is still there.
+  assert.deepEqual(t.state().sorted, { 1: 'fixed' })
+})
+
+test('the receipt is read out with the message that finished the list, once', async () => {
+  // The view draws the receipt before, or after, the filing's toast.
+  for (const drawnFirst of [true, false]) {
+    const t = await opened([1])
+    const said: string[] = []
+    t.session.acceptReview(1)
+    for (let i = 0; i < 60; i++) {
+      await Promise.resolve()
+      if (drawnFirst && receiptOf(t)) t.session.seeReceipt()
+      said.push(t.state().said.text)
+    }
+    await t.settle()
+    t.session.seeReceipt()
+    assert.equal(t.state().said.text, `Filed. None left. ${RECEIPT}`, `drawnFirst=${drawnFirst}`)
+    const key = t.state().said.key
+    t.session.seeReceipt()
+    assert.equal(t.state().said.key, key)
+    assert.equal(t.state().toasts.shown?.text, 'Filed. None left.')
+  }
+})
+
+test('a receipt that is waiting on return is read out then', async () => {
+  const t = await opened([1])
+  const release = t.hold('accept', 1)
+  t.session.acceptReview(1)
+  t.session.leaveReviews()
+  release()
+  await t.settle()
+  assert.equal(t.state().said.text, 'Filed. None left.')
+  await t.session.visitReviews()
+  t.session.seeReceipt()
+  assert.equal(t.state().said.text, RECEIPT)
+})
+
+// ---------------------------------------------------------------- the settle (KAMP-852)
+
+test('each accept asks for one settle, at the press and with the move', async () => {
+  const t = await opened([1, 2, 3, 4])
+  const release = t.hold('accept', 1)
+  t.history.length = 0
+  t.session.acceptReview(1)
+  assert.equal(t.state().accepted, 1)
+  assert.equal(t.state().selectedId, 2)
+  release()
+  await t.settle()
+  assert.equal(t.state().accepted, 1)
+  t.session.extendReviewRange(1)
+  t.session.askBatch('accept')
+  assert.equal(t.state().accepted, 1)
+  t.session.confirmBatch()
+  assert.equal(t.state().accepted, 2) // one for the batch
+})
+
+test('a blocked accept, a dismissal and a skip ask for none', async () => {
+  const t = setup([1, 2, 3])
+  t.over.set(1, { musicbrainz: { available: false, retry_after: 30 } })
+  await t.session.loadReviews()
+  await t.session.openReview(1)
+  t.session.acceptReview(1)
+  t.session.dismissReviews([2])
+  t.session.skipReviews([3])
+  await t.settle()
+  assert.equal(t.state().accepted, 0)
 })
 
 test('an album that leaves while the dialog is open leaves the batch', async () => {

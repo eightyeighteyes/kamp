@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useLayoutEffect, useRef, useState } from 'react'
 import { useStore } from '../store'
 import { useSecondsLeft } from '../hooks/useSecondsLeft'
 import { useTooltip } from '../hooks/useTooltip'
@@ -7,6 +7,7 @@ import { describeReadOnly } from '../../../shared/mbCompare'
 import type { KeyAction } from '../../../shared/reviewActions'
 import { EMPTY_ENTRY, canPick } from '../../../shared/reviewEntry'
 import type { ReviewEntry } from '../../../shared/reviewEntry'
+import { settleFor } from '../../../shared/reviewSettle'
 import {
   albumLabel,
   appliedRows,
@@ -324,12 +325,22 @@ export function ReviewDetail({
   const pickReview = useStore((s) => s.pickReview)
   const retryReview = useStore((s) => s.retryReview)
   const tooltip = useTooltip()
+  const accepted = useStore((s) => s.reviews.accepted)
+  const card = useRef<HTMLElement>(null)
+  const seen = useRef(accepted)
+  useLayoutEffect(() => {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const settle = settleFor(seen.current, accepted, reduced)
+    seen.current = accepted
+    if (settle) card.current?.animate(settle.frames, settle.ms)
+  }, [accepted])
   if (!row) return null
   const { item } = entry
   const percent = confidencePercent(row.confidence)
   return (
     // The pane scrolls, so it is a tab stop: arrows then scroll it.
     <section
+      ref={card}
       className="review-detail"
       tabIndex={0}
       aria-label={`${artistLabel(row)}, ${albumLabel(row)}`}

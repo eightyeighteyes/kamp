@@ -57,12 +57,16 @@ import {
   startPick
 } from './reviewEntry.ts'
 import type { RequestPlan, ReviewEntry } from './reviewEntry.ts'
+import { sittingView } from './reviewSitting.ts'
 import { albumLabel, failedTracks, flattenGroups, selectionAfter } from './reviewView.ts'
 import type { ReviewFilter, ReviewGroup, ReviewItem, ReviewList } from './reviewView.ts'
 import { MESSAGE_TOAST_MS, UNDO_TOAST_MS } from './toastTimes.ts'
 import { retrySecondsLeft } from './wishlistView.ts'
 
 export type ReviewAction = 'accept' | 'dismiss' | 'restore' | 'undo' | 'reopen'
+
+/** *fixed*: accepted and tags written. *kept*: filed with nothing changed. */
+export type Filing = 'fixed' | 'kept'
 
 export type ReviewPickReply =
   | { kind: 'item'; item: ReviewItem }
@@ -115,6 +119,17 @@ export type ReviewsState = {
   confirm: { action: BatchAction; ids: number[] } | null
   /** Changes when the selected row should take the focus. */
   focus: number
+  /**
+   * Albums filed this sitting (KAMP-852). By review id, never a running number,
+   * so a retry, a batch or an undo can't count one twice.
+   */
+  sorted: Record<number, Filing>
+  /** The view has been left, and the list not read since it came back. */
+  away: boolean
+  /** The receipt has been on screen, so leaving ends the sitting. */
+  receiptSeen: boolean
+  /** Goes up with each accept, at the press; the detail card settles on it. */
+  accepted: number
 }
 
 export const INITIAL_REVIEWS: ReviewsState = {
@@ -136,7 +151,11 @@ export const INITIAL_REVIEWS: ReviewsState = {
   toasts: { shown: null, waiting: null },
   said: { key: 0, text: '' },
   confirm: null,
-  focus: 0
+  focus: 0,
+  sorted: {},
+  away: false,
+  receiptSeen: false,
+  accepted: 0
 }
 
 export type ReviewSession = {
@@ -144,6 +163,12 @@ export type ReviewSession = {
   // badge, and the list and the open item when the view is showing.
   refreshReviews: () => Promise<void>
   loadReviews: () => Promise<void>
+  /** The view came on screen: read the list. */
+  visitReviews: () => Promise<void>
+  /** The view left the screen, for another tab, a search or the editor. */
+  leaveReviews: () => void
+  /** The view is showing the receipt. */
+  seeReceipt: () => void
   setReviewFilter: (filter: ReviewFilter) => void
   selectReview: (id: number, openDrawer: boolean) => void
   /** Shift-click: everything from the anchor to *id*. */
@@ -198,6 +223,14 @@ export function createReviewSession({
   const NOT_IN_A_READ = -1
   // Album names, for a message about one that is no longer listed.
   const names = new Map<number, string>()
+  // Albums this run of Kamp has written tags to and not undone (KAMP-852): a
+  // later retry or dismissal that writes nothing still leaves them fixed.
+  const wrote = new Set<number>()
+  // Whether the view is on screen, as it last said. Not `isShowing`, which is
+  // still true while a search or the editor covers the view.
+  let onScreen = true
+  // The receipt the live region was last given, so it is read out once.
+  let announced = ''
   // How many albums the message that is showing or waiting speaks for.
   let left = { key: 0, count: 0 }
   const enqueue = serialQueue()
@@ -240,16 +273,33 @@ export function createReviewSession({
       .map((g) => ({ ...g, items: g.items.filter((r) => !gone(r.id)) }))
       .filter((g) => g.items.length > 0)
 
-  /** Take a filed album off the list without waiting for the next read. */
-  const remove = (id: number): void => {
+  /** The tally without *ids*: they are back on a list, or were never filed. */
+  const uncounted = (
+    sorted: ReviewsState['sorted'],
+    ids: ReadonlySet<number>
+  ): ReviewsState['sorted'] =>
+    Object.fromEntries(Object.entries(sorted).filter(([id]) => !ids.has(Number(id))))
+
+  /** What filing *id* now amounts to. *item* is the one loaded, if any: its last
+   * accept shows what a reply that never arrived had written. */
+  const filingOf = (id: number, item: ReviewItem | null | undefined): Filing =>
+    wrote.has(id) || item?.last_apply?.some((r) => r.status === 'written') ? 'fixed' : 'kept'
+
+  /**
+   * Take an album off the list without waiting for the next read. With
+   * *filing* the user filed it, and it is counted in the same change, so the
+   * list is never seen empty with its last album uncounted.
+   */
+  const remove = (id: number, filing?: Filing): void => {
     filed.set(id, seq.list)
-    set((s) =>
-      relist(
+    set((s) => ({
+      ...relist(
         s,
         without(s.served, (x) => x === id),
         s.skipped.filter((x) => x !== id)
-      )
-    )
+      ),
+      ...(filing && { sorted: { ...s.sorted, [id]: filing } })
+    }))
   }
 
   const patchEntry = (id: number, change: (e: ReviewEntry) => ReviewEntry): void =>
@@ -280,7 +330,20 @@ export function createReviewSession({
 
   // ---------------------------------------------------------------- messages
 
-  const say = (text: string): void => set((s) => ({ said: { key: s.said.key + 1, text } }))
+  const receiptNow = (): string => {
+    const { receipt } = sittingView(get())
+    return receipt ? `${receipt.title} ${receipt.tally}` : ''
+  }
+  // The receipt is read out by the one live region, with the message that
+  // finished the list. The view may draw it before that message or after, so a
+  // message that would replace a bare receipt takes it along.
+  const say = (text: string): void => {
+    const receipt = receiptNow()
+    const add = receipt !== text && (receipt !== announced || get().said.text === receipt)
+    announced = receipt
+    const full = receipt && add ? `${text} ${receipt}` : text
+    set((s) => ({ said: { key: s.said.key + 1, text: full } }))
+  }
 
   const startToastTimer = (): void => {
     const { shown } = get().toasts
@@ -414,9 +477,10 @@ export function createReviewSession({
       return noAnswer(id, key, name)
     }
     const out = acceptOutcome(reply)
+    if ((out.kind === 'filed' || out.kind === 'partial') && out.wrote) wrote.add(id)
     if (out.kind === 'filed') {
       settle(key, id, out.wrote ? 'undo' : 'reopen')
-      remove(id)
+      remove(id, filingOf(id, item))
       return { kind: 'filed', text: filedText('Filed', leftOver()) }
     }
     if (out.kind === 'partial') {
@@ -466,8 +530,9 @@ export function createReviewSession({
       return noAnswer(id, key, name)
     }
     if (reply.ok) {
+      const filing = filingOf(id, get().entries[id]?.item)
       settle(key, id, 'restore')
-      remove(id)
+      remove(id, filing)
       return { kind: 'filed', text: filedText('Dismissed', leftOver()) }
     }
     settle(key, id, null)
@@ -590,6 +655,7 @@ export function createReviewSession({
     let problems = 0
     let refusal = ''
     let retry: UndoEntry['steps'] = []
+    const undone = new Set<number>()
     for (const step of entry.steps) {
       if (step.call === null) continue
       const { id } = step
@@ -602,6 +668,9 @@ export function createReviewSession({
         refusal = `${nameOf(id)}: ${out.message}`
         if (out.again) retry = [...retry, step]
       } else {
+        // A restore reverts no tags, so what was written still counts.
+        if (step.call === 'undo' || step.call === 'reopen') wrote.delete(id)
+        if (step.call !== 'unskip') undone.add(id)
         problems += out.problems
         if (out.listed) back.push(id)
         // Its tags changed while it was dismissed.
@@ -616,6 +685,8 @@ export function createReviewSession({
     }))
     for (const id of back) filed.delete(id)
     if (back.length > 0) await showAgain(back[0])
+    // After the list is back, so it is not seen empty with the tally gone.
+    set((s) => ({ sorted: uncounted(s.sorted, undone) }))
     tell(refusal || undoneText(back.length, problems))
   }
 
@@ -680,8 +751,11 @@ export function createReviewSession({
           : []
         set((s) => ({
           ...relist(s, served),
+          // Listed as open again, so it is not sorted after all.
+          ...(filter === 'open' && { sorted: uncounted(s.sorted, listed) }),
           loaded: true,
           failed: false,
+          ...(onScreen && { away: false }),
           receivedAt: now()
         }))
         if (changed.length > 0) tellLeft(changed.length)
@@ -689,6 +763,26 @@ export function createReviewSession({
         if (n !== seq.list) return
         set(() => ({ failed: true }))
       }
+    },
+    visitReviews: () => {
+      onScreen = true
+      return session.loadReviews()
+    },
+    // A sitting ends when the user leaves after seeing its receipt: a detour
+    // to search or to the editor before that keeps the count.
+    leaveReviews: () => {
+      onScreen = false
+      set((s) => ({
+        away: true,
+        receiptSeen: false,
+        ...(s.receiptSeen && { sorted: {} })
+      }))
+    },
+    seeReceipt: () => {
+      const receipt = receiptNow()
+      if (!receipt) return
+      if (!get().receiptSeen) set(() => ({ receiptSeen: true }))
+      if (announced !== receipt) say(receipt)
     },
     setReviewFilter: (filter) => {
       if (filter === get().filter) return
@@ -741,6 +835,7 @@ export function createReviewSession({
         return
       }
       const { item } = e
+      set((s) => ({ accepted: s.accepted + 1 }))
       runBatch([id], 'Filed', (_, key, name) => sendAccept(id, key, item, name))
     },
     dismissReviews: (ids) => {
@@ -770,7 +865,8 @@ export function createReviewSession({
               ...e,
               steps: e.steps.filter((x) => !(x.id === id && x.call === 'restore'))
             }))
-            .filter((e) => e.steps.length > 0)
+            .filter((e) => e.steps.length > 0),
+          sorted: uncounted(s.sorted, new Set([id]))
         }))
         remove(id)
         tell(out.listed ? 'Restored. The album is back on the list.' : leftListText(1))
@@ -822,6 +918,7 @@ export function createReviewSession({
         session.dismissReviews(confirm.ids)
         return
       }
+      set((s) => ({ accepted: s.accepted + 1 }))
       const picks = new Map(confirm.ids.map((id) => [id, entries[id]?.picked ?? null]))
       runBatch(confirm.ids, 'Filed', (id, k, name) =>
         acceptInBatch(id, k, picks.get(id) ?? null, name)

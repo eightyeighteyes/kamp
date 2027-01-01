@@ -44,6 +44,14 @@ from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
+from kamp_core.batch_tags import (
+    AlbumOutcome,
+    BatchHost,
+    BatchMoves,
+    RenameRefused,
+    TagBatch,
+    TrackEdit,
+)
 from kamp_core.library import (
     AlbumInfo,
     ArtistInfo,
@@ -71,12 +79,14 @@ from kamp_core.proxy_hosts import (
     proxy_host_allowed,
     strict_https_host,
 )
+from kamp_core.tag_edit import file_version
 from kamp_core.tag_provenance import (
     TagSource,
     display_edits,
     genre_key,
     user_edits,
 )
+from kamp_core.tag_reader import AUDIO_SUFFIXES
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
 from kamp_core.ui_views import ACTIVE_VIEWS
 
@@ -373,6 +383,10 @@ class TrackOut(BaseModel):
     display_album: str | None = None
     display_album_artist: str | None = None
     album_art_version: float | None = None
+    # KAMP-848: the file's state, echoed back with a batch tag edit so a file
+    # changed in between is refused. Only filled where it is asked for: the
+    # player state serialises tracks on every ping, and this costs a stat each.
+    file_version: str | None = None
 
     @classmethod
     def from_track(
@@ -760,6 +774,45 @@ class BandcampProxyFetchRequest(BaseModel):
 class TrackTagsRequest(BaseModel):
     title: str
     overwrite: bool = False
+
+
+class BatchTrackEdit(BaseModel):
+    """One track's new tag values (KAMP-848).
+
+    ``fields`` is checked by hand (``tag_edit.check_fields``), not by this
+    model: one bad value must fail its row, not the whole batch.
+    """
+
+    track_id: int
+    #: ``TrackOut.file_version`` as read. Missing or null never matches a file.
+    file_version: str | None = None
+    fields: dict[str, Any]
+
+
+class BatchTagsRequest(BaseModel):
+    tracks: list[BatchTrackEdit]
+
+
+class BatchTrackResult(BaseModel):
+    track_id: int
+    status: Literal["written", "deferred", "failed"]
+    #: What the file now holds, or for ``deferred`` will. A ``failed`` row can
+    #: list some: a row stops at its first failure.
+    written_fields: list[str]
+    #: A ``tag_edit`` reason, and the field it is about; null unless failed.
+    reason: str | None = None
+    field: str | None = None
+    message: str | None = None
+    #: The track as it is now, with a fresh ``file_version``; null if unknown.
+    track: TrackOut | None = None
+
+
+class BatchTagsOut(BaseModel):
+    total: int
+    written: int
+    deferred: int
+    summary: str
+    results: list[BatchTrackResult]
 
 
 class TrackMetaRequest(BaseModel):
@@ -1201,6 +1254,22 @@ def _scrub_cover_art(directory: Path) -> None:
         pass
 
 
+def _only_audio_in(directory: Path, files: list[Path]) -> bool:
+    """Whether *files* are all the audio under *directory*.
+
+    Renaming a folder moves everything in it. An album spread over two folders
+    has their common parent as its "directory", which can be the artist's.
+    """
+    known = set(files)
+    return all(
+        p in known
+        for p in directory.rglob("*")
+        if p.suffix.lower() in AUDIO_SUFFIXES
+        # AppleDouble companions of the files themselves, not music.
+        and not p.name.startswith("._")
+    )
+
+
 def _warn_tag_write_skipped(track: Track) -> None:
     """Log that a tag write was skipped because the file is gone (KAMP-789).
 
@@ -1270,6 +1339,17 @@ def _tracks_out(index: LibraryIndex, tracks: "list[Track]") -> list[TrackOut]:
         TrackOut.from_track(t, src_map.get(t.id, []), album_map.get(t.album_id))
         for t in current
     ]
+
+
+def _tracks_out_with_versions(
+    index: LibraryIndex, tracks: "list[Track]"
+) -> list[TrackOut]:
+    """:func:`_tracks_out` plus each local file's ``file_version`` (KAMP-848)."""
+    out = _tracks_out(index, tracks)
+    for track, item in zip(tracks, out):
+        if not track.is_remote:
+            item.file_version = file_version(track.file_path)
+    return out
 
 
 def _track_out(index: LibraryIndex, track: Track) -> TrackOut:
@@ -2293,16 +2373,23 @@ def create_app(
 
     @app.get("/api/v1/tracks", response_model=list[TrackOut])
     def get_tracks(
-        album_artist: str, album: str, track_id: int | None = None
+        album_artist: str,
+        album: str,
+        track_id: int | None = None,
+        versions: bool = False,
     ) -> list[TrackOut]:
         # Query parameters instead of path segments — artist/album names may
         # contain slashes (e.g. "AC/DC") which would break URL path routing.
         # track_id addresses a missing-album track (album tag empty) where
         # (album_artist, album) is not a unique key; when present it takes precedence.
+        # versions=true adds each file's file_version, for a batch tag edit.
         if track_id is not None:
             track = index.get_track_by_id(track_id)
-            return [_track_out(index, track)] if track else []
-        return _tracks_out(index, index.tracks_for_album(album_artist, album))
+            tracks = [track] if track else []
+        else:
+            tracks = index.tracks_for_album(album_artist, album)
+        serialize = _tracks_out_with_versions if versions else _tracks_out
+        return serialize(index, tracks)
 
     def _is_track_locked(track_id: int) -> bool:
         """Playing now, or in mpv's gapless-lookahead slot: don't touch the file."""
@@ -2322,6 +2409,21 @@ def create_app(
         Returns 404 if the track is not in the library.  Returns 409 with
         collision details if the computed target path already exists on disk;
         send the request again with overwrite=true to replace it.
+        """
+        return _retitle(track_id, req.title, overwrite=req.overwrite)
+
+    def _retitle(
+        track_id: int,
+        title: str,
+        *,
+        overwrite: bool = False,
+        moves: BatchMoves | None = None,
+    ) -> Any:
+        """:func:`patch_track_tags`, shared with the batch (KAMP-848).
+
+        With *moves* this is one of a batch's renames: the batch starts the
+        scan and sends the library notice, once, and a taken name is refused
+        even for a locked track, whose drain would overwrite it unasked.
         """
         import shutil
         import time as _t
@@ -2360,7 +2462,7 @@ def create_app(
             release_date=track.release_date,
             track=track.track_number,
             disc=track.disc_number,
-            title=req.title,
+            title=title,
             ext=track.ext,
         )
         old_path = track.file_path
@@ -2374,14 +2476,30 @@ def create_app(
             old_path
         ) != str(new_path)
 
+        # On case-insensitive filesystems (HFS+, APFS, NTFS) new_path.exists()
+        # is True for the file itself after a case-only change: not a collision.
+        collides = (
+            str(old_path) != str(new_path) and not is_case_only and new_path.exists()
+        )
+        locked = _is_track_locked(track_id)
+        if collides and not overwrite and (moves is not None or not locked):
+            existing = index.get_track_by_path(new_path)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "target_path": str(new_path),
+                    "existing_track_id": existing.id if existing else None,
+                },
+            )
+
         # Defer if the track is currently playing or in the gapless-lookahead slot.
         # On Windows, open files cannot be renamed; on macOS/Linux the inode stays
         # valid but we defer everywhere for consistency (KAMP-309).
-        if _is_track_locked(track_id):
+        if locked:
             data: dict[str, Any] = {
                 "old_path": str(old_path),
                 "new_path": str(new_path),
-                "title": req.title,
+                "title": title,
                 "is_case_only": is_case_only,
             }
             op_id = index.merge_deferred_op(track_id, data)
@@ -2391,52 +2509,41 @@ def create_app(
 
         # KAMP-840: decided from the track read above, before any write, so a
         # scan that lands between the file write and the DB update can't hide it.
-        title_edit = user_edits(track.id, {"title": track.title}, {"title": req.title})
+        title_edit = user_edits(track.id, {"title": track.title}, {"title": title})
 
         if str(old_path) == str(new_path):
             # Path unchanged — just update the title tag and DB.
-            _write_title_or_skip(track, req.title)
-            _forget_deferred(track, {"title": req.title}, old_path)
+            _write_title_or_skip(track, title)
+            _forget_deferred(track, {"title": title}, old_path)
             index.move_track(
-                old_path, old_path, req.title, _t.time(), tag_sources=title_edit
+                old_path, old_path, title, _t.time(), tag_sources=title_edit
             )
-            queue.update_track_path(old_path, old_path, req.title)
-            _notify_library_changed()
+            queue.update_track_path(old_path, old_path, title)
+            if moves is None:
+                _notify_library_changed()
             updated = index.get_track_by_id(track_id)
             return _track_out(index, updated)  # type: ignore[arg-type]
 
-        # is_case_only was computed before the lock check so it is available
-        # for both the deferred-op payload and the immediate rename path.
-        # On case-insensitive filesystems (HFS+, APFS, NTFS) new_path.exists()
-        # returns True for the same inode, which would incorrectly trigger a 409.
-
-        if not is_case_only and new_path.exists():
-            if not req.overwrite:
-                existing = index.get_track_by_path(new_path)
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "target_path": str(new_path),
-                        "existing_track_id": existing.id if existing else None,
-                    },
-                )
+        if collides:
             # Overwrite requested: remove the conflicting DB entry.
-            # (new_path != old_path is guaranteed here: old_path == new_path returns early above)
             index.remove_track(new_path)
 
         # Order: write tags → move file → update DB.
-        if not _write_title_or_skip(track, req.title):
+        if not _write_title_or_skip(track, title):
             # The file is gone from disk (moved or deleted outside Kamp), so there
             # is nothing to retag or move: record the new title against the
             # existing path and leave the path for the next scan to reconcile.
-            _forget_deferred(track, {"title": req.title}, old_path)
+            _forget_deferred(track, {"title": title}, old_path)
             index.move_track(
-                old_path, old_path, req.title, _t.time(), tag_sources=title_edit
+                old_path, old_path, title, _t.time(), tag_sources=title_edit
             )
-            queue.update_track_path(old_path, old_path, req.title)
-            _notify_library_changed()
+            queue.update_track_path(old_path, old_path, title)
+            if moves is None:
+                _notify_library_changed()
             updated = index.get_track_by_id(track_id)
             return _track_out(index, updated)  # type: ignore[arg-type]
+        if moves is not None:
+            moves.expect([old_path, new_path])
         new_path.parent.mkdir(parents=True, exist_ok=True)
         if is_case_only:
             # Two-step via a temp name so the OS doesn't silently treat it as a no-op.
@@ -2447,26 +2554,121 @@ def create_app(
             shutil.move(str(old_path), new_path)
 
         new_mtime = _t.time()
-        index.move_track(
-            old_path, new_path, req.title, new_mtime, tag_sources=title_edit
-        )
-        _forget_deferred(track, {"title": req.title}, new_path)
+        index.move_track(old_path, new_path, title, new_mtime, tag_sources=title_edit)
+        _forget_deferred(track, {"title": title}, new_path)
 
         # Patch the in-memory queue so mpv's next file reference and the
         # player-state snapshot both use the new path immediately.
-        queue.update_track_path(old_path, new_path, req.title)
+        queue.update_track_path(old_path, new_path, title)
 
-        # Suppress FSEvents from this move and fire a reconciliation scan.
-        notify_track_moved = getattr(app.state, "on_track_file_moved", None)
-        if notify_track_moved is not None:
-            try:
-                notify_track_moved(old_path, new_path)
-            except Exception:
-                logger.exception("on_track_file_moved callback raised")
-
-        _notify_library_changed()
+        if moves is not None:
+            moves.pairs.append((old_path, new_path))
+        else:
+            # Suppress FSEvents from this move and fire a reconciliation scan.
+            notify_track_moved = getattr(app.state, "on_track_file_moved", None)
+            if notify_track_moved is not None:
+                try:
+                    notify_track_moved(old_path, new_path)
+                except Exception:
+                    logger.exception("on_track_file_moved callback raised")
+            _notify_library_changed()
         updated = index.get_track_by_id(track_id)
         return _track_out(index, updated)  # type: ignore[arg-type]
+
+    def _batch_retitle(track_id: int, title: str, moves: BatchMoves) -> bool:
+        """A batch's title rename; True when the file work was deferred."""
+        from fastapi.responses import JSONResponse
+
+        try:
+            out = _retitle(track_id, title, moves=moves)
+        except HTTPException as exc:
+            raise _batch_error(exc, "A file with that name already exists") from exc
+        return isinstance(out, JSONResponse)
+
+    def _batch_rename_album(
+        tracks: "list[Track]",
+        now: tuple[str, str],
+        wanted: tuple[str, str],
+        moves: BatchMoves,
+    ) -> AlbumOutcome:
+        try:
+            out = _rename_album(tracks, now, wanted, moves=moves)
+        except HTTPException as exc:
+            raise _batch_error(
+                exc, "An album or folder with that name already exists"
+            ) from exc
+        return AlbumOutcome(
+            deferred=frozenset(d.track_id for d in out.deferred),
+            failed={f.track_id: f.error or "" for f in out.failed},
+        )
+
+    def _batch_error(exc: HTTPException, taken: str) -> Exception:
+        """What a shared rename's HTTP error means to a batch row."""
+        if exc.status_code == 409:
+            return RenameRefused(taken)
+        return RuntimeError(str(exc.detail))
+
+    def _batch_after_moves(pairs: list[tuple[Path, Path]]) -> None:
+        notify = getattr(app.state, "on_album_tracks_moved", None)
+        if notify is not None:
+            try:
+                notify(pairs)
+            except Exception:
+                logger.exception("on_album_tracks_moved callback raised")
+
+    @app.post("/api/v1/tracks/batch-tags", response_model=BatchTagsOut)
+    def batch_tags(req: BatchTagsRequest) -> BatchTagsOut:
+        """Edit many tracks' tags, with one result per track (KAMP-848).
+
+        200 even when every row fails: read ``results``, which are in request
+        order. A row whose file changed since the client read its
+        ``file_version`` (``GET /tracks?versions=true``) is refused. Numbers,
+        artist, date, label and genres are written in place. A changed title
+        renames the file; a changed album or album artist needs every local
+        track of the album in the batch. 400 for an empty batch, 422 for the
+        same track twice.
+        """
+        if not req.tracks:
+            raise HTTPException(status_code=400, detail="No tracks to edit")
+        if len({t.track_id for t in req.tracks}) != len(req.tracks):
+            raise HTTPException(status_code=422, detail="A track is listed twice")
+        host = BatchHost(
+            is_locked=_is_track_locked,
+            rename_title=_batch_retitle,
+            rename_album=_batch_rename_album,
+            before_write=_recheck_before_write,
+            after_moves=_batch_after_moves,
+            changed=_notify_library_changed,
+        )
+        rows = TagBatch(index, queue, host).run(
+            [TrackEdit(t.track_id, t.file_version, t.fields) for t in req.tracks]
+        )
+        tracks = {
+            out.id: out
+            for out in _tracks_out_with_versions(
+                index, [r.track for r in rows if r.track is not None]
+            )
+        }
+        results = [
+            BatchTrackResult(
+                track_id=r.track_id,
+                status=r.status,
+                written_fields=list(r.written_fields),
+                reason=r.problem.reason if r.problem else None,
+                field=r.problem.field if r.problem else None,
+                message=r.problem.message if r.problem else None,
+                track=tracks.get(r.track_id),
+            )
+            for r in rows
+        ]
+        written = sum(r.status == "written" for r in results)
+        return BatchTagsOut(
+            total=len(results),
+            written=written,
+            deferred=sum(r.status == "deferred" for r in results),
+            summary=f"{written} of {len(results)} written",
+            results=results,
+        )
 
     @app.patch("/api/v1/tracks/{track_id}/meta")
     def patch_track_meta(track_id: int, req: "TrackMetaRequest") -> "TrackOut":
@@ -2837,6 +3039,41 @@ def create_app(
         - skip_conflicts=True: moves only files whose names don't already exist in
           the target (partial merge).
         """
+        tracks = index.tracks_for_album(album_artist, album)
+        if not tracks:
+            raise HTTPException(status_code=404, detail="Album not found")
+
+        now = (album_artist, album)
+        wanted = (
+            req.album_artist if req.album_artist is not None else album_artist,
+            req.album if req.album is not None else album,
+        )
+        if wanted == now:
+            raise HTTPException(status_code=400, detail="No changes requested")
+        return _rename_album(
+            tracks,
+            now,
+            wanted,
+            overwrite=req.overwrite,
+            skip_conflicts=req.skip_conflicts,
+        )
+
+    def _rename_album(
+        tracks: "list[Track]",
+        now: tuple[str, str],
+        wanted: tuple[str, str],
+        *,
+        overwrite: bool = False,
+        skip_conflicts: bool = False,
+        moves: BatchMoves | None = None,
+    ) -> "AlbumTagsOut":
+        """:func:`patch_album_tags`, shared with the batch (KAMP-848).
+
+        *now* and *wanted* are (album artist, album). With *moves* this is one
+        of a batch's renames: the batch starts the scan and sends the library
+        notice, once, and a folder holding anything but *tracks* is left where
+        it is while their files move out of it.
+        """
         import os
         import shutil
         import sqlite3
@@ -2845,17 +3082,8 @@ def create_app(
         from kamp_core.library import write_fields_to_file
         from kamp_core.path_utils import make_path_vars, render_destination
 
-        tracks = index.tracks_for_album(album_artist, album)
-        if not tracks:
-            raise HTTPException(status_code=404, detail="Album not found")
-
-        new_album = req.album if req.album is not None else album
-        new_album_artist = (
-            req.album_artist if req.album_artist is not None else album_artist
-        )
-
-        if new_album == album and new_album_artist == album_artist:
-            raise HTTPException(status_code=400, detail="No changes requested")
+        album_artist, album = now
+        new_album_artist, new_album = wanted
 
         # KAMP-840: what each pair's track changes, from the tracks read above.
         # Keyed on the pairs the DB update is given (failed and skipped tracks
@@ -2982,7 +3210,16 @@ def create_app(
         # When any track is locked the atomic directory rename is skipped in
         # favour of per-file moves, so the locked track's file is never touched
         # until its deferred op drains (KAMP-309).
-        any_locked = any(_is_track_locked(t.id) for t in tracks)
+        per_file = any(_is_track_locked(t.id) for t in tracks)
+        if moves is not None:
+            per_file = per_file or not _only_audio_in(old_album_dir, old_paths)
+            moves.expect(
+                [
+                    *old_paths,
+                    *new_paths,
+                    *(new_album_dir / p.relative_to(old_album_dir) for p in old_paths),
+                ]
+            )
 
         if old_album_dir == new_album_dir:
             # Tags changed but the path template produces the same directory.
@@ -3045,7 +3282,7 @@ def create_app(
             # Happy path: target directory does not exist — atomic directory rename.
             _broadcast({"type": "album.rename.progress", "done": 0, "total": total})
 
-            if any_locked:
+            if per_file:
                 # Cannot do atomic rename while any track is playing.  Fall back to
                 # per-file moves so locked files stay in place until deferred ops drain.
                 new_album_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -3219,7 +3456,7 @@ def create_app(
 
         else:
             # Target directory already exists — collision.
-            if not req.overwrite and not req.skip_conflicts:
+            if not overwrite and not skip_conflicts:
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -3232,7 +3469,7 @@ def create_app(
             for i, (track, (old_path, new_path)) in enumerate(zip(tracks, track_dest)):
                 _broadcast({"type": "album.rename.progress", "done": i, "total": total})
                 # new_path here is the per-file destination inside new_album_dir.
-                if new_path.exists() and req.skip_conflicts:
+                if new_path.exists() and skip_conflicts:
                     skipped.append(str(old_path))
                     continue
                 new_artist = new_album_artist if track.artist == album_artist else None
@@ -3242,7 +3479,7 @@ def create_app(
                 try:
                     write_fields_to_file(old_path, _album_fields(new_artist))
                     if old_path != new_path:
-                        if new_path.exists() and req.overwrite:
+                        if new_path.exists() and overwrite:
                             index.remove_track(new_path)
                         new_path.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(old_path), str(new_path))
@@ -3299,13 +3536,16 @@ def create_app(
 
         _broadcast({"type": "album.rename.progress", "done": total, "total": total})
 
-        if notify_album_tracks_moved is not None and moved_path_pairs:
+        if moves is not None:
+            moves.pairs += moved_path_pairs
+        elif notify_album_tracks_moved is not None and moved_path_pairs:
             try:
                 notify_album_tracks_moved(moved_path_pairs)
             except Exception:
                 logger.exception("on_album_tracks_moved callback raised")
 
-        _notify_library_changed()
+        if moves is None:
+            _notify_library_changed()
         return AlbumTagsOut(
             moved=moved, deferred=deferred, skipped=skipped, failed=failed
         )

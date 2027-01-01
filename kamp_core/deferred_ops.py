@@ -138,13 +138,18 @@ def _is_case_only(old: Path, new: Path) -> bool:
 def _file_tags(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Every tag a payload still owes the file, by column name."""
     artist = payload.get("artist")
-    return {
-        **(payload.get("fields") or {}),
+    renames = {
         "title": payload.get("title"),
         "album": payload.get("new_album"),
         "album_artist": payload.get("new_album_artist"),
         # KAMP-582: the per-track artist edit wins over the album's.
         "artist": artist if artist is not None else payload.get("new_artist"),
+    }
+    # ``fields`` can hold these names too (a file put right without a rename),
+    # so an absent rename must not blank them.
+    return {
+        **(payload.get("fields") or {}),
+        **{name: value for name, value in renames.items() if value is not None},
     }
 
 

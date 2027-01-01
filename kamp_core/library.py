@@ -1686,6 +1686,30 @@ def _retire_conn(
         pass
 
 
+#: What apply_tag_edits may set: the tag columns, plus the ``genres`` list.
+_EDIT_COLUMNS = frozenset(
+    {
+        "title",
+        "artist",
+        "album",
+        "album_artist",
+        "release_date",
+        "label",
+        "genres",
+        "track_number",
+        "disc_number",
+    }
+)
+#: The magic-playlist criteria each of them can change.
+_MAGIC_FIELDS = {
+    "artist": "track.artist",
+    "album": "track.album",
+    "album_artist": "track.album_artist",
+    "release_date": "track.year",
+    "genres": "track.genre",
+}
+
+
 class LibraryIndex:
     """Persistent SQLite index of all tracks in the music library."""
 
@@ -11705,6 +11729,9 @@ class LibraryIndex:
                     "UPDATE albums SET album_artist = ?, album = ? WHERE id = ?",
                     (new_album_artist, new_album, album_id),
                 )
+            elif new_album and touched:
+                # Tracks without an album tag have no row to rename (KAMP-848).
+                self._link_to_new_album(touched, new_album_artist, new_album)
             self._record_edit_tag_sources(tag_sources, touched)
             self._rebuild_fts()
             self._conn.commit()
@@ -11713,6 +11740,108 @@ class LibraryIndex:
             self._drop_review_notice()
             raise
         self._flush_review_notice()
+
+    def _link_to_new_album(
+        self, track_ids: list[int], album_artist: str, album: str
+    ) -> None:
+        """Give *track_ids* the albums row a scan of their new tags would make.
+
+        A plain INSERT: an album of that name raises IntegrityError, the same
+        collision renaming onto it does. Caller's transaction.
+        """
+        if album_artist and album_artist != "Various Artists":
+            self._conn.execute(
+                "INSERT OR IGNORE INTO artists (name) VALUES (?)", (album_artist,)
+            )
+        album_id = int(
+            self._conn.execute(
+                "INSERT INTO albums (album_artist, album, artist_id) VALUES (?, ?,"
+                " (SELECT id FROM artists WHERE name = ? COLLATE NOCASE))",
+                (album_artist, album, album_artist),
+            ).lastrowid
+            or 0
+        )
+        self._conn.executemany(
+            "UPDATE tracks SET album_id = ? WHERE id = ?",
+            [(album_id, tid) for tid in track_ids],
+        )
+        self._refresh_album_aggregates([album_id])
+
+    def local_album_tracks(self, track: Track) -> list[Track]:
+        """Every track with a local file in *track*'s album, itself included.
+
+        What a batch must hold to rename the album (KAMP-848). Streaming
+        tracks have no file to move, so they don't count. Tracks without an
+        album tag have no albums row; the ones sharing the exact same album
+        artist are the group a rename of that empty album would mean.
+        """
+        where, args = (
+            ("album_id = ?", (track.album_id,))
+            if track.album_id
+            else (
+                "album_id IS NULL AND album = ? AND album_artist = ?",
+                (track.album, track.album_artist),
+            )
+        )
+        rows = self._conn.execute(
+            f"SELECT * FROM tracks_with_stats WHERE {where}"
+            " ORDER BY disc_number, track_number",
+            args,
+        ).fetchall()
+        return [t for t in map(_row_to_track, rows) if not t.is_remote]
+
+    def apply_tag_edits(
+        self,
+        edits: Mapping[int, Mapping[str, Any]],
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
+    ) -> None:
+        """Record tag-only edits of several tracks in one transaction (KAMP-848).
+
+        *edits* maps a track id to ``{column: value}``, with ``genres`` as a
+        list. DB only: the files are written already, or a deferred op owes
+        them. Never moves a track between albums, so a changed album name
+        belongs to :meth:`rename_album_tracks_bulk`.
+
+        Everything that follows from a tag change lands in the same commit:
+        the album's aggregates, the search index, *tag_sources* (KAMP-840)
+        and the review stale check (KAMP-841).
+        """
+        unknown = {n for values in edits.values() for n in values} - _EDIT_COLUMNS
+        if unknown:
+            raise ValueError(f"cannot record {sorted(unknown)}")
+        if not edits:
+            return
+
+        def body() -> None:
+            for track_id, values in edits.items():
+                columns = {n: v for n, v in values.items() if n != "genres"}
+                if columns:
+                    # Names come from _EDIT_COLUMNS, never from the caller.
+                    assigned = ", ".join(f"{name} = ?" for name in columns)
+                    self._conn.execute(
+                        f"UPDATE tracks SET {assigned} WHERE id = ?",
+                        (*columns.values(), track_id),
+                    )
+                if "genres" in values:
+                    self._set_track_genres(track_id, list(values["genres"]))
+            ids = list(edits)
+            self._refresh_album_aggregates(
+                sorted(set(self._album_ids_of(ids).values()))
+            )
+            self._record_edit_tag_sources(tag_sources, ids)
+            for track_id in ids:
+                self._refresh_track_fts_row(track_id)
+
+        self._in_write_txn(body)
+        fields = {
+            _MAGIC_FIELDS[n]
+            for values in edits.values()
+            for n in values
+            if n in _MAGIC_FIELDS
+        }
+        if fields and self.on_fields_changed:
+            self.on_fields_changed(fields)
 
     # ------------------------------------------------------------------
     # Deferred ops (KAMP-309)

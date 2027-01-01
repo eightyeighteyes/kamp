@@ -4,15 +4,12 @@ import {
   albumFieldComparison,
   artistDiffers,
   defaultAlbumSelection,
-  defaultTrackArtistSelection,
-  defaultTrackSelection,
+  defaultTrackChoices,
   describeDiff,
   describeReadOnly,
-  findMBTrack,
   isDiff,
   isOverridden,
-  matchMBTrack,
-  trackKey
+  pairTracks
 } from './mbCompare.ts'
 
 const mbTrack = (
@@ -53,29 +50,62 @@ const localTrack = (
   label: 'Local Label'
 })
 
-test('trackKey joins disc and track', () => {
-  assert.equal(trackKey(2, 5), '2-5')
+// ---------------------------------------------------------------- pairing
+
+/** Which MB track each local track got, by local id, and the disc shift. */
+const pairs = (
+  tracks: ReturnType<typeof mbTrack>[],
+  locals: ReturnType<typeof localTrack>[]
+): Record<number, [string, number]> =>
+  Object.fromEntries(
+    [...pairTracks({ tracks }, locals)].map(([id, p]) => [id, [p.mb.title, p.discShift]])
+  )
+
+test('pairTracks prefers the exact disc', () => {
+  assert.deepEqual(pairs([mbTrack(1, 1, 'a'), mbTrack(2, 1, 'b')], [localTrack(2, 1)]), {
+    201: ['b', 0]
+  })
 })
 
-test('findMBTrack prefers the exact disc', () => {
-  const release = { tracks: [mbTrack(1, 1, 'a'), mbTrack(2, 1, 'b')] }
-  assert.equal(findMBTrack(release, localTrack(2, 1))?.title, 'b')
+test('pairTracks falls back one disc each way and reports the shift', () => {
+  const release = [mbTrack(1, 3, 'x')]
+  assert.deepEqual(pairs(release, [localTrack(0, 3)]), { 3: ['x', 1] })
+  assert.deepEqual(pairs(release, [localTrack(2, 3)]), { 203: ['x', -1] })
 })
 
-test('findMBTrack falls back to disc + 1 (local disc 0, MB disc 1)', () => {
-  const release = { tracks: [mbTrack(1, 3, 'x')] }
-  assert.equal(findMBTrack(release, localTrack(0, 3))?.title, 'x')
+test('pairTracks leaves out a track that no disc within one has', () => {
+  assert.deepEqual(pairs([mbTrack(1, 3, 'x')], [localTrack(4, 3), localTrack(1, 9)]), {})
 })
 
-test('findMBTrack falls back to disc - 1', () => {
-  const release = { tracks: [mbTrack(1, 3, 'x')] }
-  assert.equal(findMBTrack(release, localTrack(2, 3))?.title, 'x')
+/** A local track with no number: every one of them is "disc 1, track 0". */
+const unnumbered = (id: number, title: string, disc = 1): ReturnType<typeof localTrack> => ({
+  ...localTrack(disc, 0, title),
+  id
 })
 
-test('findMBTrack misses when no disc within one matches', () => {
-  const release = { tracks: [mbTrack(1, 3, 'x')] }
-  assert.equal(findMBTrack(release, localTrack(4, 3)), undefined)
-  assert.equal(findMBTrack(release, localTrack(1, 9)), undefined)
+test('an unnumbered track is paired by its exact title', () => {
+  const release = [mbTrack(1, 1, 'One'), mbTrack(1, 2, 'Two'), mbTrack(2, 1, 'Three')]
+  const locals = [unnumbered(7, 'Two'), unnumbered(8, 'One'), unnumbered(9, 'Three')]
+  // The title is the evidence here, so another disc is no sign of a wrong pair.
+  assert.deepEqual(pairs(release, locals), { 7: ['Two', 0], 8: ['One', 0], 9: ['Three', 0] })
+  assert.deepEqual(pairs(release, [unnumbered(7, 'two')]), {})
+})
+
+test('a title that either side has twice pairs nothing', () => {
+  const twice = [mbTrack(1, 1, 'Intro'), mbTrack(2, 1, 'Intro')]
+  assert.deepEqual(pairs(twice, [unnumbered(7, 'Intro')]), {})
+  const once = [mbTrack(1, 1, 'Intro')]
+  assert.deepEqual(pairs(once, [unnumbered(7, 'Intro'), unnumbered(8, 'Intro')]), {})
+  // A numbered track with the same title counts too.
+  assert.deepEqual(pairs(once, [unnumbered(7, 'Intro'), localTrack(1, 5, 'Intro')]), {})
+  assert.deepEqual(pairs([mbTrack(1, 1, '')], [unnumbered(7, '')]), {})
+})
+
+test('a title match never takes an MB track that a number already has', () => {
+  const release = [mbTrack(1, 1, 'One')]
+  assert.deepEqual(pairs(release, [localTrack(1, 1, 'Something'), unnumbered(7, 'One')]), {
+    101: ['One', 0]
+  })
 })
 
 test('artistDiffers needs an MB credit that differs', () => {
@@ -109,20 +139,6 @@ test('defaultAlbumSelection compares every local track, not just the first', () 
 
 // ---------------------------------------------------------------- KAMP-844
 
-test('matchMBTrack reports the disc shift of the fallback, and findMBTrack is its mb', () => {
-  const release = { tracks: [mbTrack(1, 1, 'a'), mbTrack(2, 4, 'd')] }
-  assert.deepEqual(matchMBTrack(release, localTrack(1, 1)), { mb: release.tracks[0], discShift: 0 })
-  assert.deepEqual(matchMBTrack(release, localTrack(1, 4)), { mb: release.tracks[1], discShift: 1 })
-  assert.deepEqual(matchMBTrack(release, localTrack(2, 1)), {
-    mb: release.tracks[0],
-    discShift: -1
-  })
-  assert.equal(matchMBTrack(release, localTrack(1, 9)), undefined)
-  for (const local of [localTrack(1, 1), localTrack(1, 4), localTrack(2, 1), localTrack(1, 9)]) {
-    assert.equal(findMBTrack(release, local), matchMBTrack(release, local)?.mb)
-  }
-})
-
 test('albumFieldComparison on a uniform album', () => {
   const c = albumFieldComparison([localTrack(1, 1), localTrack(1, 2)], 'release_date', '2001')
   assert.deepEqual(c, { local: '2001', uniform: true, differs: false, breakdown: [] })
@@ -151,9 +167,11 @@ test('albumFieldComparison with no local tracks compares an empty local value', 
   })
 })
 
-test('defaultTrackSelection keeps local where MB has no title', () => {
+test('a track title defaults to local where MB has none', () => {
   const release = { tracks: [mbTrack(1, 1, '')] }
-  assert.deepEqual(defaultTrackSelection(release, [localTrack(1, 1, 'Kept')]), { '1-1': 'local' })
+  assert.deepEqual(defaultTrackChoices(release, [localTrack(1, 1, 'Kept')]).tracks, {
+    101: 'local'
+  })
 })
 
 test('describeReadOnly never announces a choice', () => {
@@ -172,13 +190,13 @@ test('defaultAlbumSelection with no local tracks treats every non-empty field as
   })
 })
 
-test('defaultTrackSelection chooses mb for differing titles and omits unmatched tracks', () => {
+test('differing titles default to mb, and unmatched tracks have no choice', () => {
   const release = { tracks: [mbTrack(1, 1, 'Same'), mbTrack(1, 2, 'New')] }
   const locals = [localTrack(1, 1, 'Same'), localTrack(1, 2, 'Old'), localTrack(1, 3, 'Orphan')]
-  assert.deepEqual(defaultTrackSelection(release, locals), { '1-1': 'local', '1-2': 'mb' })
+  assert.deepEqual(defaultTrackChoices(release, locals).tracks, { 101: 'local', 102: 'mb' })
 })
 
-test('defaultTrackArtistSelection only covers differing artists, always mb', () => {
+test('an artist has a choice only where it differs, and it is always mb', () => {
   const release = {
     tracks: [mbTrack(1, 1, 'a', 'X'), mbTrack(1, 2, 'b', 'Y'), mbTrack(1, 3, 'c', '')]
   }
@@ -188,7 +206,19 @@ test('defaultTrackArtistSelection only covers differing artists, always mb', () 
     localTrack(1, 3, 'c', 'Q'),
     localTrack(1, 4, 'd', 'Q')
   ]
-  assert.deepEqual(defaultTrackArtistSelection(release, locals), { '1-2': 'mb' })
+  assert.deepEqual(defaultTrackChoices(release, locals).trackArtists, { 102: 'mb' })
+})
+
+test('numbers have a choice only where they differ, and a shifted disc stays local', () => {
+  const release = {
+    tracks: [mbTrack(1, 1, 'One'), mbTrack(2, 4, 'Four'), mbTrack(1, 3, 'x'), mbTrack(2, 9, 'Nine')]
+  }
+  const locals = [localTrack(1, 1, 'One'), localTrack(1, 4, 'Four'), localTrack(0, 3, 'x')]
+  const got = defaultTrackChoices(release, [...locals, unnumbered(7, 'Nine')])
+  // 104: the number matched on another disc, which may be another track. 3: no
+  // disc to disagree with. 7: paired by its title.
+  assert.deepEqual(got.trackDiscs, { 104: 'local', 3: 'mb', 7: 'mb' })
+  assert.deepEqual(got.trackNumbers, { 7: 'mb' })
 })
 
 test('isDiff compares values exactly', () => {

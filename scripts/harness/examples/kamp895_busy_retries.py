@@ -27,7 +27,8 @@ process, production's settings; one process per scenario, side by side):
 - L7 click: a pick refused with Retry-After 1, 3 and 10 ends inside 20 s,
   after at most 8 requests, and sends nothing in the 15 s after that.
 - L8 queued click: a pick stuck behind a busy import sends nothing once its
-  caller has stopped waiting (20 s).
+  caller has stopped waiting (20 s). The import is through before the
+  broker's own queue allowance (60 s) would drop the pick anyway.
 - L9 mixed: 24 answers of 502, then only 503s: 32 requests at most.
 
 Daemon (``IsolatedDaemon``, scratch state, needs port 47483):
@@ -84,6 +85,9 @@ SHARE = 0.75
 LOOKUPS = 20
 #: The Review API's wait for a pick (``review_api.FETCH_DEADLINE_S``).
 CLICK_DEADLINE_S = 20.0
+#: ``BrokerConfig.queue_allowance_s``: a call queued longer is never sent,
+#: whatever its limits, which would hide a missing click limit (L8).
+QUEUE_ALLOWANCE_S = 60.0
 #: How long an ended click is watched: longer than any wait it could be in
 #: (10 s and a quarter; 14 s before KAMP-895).
 WATCH_S = 15.0
@@ -183,6 +187,13 @@ def first(n: int, answer: Answer, then: Answer | None = None) -> Any:
     return choose
 
 
+def busy_ahead() -> Any:
+    """The pick is always refused; the import ahead of it five times, which
+    takes it 40 to 50 s (30 s before KAMP-895)."""
+    ahead = first(5, busy(8))
+    return lambda path: ahead(path) if OTHER in path else busy(1)
+
+
 def shedding(seed: int = SEED, share: float = SHARE) -> Any:
     """Refuse *share* of the requests. The n-th request gets the same answer
     on every tree, so a before/after differs only in the waiting."""
@@ -211,7 +222,7 @@ SCENARIOS = (
     Scenario("click1", lambda: always(busy(1)), "click", watch=WATCH_S),
     Scenario("click3", lambda: always(busy(3)), "click", watch=WATCH_S),
     Scenario("click10", lambda: always(busy(10)), "click", watch=WATCH_S),
-    Scenario("queued", lambda: always(busy(1)), "queued-click", watch=110.0),
+    Scenario("queued", busy_ahead, "queued-click", watch=110.0),
     Scenario("mixed", lambda: first(24, (502, {}), busy(1))),
 )
 
@@ -377,11 +388,16 @@ def check_queued(run: Run) -> Outcome:
     imports = [r for r in run.requests if OTHER in r.path]
     late = [r.at - clicked for r in picks if r.at > clicked + CLICK_DEADLINE_S]
     problems = []
-    if not imports or max(r.at for r in imports) < clicked + CLICK_DEADLINE_S:
-        problems.append("the import did not keep the pick waiting")
+    waited = max((r.at for r in imports), default=clicked) - clicked
+    if not CLICK_DEADLINE_S <= waited < QUEUE_ALLOWANCE_S:
+        problems.append(f"the import kept the pick waiting {waited:.0f} s")
     if late:
         problems.append(f"{len(late)} requests, from {late[0]:.0f} s after the click")
-    return _outcome(L8, problems, f"{len(picks)} requests for the pick")
+    return _outcome(
+        L8,
+        problems,
+        f"{len(picks)} requests for the pick, {waited:.0f} s behind the import",
+    )
 
 
 def check_mixed(run: Run) -> Outcome:

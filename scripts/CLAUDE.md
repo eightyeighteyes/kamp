@@ -122,6 +122,7 @@ Read the README's worked example 10 (`kamp895_busy_retries`).
 - **Measure spacing over every request the server saw, across calls.** Gaps inside one lookup looked right on a build that sent the next lookup's request 0.02 s after the last retry.
 - **Refuse by request number, from a seed, at the ingress** (`CacheServer(answer=)`). Both trees then meet the same answers in the same order, so a before/after differs only in the waiting. The cache's `force=` can't say "now and then" or send a Retry-After.
 - **A `Retry-After: 1` scenario can't show the 1 s floor.** It needs a `Retry-After: 0` of its own, or the no-floor mutant passes.
+- **Another limit can hide a missing one.** The no-click-limit mutant passed the queued pick: the import ahead held the queue for 84 s, and the broker's 60 s queue allowance dropped the pick anyway. The import now takes 40 to 50 s, and the check fails outside 20 to 60 s.
 - **Ask a spawned broker where its code came from.** Its log records carry `pathname`, and the child fails when that is outside the tree under test.
 - **Run scenarios side by side, one server and one broker each.** Ten real-time scenarios take as long as the slowest.
 

@@ -13,7 +13,7 @@ import sys
 import threading
 import time as _time
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +49,7 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from . import curation_review as cr
+from .deferred_ops import merge_payloads, op_type_for, without_written
 from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
@@ -5963,6 +5964,7 @@ class LibraryIndex:
                     dataclasses.replace(self._accept_of(review_id), writes=()),
                 )
             written = [r.track_id for r in results if r.reread is not None]
+            self._forget_deferred_review_writes(results)
             current = self._current_track_hashes(written)
             self._conn.executemany(
                 "UPDATE curation_review_tracks SET state_hash = ?"
@@ -6240,6 +6242,21 @@ class LibraryIndex:
             missing=missing,
         )
 
+    def _forget_deferred_review_writes(
+        self, results: "Sequence[cr.UndoTrackResult | cr.AcceptTrackResult]"
+    ) -> None:
+        """An accept or undo wrote these files directly: pending ops lose them.
+
+        A locked file is never written by either, but an op can outlive its
+        lock (a failed drain waiting for its retry). Caller's transaction.
+        """
+        for r in results:
+            names = r.restored if isinstance(r, cr.UndoTrackResult) else r.written
+            if r.reread is not None and names:
+                self._forget_deferred_fields_locked(
+                    r.track_id, names, r.reread.file_path
+                )
+
     def finish_apply(
         self,
         review_id: int,
@@ -6327,6 +6344,7 @@ class LibraryIndex:
                         cr.ReviewChange(r.track_id, name, previous, new, source),
                     )
             written = [r.track_id for r in results if r.reread is not None]
+            self._forget_deferred_review_writes(results)
             current = self._current_track_hashes(written)
             self._conn.executemany(
                 "UPDATE curation_review_tracks SET state_hash = ?"
@@ -11717,6 +11735,69 @@ class LibraryIndex:
         self._conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
 
+    def merge_deferred_op(self, track_id: int, payload: Mapping[str, Any]) -> int:
+        """Queue *payload* on top of what *track_id* still has pending (KAMP-848).
+
+        The one way an edit is deferred. Read and replace share a write
+        transaction, or two edits landing together would each merge into the
+        same old row and one would be lost. Returns the row id; the attempt
+        count starts over, because this is a new edit.
+        """
+
+        def body() -> int:
+            merged = merge_payloads(self.deferred_payload(track_id) or {}, payload)
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO deferred_ops"
+                " (op_type, track_id, payload_json, created_at) VALUES (?,?,?,?)",
+                (op_type_for(merged), track_id, json.dumps(merged), _time.time()),
+            )
+            return int(cur.lastrowid or 0)
+
+        op_id: int = self._in_write_txn(body)
+        return op_id
+
+    def forget_deferred_fields(
+        self, track_id: int, names: Collection[str], path: Path
+    ) -> None:
+        """Drop *names* from *track_id*'s pending op: the file, at *path*, has them.
+
+        Call it after every direct tag write (KAMP-848), or the drain restores
+        the older value. Costs one indexed read when nothing is pending.
+        """
+        if self.deferred_payload(track_id) is None:
+            return
+        self._in_write_txn(
+            lambda: self._forget_deferred_fields_locked(track_id, names, path)
+        )
+
+    def _forget_deferred_fields_locked(
+        self, track_id: int, names: Collection[str], path: Path
+    ) -> None:
+        """:meth:`forget_deferred_fields` inside the caller's transaction."""
+        payload = self.deferred_payload(track_id)
+        if payload is None:
+            return
+        left = without_written(payload, names, path)
+        if left is None:
+            self._conn.execute("DELETE FROM deferred_ops WHERE track_id=?", (track_id,))
+        elif left != payload:
+            self._conn.execute(
+                "UPDATE deferred_ops SET op_type=?, payload_json=? WHERE track_id=?",
+                (op_type_for(left), json.dumps(left), track_id),
+            )
+
+    def deferred_payload(self, track_id: int) -> dict[str, Any] | None:
+        """What *track_id* still owes its file (see ``deferred_ops``), or None."""
+        row = self._conn.execute(
+            "SELECT payload_json FROM deferred_ops WHERE track_id=?", (track_id,)
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def local_file_path(self, track_id: int) -> Path | None:
+        """Where *track_id*'s file is now, or None when it has no local file."""
+        sources = self._file_sources([track_id])
+        return Path(sources[0][1]) if sources else None
+
     def pending_deferred_ops_for_track(self, track_id: int) -> list[DeferredOp]:
         """Return pending ops for *track_id* in insertion order."""
         rows = self._conn.execute(
@@ -11797,30 +11878,6 @@ class LibraryIndex:
             "UPDATE deferred_ops SET attempts=attempts+1, last_error=? WHERE id=?",
             (error, op_id),
         )
-        self._conn.commit()
-
-    def rewrite_deferred_op_old_path(
-        self, track_id: int, old_path_str: str, new_path_str: str
-    ) -> None:
-        """Update pending deferred_op payloads whose old_path matches *old_path_str*.
-
-        Called after a per-file move in an album rename so that any previously
-        queued op for the same track still points to the file's new location.
-        """
-        import json as _json
-
-        rows = self._conn.execute(
-            "SELECT id, payload_json FROM deferred_ops WHERE track_id=?",
-            (track_id,),
-        ).fetchall()
-        for row in rows:
-            payload = _json.loads(row["payload_json"])
-            if payload.get("old_path") == old_path_str:
-                payload["old_path"] = new_path_str
-                self._conn.execute(
-                    "UPDATE deferred_ops SET payload_json=? WHERE id=?",
-                    (_json.dumps(payload), row["id"]),
-                )
         self._conn.commit()
 
     def list_pending_deferred_ops_summary(self) -> list[dict[str, Any]]:

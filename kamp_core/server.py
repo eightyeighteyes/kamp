@@ -23,7 +23,7 @@ import sys
 import threading as _threading
 import time as _time
 import uuid as _uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -2095,6 +2095,39 @@ def create_app(
         """Every distinct genre in the library (KAMP-586), for autocomplete."""
         return index.all_genres()
 
+    def _forget_deferred(track: "Track", fields: Mapping[str, Any], path: Path) -> None:
+        """A direct write of *fields* makes the track's pending ones stale.
+
+        Without this the drain puts the older value back (KAMP-848).
+        """
+        index.forget_deferred_fields(
+            track.id, [name for name, v in fields.items() if v is not None], path
+        )
+
+    def _write_tags_or_500(
+        track: "Track", fields: Mapping[str, Any], what: str = "tags"
+    ) -> None:
+        """Write *fields* to a track's file in place; the tag-only edits' writer.
+
+        A missing file is logged and skipped (KAMP-789). Anything else is a 500
+        before the DB changes, so the next scan finds the two still agreeing.
+        """
+        from kamp_core.library import write_fields_to_file
+
+        try:
+            write_fields_to_file(track.file_path, fields)
+        except FileNotFoundError:
+            _warn_tag_write_skipped(track)
+        except Exception as exc:
+            logger.exception(
+                "%s write failed for track %d (%s)", what, track.id, track.file_path
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to write {what} to {track.file_path}: {exc}",
+            ) from exc
+        _forget_deferred(track, fields, track.file_path)
+
     @app.delete("/api/v1/genres")
     def delete_genre(name: str) -> dict[str, Any]:
         """Remove a genre from every tagged track and the DB (KAMP-606).
@@ -2106,8 +2139,6 @@ def create_app(
         mirroring patch_album_meta. `name` is a query param, not a path segment,
         because genre names can contain '/'.
         """
-        from kamp_core.library import write_meta_tags_to_file
-
         name = name.strip()
         if not name:
             raise HTTPException(status_code=400, detail="Genre name required")
@@ -2128,20 +2159,7 @@ def create_app(
                 for g in index.genres_for_track(track.id)
                 if g.casefold() != name.casefold()
             ]
-            try:
-                write_meta_tags_to_file(track.file_path, genres=remaining)
-            except FileNotFoundError:
-                _warn_tag_write_skipped(track)
-            except Exception as exc:
-                logger.exception(
-                    "genre tag write failed for track %d (%s)",
-                    track.id,
-                    track.file_path,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Failed to write tags to {track.file_path}: {exc}",
-                ) from exc
+            _write_tags_or_500(track, {"genres": remaining})
 
         updated = index.remove_genre(name)
         _notify_library_changed()
@@ -2174,8 +2192,6 @@ def create_app(
         chains and self-merges. Files-first ordering + 409-during-backfill mirror
         the remove-genre endpoint.
         """
-        from kamp_core.library import write_meta_tags_to_file
-
         source = req.source.strip()
         target = req.target.strip()
         if _state["genre_backfill"]["active"]:
@@ -2198,20 +2214,7 @@ def create_app(
                     for g in index.genres_for_track(track.id)
                 ]
             )
-            try:
-                write_meta_tags_to_file(track.file_path, genres=mapped)
-            except FileNotFoundError:
-                _warn_tag_write_skipped(track)
-            except Exception as exc:
-                logger.exception(
-                    "genre tag write failed for track %d (%s)",
-                    track.id,
-                    track.file_path,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Failed to write tags to {track.file_path}: {exc}",
-                ) from exc
+            _write_tags_or_500(track, {"genres": mapped})
 
         updated = index.create_genre_merge(source, target)
         _notify_library_changed()
@@ -2226,8 +2229,6 @@ def create_app(
         time). Files-first ordering + 409-during-backfill mirror the other genre
         mutation endpoints.
         """
-        from kamp_core.library import write_meta_tags_to_file
-
         old = req.old.strip()
         new = req.new.strip()
         if _state["genre_backfill"]["active"]:
@@ -2250,20 +2251,7 @@ def create_app(
                     for g in index.genres_for_track(track.id)
                 ]
             )
-            try:
-                write_meta_tags_to_file(track.file_path, genres=mapped)
-            except FileNotFoundError:
-                _warn_tag_write_skipped(track)
-            except Exception as exc:
-                logger.exception(
-                    "genre tag write failed for track %d (%s)",
-                    track.id,
-                    track.file_path,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Failed to write tags to {track.file_path}: {exc}",
-                ) from exc
+            _write_tags_or_500(track, {"genres": mapped})
 
         updated = index.rename_genre(old, new)
         _notify_library_changed()
@@ -2316,6 +2304,14 @@ def create_app(
             return [_track_out(index, track)] if track else []
         return _tracks_out(index, index.tracks_for_album(album_artist, album))
 
+    def _is_track_locked(track_id: int) -> bool:
+        """Playing now, or in mpv's gapless-lookahead slot: don't touch the file."""
+        c = queue.current()
+        la = queue.peek_next()
+        return (c is not None and c.id == track_id) or (
+            la is not None and la.id == track_id
+        )
+
     @app.patch("/api/v1/tracks/{track_id}/tags")
     def patch_track_tags(track_id: int, req: "TrackTagsRequest") -> Any:
         """Edit a track's title tag and rename the file on disk to match.
@@ -2327,19 +2323,18 @@ def create_app(
         collision details if the computed target path already exists on disk;
         send the request again with overwrite=true to replace it.
         """
-        import json as _json
         import shutil
         import time as _t
 
         from fastapi.responses import JSONResponse
 
-        from kamp_core.library import write_title_to_file
+        from kamp_core.library import write_fields_to_file
         from kamp_core.path_utils import make_path_vars, render_destination
 
         def _write_title_or_skip(t: "Track", title: str) -> bool:
             """Write the title tag; False when the file is missing on disk."""
             try:
-                write_title_to_file(t.file_path, title)
+                write_fields_to_file(t.file_path, {"title": title})
             except FileNotFoundError:
                 _warn_tag_write_skipped(t)
                 return False
@@ -2382,27 +2377,14 @@ def create_app(
         # Defer if the track is currently playing or in the gapless-lookahead slot.
         # On Windows, open files cannot be renamed; on macOS/Linux the inode stays
         # valid but we defer everywhere for consistency (KAMP-309).
-        current = queue.current()
-        lookahead = queue.peek_next()
-        if (current and current.id == track_id) or (
-            lookahead and lookahead.id == track_id
-        ):
+        if _is_track_locked(track_id):
             data: dict[str, Any] = {
                 "old_path": str(old_path),
                 "new_path": str(new_path),
                 "title": req.title,
                 "is_case_only": is_case_only,
             }
-            # deferred_ops is UNIQUE(track_id) with replace-on-insert, so a
-            # fresh payload would silently drop a pending artist write (the
-            # artist endpoint merges the other direction — keep it symmetric,
-            # KAMP-583).
-            pending = index.pending_deferred_ops_for_track(track_id)
-            if pending:
-                prior = _json.loads(pending[0].payload_json)
-                if prior.get("artist"):
-                    data["artist"] = prior["artist"]
-            op_id = index.queue_deferred_op("track_retag", track_id, _json.dumps(data))
+            op_id = index.merge_deferred_op(track_id, data)
             return JSONResponse(
                 status_code=202, content={"deferred": True, "op_id": op_id}
             )
@@ -2414,6 +2396,7 @@ def create_app(
         if str(old_path) == str(new_path):
             # Path unchanged — just update the title tag and DB.
             _write_title_or_skip(track, req.title)
+            _forget_deferred(track, {"title": req.title}, old_path)
             index.move_track(
                 old_path, old_path, req.title, _t.time(), tag_sources=title_edit
             )
@@ -2446,6 +2429,7 @@ def create_app(
             # The file is gone from disk (moved or deleted outside Kamp), so there
             # is nothing to retag or move: record the new title against the
             # existing path and leave the path for the next scan to reconcile.
+            _forget_deferred(track, {"title": req.title}, old_path)
             index.move_track(
                 old_path, old_path, req.title, _t.time(), tag_sources=title_edit
             )
@@ -2466,6 +2450,7 @@ def create_app(
         index.move_track(
             old_path, new_path, req.title, new_mtime, tag_sources=title_edit
         )
+        _forget_deferred(track, {"title": req.title}, new_path)
 
         # Patch the in-memory queue so mpv's next file reference and the
         # player-state snapshot both use the new path immediately.
@@ -2490,26 +2475,11 @@ def create_app(
         Tag-only operation — no file move occurs.  Returns 404 if the track is
         not in the library.
         """
-        from kamp_core.library import write_track_mbid_to_file
-
         track = index.get_track_by_id(track_id)
         if track is None:
             raise HTTPException(status_code=404, detail="Track not found")
 
-        try:
-            write_track_mbid_to_file(
-                track.file_path, mb_recording_id=req.mb_recording_id
-            )
-        except FileNotFoundError:
-            _warn_tag_write_skipped(track)
-        except Exception as exc:
-            logger.exception(
-                "MBID tag write failed for track %d (%s)", track.id, track.file_path
-            )
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to write MBID to {track.file_path}: {exc}",
-            ) from exc
+        _write_tags_or_500(track, {"mb_recording_id": req.mb_recording_id}, "MBID")
 
         updated = index.update_track_mb_recording_id(
             track_id,
@@ -2540,8 +2510,6 @@ def create_app(
         """
         from fastapi.responses import JSONResponse
 
-        from kamp_core.library import write_artist_to_file
-
         track = index.get_track_by_id(track_id)
         if track is None:
             raise HTTPException(status_code=404, detail="Track not found")
@@ -2555,24 +2523,8 @@ def create_app(
         artist_edit = user_edits(
             track.id, {"artist": track.artist}, {"artist": req.artist}
         )
-        current = queue.current()
-        lookahead = queue.peek_next()
-        if (current and current.id == track_id) or (
-            lookahead and lookahead.id == track_id
-        ):
-            # deferred_ops is UNIQUE(track_id) with replace-on-insert: merge
-            # into a pending rename op rather than clobbering it.
-            pending = index.pending_deferred_ops_for_track(track_id)
-            if pending:
-                data = _json.loads(pending[0].payload_json)
-                data["artist"] = req.artist
-                op_id = index.queue_deferred_op(
-                    pending[0].op_type, track_id, _json.dumps(data)
-                )
-            else:
-                op_id = index.queue_deferred_op(
-                    "track_artist_retag", track_id, _json.dumps({"artist": req.artist})
-                )
+        if _is_track_locked(track_id):
+            op_id = index.merge_deferred_op(track_id, {"artist": req.artist})
             updated = index.update_track_artist(
                 track_id, req.artist, tag_sources=artist_edit
             )
@@ -2583,18 +2535,7 @@ def create_app(
                 status_code=202, content={"deferred": True, "op_id": op_id}
             )
 
-        try:
-            write_artist_to_file(track.file_path, req.artist)
-        except FileNotFoundError:
-            _warn_tag_write_skipped(track)
-        except Exception as exc:
-            logger.exception(
-                "artist tag write failed for track %d (%s)", track.id, track.file_path
-            )
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to write artist to {track.file_path}: {exc}",
-            ) from exc
+        _write_tags_or_500(track, {"artist": req.artist}, "artist")
 
         updated = index.update_track_artist(
             track_id, req.artist, tag_sources=artist_edit
@@ -2901,7 +2842,7 @@ def create_app(
         import sqlite3
         import time as _t
 
-        from kamp_core.library import write_album_tags_to_file
+        from kamp_core.library import write_fields_to_file
         from kamp_core.path_utils import make_path_vars, render_destination
 
         tracks = index.tracks_for_album(album_artist, album)
@@ -2960,6 +2901,11 @@ def create_app(
         # Compute the target path for each track and derive the album directories.
         track_dest: list[tuple[Path, Path]] = []  # (old_path, new_path)
         for track in tracks:
+            # A title still waiting for playback to end names the file too, or
+            # this album's op would take the rename back (KAMP-848).
+            pending = (
+                index.deferred_payload(track.id) if _is_track_locked(track.id) else None
+            )
             tags = make_path_vars(
                 artist=track.artist,
                 album_artist=new_album_artist,
@@ -2967,7 +2913,7 @@ def create_app(
                 release_date=track.release_date,
                 track=track.track_number,
                 disc=track.disc_number,
-                title=track.title,
+                title=(pending or {}).get("title") or track.title,
                 ext=track.ext,
             )
             try:
@@ -2992,16 +2938,50 @@ def create_app(
         failed: list[AlbumTagsTrackResult] = []
         notify_album_tracks_moved = getattr(app.state, "on_album_tracks_moved", None)
         moved_path_pairs: list[tuple[Path, Path]] = []
+        db_pairs: list[tuple[Path, Path]] = []  # what the DB is told, old -> new
 
-        # Check whether any track in the album is locked (currently playing or in
-        # the gapless-lookahead slot).  When any track is locked the atomic
-        # directory rename is skipped in favour of per-file moves so the locked
-        # track's file is never touched until its deferred op drains (KAMP-309).
-        def _is_track_locked(tid: int) -> bool:
-            c = queue.current()
-            la = queue.peek_next()
-            return (c is not None and c.id == tid) or (la is not None and la.id == tid)
+        def _album_fields(new_artist: str | None) -> dict[str, Any]:
+            return {
+                "album": new_album,
+                "album_artist": new_album_artist,
+                "artist": new_artist,
+            }
 
+        def _defer(
+            track: "Track", old_path: Path, new_path: Path, new_artist: str | None
+        ) -> None:
+            """Queue a locked track's file work; its DB row is renamed now.
+
+            The library then shows the whole album under its new name at once.
+            The file stays at old_path until the drain moves it.
+            """
+            op_id = index.merge_deferred_op(
+                track.id,
+                {
+                    "old_path": str(old_path),
+                    "new_path": str(new_path),
+                    "new_album": new_album,
+                    "new_album_artist": new_album_artist,
+                    "new_artist": new_artist,
+                    "is_case_only": False,
+                },
+            )
+            deferred.append(
+                AlbumTagsDeferredResult(
+                    track_id=track.id,
+                    op_id=op_id,
+                    old_path=str(old_path),
+                    new_path=str(new_path),
+                )
+            )
+            db_pairs.append((old_path, old_path))
+            queue.update_track_album_tags(
+                old_path, old_path, new_album, new_album_artist, new_artist=new_artist
+            )
+
+        # When any track is locked the atomic directory rename is skipped in
+        # favour of per-file moves, so the locked track's file is never touched
+        # until its deferred op drains (KAMP-309).
         any_locked = any(_is_track_locked(t.id) for t in tracks)
 
         if old_album_dir == new_album_dir:
@@ -3009,55 +2989,25 @@ def create_app(
             # Write tags in-place and update the DB — no filesystem move needed.
             _broadcast({"type": "album.rename.progress", "done": 0, "total": total})
             new_mtime = _t.time()
-            db_pairs: list[tuple[Path, Path]] = []
             for i, (track, (old_path, new_path)) in enumerate(zip(tracks, track_dest)):
                 _broadcast({"type": "album.rename.progress", "done": i, "total": total})
                 # When the per-track artist matches the old album_artist, update it
                 # too — keeps TPE1/artist in sync with TPE2/album_artist.
                 new_artist = new_album_artist if track.artist == album_artist else None
                 if _is_track_locked(track.id):
-                    op_id = index.queue_deferred_op(
-                        "album_retag",
-                        track.id,
-                        _json.dumps(
-                            {
-                                "old_path": str(old_path),
-                                "new_path": str(new_path),
-                                "new_album": new_album,
-                                "new_album_artist": new_album_artist,
-                                "new_artist": new_artist,
-                                "is_case_only": False,
-                            }
-                        ),
-                    )
-                    deferred.append(
-                        AlbumTagsDeferredResult(
-                            track_id=track.id,
-                            op_id=op_id,
-                            old_path=str(old_path),
-                            new_path=str(new_path),
-                        )
-                    )
-                    # Pre-update DB album metadata so the library shows all tracks
-                    # under the new album name immediately; file stays at old_path
-                    # until the deferred op drains (idempotent when drain runs).
+                    _defer(track, old_path, new_path, new_artist)
+                    continue
+                try:
+                    write_fields_to_file(old_path, _album_fields(new_artist))
+                    _forget_deferred(track, _album_fields(new_artist), old_path)
+                    # Nothing moves in this branch, so the DB keeps the path the
+                    # file has. The rendered name can differ from it once a track
+                    # number was edited (KAMP-848), and a row pointing at a file
+                    # that isn't there is dropped by the next scan, stats and all.
                     db_pairs.append((old_path, old_path))
                     queue.update_track_album_tags(
                         old_path,
                         old_path,
-                        new_album,
-                        new_album_artist,
-                        new_artist=new_artist,
-                    )
-                    continue
-                try:
-                    write_album_tags_to_file(
-                        old_path, new_album, new_album_artist, artist=new_artist
-                    )
-                    db_pairs.append((old_path, new_path))
-                    queue.update_track_album_tags(
-                        old_path,
-                        new_path,
                         new_album,
                         new_album_artist,
                         new_artist=new_artist,
@@ -3101,7 +3051,6 @@ def create_app(
                 new_album_dir.parent.mkdir(parents=True, exist_ok=True)
                 new_album_dir.mkdir(exist_ok=True)
                 new_mtime = _t.time()
-                db_pairs = []
                 for i, (track, (old_path, new_path)) in enumerate(
                     zip(tracks, track_dest)
                 ):
@@ -3112,49 +3061,13 @@ def create_app(
                         new_album_artist if track.artist == album_artist else None
                     )
                     if _is_track_locked(track.id):
-                        op_id = index.queue_deferred_op(
-                            "album_retag",
-                            track.id,
-                            _json.dumps(
-                                {
-                                    "old_path": str(old_path),
-                                    "new_path": str(new_path),
-                                    "new_album": new_album,
-                                    "new_album_artist": new_album_artist,
-                                    "new_artist": new_artist,
-                                    "is_case_only": False,
-                                }
-                            ),
-                        )
-                        deferred.append(
-                            AlbumTagsDeferredResult(
-                                track_id=track.id,
-                                op_id=op_id,
-                                old_path=str(old_path),
-                                new_path=str(new_path),
-                            )
-                        )
-                        # Pre-update DB album metadata so the library rescan sees
-                        # all tracks under the new album name immediately.  The
-                        # file stays at old_path; drain moves it and updates file_path.
-                        db_pairs.append((old_path, old_path))
-                        queue.update_track_album_tags(
-                            old_path,
-                            old_path,
-                            new_album,
-                            new_album_artist,
-                            new_artist=new_artist,
-                        )
+                        _defer(track, old_path, new_path, new_artist)
                         continue
                     try:
-                        write_album_tags_to_file(
-                            old_path, new_album, new_album_artist, artist=new_artist
-                        )
+                        write_fields_to_file(old_path, _album_fields(new_artist))
                         new_path.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(old_path), str(new_path))
-                        index.rewrite_deferred_op_old_path(
-                            track.id, str(old_path), str(new_path)
-                        )
+                        _forget_deferred(track, _album_fields(new_artist), new_path)
                         db_pairs.append((old_path, new_path))
                         moved_path_pairs.append((old_path, new_path))
                         queue.update_track_album_tags(
@@ -3242,7 +3155,6 @@ def create_app(
                 # pair in db_pairs (DB must reflect the new path) and update the queue,
                 # but report tag-write failures in failed[] rather than moved[].
                 new_mtime = _t.time()
-                db_pairs = []
                 for i, (track, (old_path, _)) in enumerate(zip(tracks, track_dest)):
                     _broadcast(
                         {"type": "album.rename.progress", "done": i, "total": total}
@@ -3253,9 +3165,7 @@ def create_app(
                     )
                     tag_write_ok = True
                     try:
-                        write_album_tags_to_file(
-                            new_path, new_album, new_album_artist, artist=new_artist
-                        )
+                        write_fields_to_file(new_path, _album_fields(new_artist))
                     except Exception as exc:
                         logger.exception("tag write failed for %s", new_path)
                         tag_write_ok = False
@@ -3267,6 +3177,8 @@ def create_app(
                                 error=str(exc),
                             )
                         )
+                    if tag_write_ok:
+                        _forget_deferred(track, _album_fields(new_artist), new_path)
                     db_pairs.append((old_path, new_path))
                     moved_path_pairs.append((old_path, new_path))
                     queue.update_track_album_tags(
@@ -3317,7 +3229,6 @@ def create_app(
                 )
             # Merge: move individual files into the existing target directory.
             new_mtime = _t.time()
-            db_pairs = []
             for i, (track, (old_path, new_path)) in enumerate(zip(tracks, track_dest)):
                 _broadcast({"type": "album.rename.progress", "done": i, "total": total})
                 # new_path here is the per-file destination inside new_album_dir.
@@ -3326,49 +3237,16 @@ def create_app(
                     continue
                 new_artist = new_album_artist if track.artist == album_artist else None
                 if _is_track_locked(track.id):
-                    op_id = index.queue_deferred_op(
-                        "album_retag",
-                        track.id,
-                        _json.dumps(
-                            {
-                                "old_path": str(old_path),
-                                "new_path": str(new_path),
-                                "new_album": new_album,
-                                "new_album_artist": new_album_artist,
-                                "new_artist": new_artist,
-                                "is_case_only": False,
-                            }
-                        ),
-                    )
-                    deferred.append(
-                        AlbumTagsDeferredResult(
-                            track_id=track.id,
-                            op_id=op_id,
-                            old_path=str(old_path),
-                            new_path=str(new_path),
-                        )
-                    )
-                    db_pairs.append((old_path, old_path))
-                    queue.update_track_album_tags(
-                        old_path,
-                        old_path,
-                        new_album,
-                        new_album_artist,
-                        new_artist=new_artist,
-                    )
+                    _defer(track, old_path, new_path, new_artist)
                     continue
                 try:
-                    write_album_tags_to_file(
-                        old_path, new_album, new_album_artist, artist=new_artist
-                    )
+                    write_fields_to_file(old_path, _album_fields(new_artist))
                     if old_path != new_path:
                         if new_path.exists() and req.overwrite:
                             index.remove_track(new_path)
                         new_path.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(old_path), str(new_path))
-                        index.rewrite_deferred_op_old_path(
-                            track.id, str(old_path), str(new_path)
-                        )
+                        _forget_deferred(track, _album_fields(new_artist), new_path)
                     db_pairs.append((old_path, new_path))
                     moved_path_pairs.append((old_path, new_path))
                     queue.update_track_album_tags(
@@ -3513,8 +3391,6 @@ def create_app(
         Tag-only: no files are moved or renamed.  Only the fields present in
         the request body are written; omitted fields are left unchanged.
         """
-        from kamp_core.library import write_meta_tags_to_file
-
         tracks = index.tracks_for_album(album_artist, album)
         if not tracks:
             raise HTTPException(status_code=404, detail="Album not found")
@@ -3543,24 +3419,15 @@ def create_app(
         for track in tracks:
             if track.is_remote:
                 continue
-            try:
-                write_meta_tags_to_file(
-                    track.file_path,
-                    genres=genre_list,
-                    label=req.label,
-                    release_date=req.release_date,
-                    mb_release_id=req.mb_release_id,
-                )
-            except FileNotFoundError:
-                _warn_tag_write_skipped(track)
-            except Exception as exc:
-                logger.exception(
-                    "meta tag write failed for track %d (%s)", track.id, track.file_path
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Failed to write tags to {track.file_path}: {exc}",
-                ) from exc
+            _write_tags_or_500(
+                track,
+                {
+                    "genres": genre_list,
+                    "label": req.label,
+                    "release_date": req.release_date,
+                    "mb_release_id": req.mb_release_id,
+                },
+            )
 
         # Genre → normalized tables (all tracks, local + remote); label/date/mbid
         # → the scalar path. update_album_meta must not also write genre or it

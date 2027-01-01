@@ -32,6 +32,8 @@ def read(path: Path) -> dict[str, Any]:
             "date": track.release_date,
             "release": track.mb_release_id,
             "recording": track.mb_recording_id,
+            "number": track.track_number,
+            "disc": track.disc_number,
         },
         # As text: a 64-bit mtime does not survive a JavaScript number.
         "mtime": str(path.stat().st_mtime_ns),

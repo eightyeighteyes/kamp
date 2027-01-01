@@ -15,6 +15,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createAlbumPage } from './harness/albumPage.mjs'
 import { withKamp, finish, sleep } from './harness/electron.mjs'
 import { createPage, stubFetch } from './harness/page.mjs'
 
@@ -208,51 +209,9 @@ await withKamp(async (app) => {
   // The library changed behind the renderer's back: reload to list it.
   await app.reload({ afterLoad: page.ready })
   await page.spyKeys()
-  await app.call(() => {
-    ;[...document.querySelectorAll('.view-tabs__group--left button')]
-      .find((b) => b.textContent.trim() === 'Library')
-      ?.click()
-    return true
-  })
-  const cardSel = '.view-pane--active .album-card'
-  if (
-    !(await until(
-      () =>
-        app.call(
-          (s, a) => [...document.querySelectorAll(s)].some((c) => c.textContent.includes(a)),
-          cardSel,
-          ALBUM
-        ),
-      30000
-    ))
-  ) {
-    await giveUp('the seeded album never showed in the Library')
-  }
-  await app.call(
-    (s, a) => {
-      ;[...document.querySelectorAll(s)].find((c) => c.textContent.includes(a)).click()
-      return true
-    },
-    cardSel,
-    ALBUM
-  )
-  if (
-    !(await until(() =>
-      app.call(() =>
-        [...document.querySelectorAll('.breadcrumb-edit-btn')].some((b) =>
-          b.textContent.includes('Edit tags')
-        )
-      )
-    ))
-  ) {
-    await giveUp('the album page never showed Edit tags')
-  }
-  await app.call(() => {
-    ;[...document.querySelectorAll('.breadcrumb-edit-btn')]
-      .find((b) => b.textContent.includes('Edit tags'))
-      .click()
-    return true
-  })
+  const albums = createAlbumPage(app, page)
+  await albums.openAlbum(ALBUM)
+  await albums.clickEdit('Quick edit')
   if (!(await app.waitForSelector(PILL, 'the MusicBrainz pill')))
     await giveUp('no MusicBrainz pill in edit mode')
 

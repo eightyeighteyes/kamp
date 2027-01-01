@@ -563,6 +563,28 @@ what Apply does, and the album page following a rename. Twelve mutants.
 - **"Never empty" needs an observer.** A `MutationObserver` keeps the fewest
   rows the page ever had; polling would miss one empty frame.
 
+### Worked example: KAMP-849 the advanced edit grid, where every failure is real
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp849_advanced_edit --controls
+```
+
+`scripts/drive_advanced_edit.mjs` records 16 checks on staging, undo, numbering,
+validation, saving and leaving. Fifteen mutants: every check has one that fails
+it, which `tests/test_harness_example_849.py` pins.
+
+- **Each check starts from `app.reload()`.** About two seconds each, and nothing
+  a broken check leaves staged can reach the next. Only Retry goes on from Save.
+- **The failing row fails in the daemon.** The driver moves the file's modified
+  time, and the batch answers `stale_file`. To show that a reload in between
+  doesn't hide it, the check proves that the grid read the album again first. A
+  scan that finds nothing new announces nothing, so the driver edits another
+  album to make the daemon say that the library changed.
+- **Type without the keys under test.** `edit()` clicks, types (`typeOver`) and
+  blurs, so a mutant of Tab or Enter fails only the check about them.
+- **`albumPage.mjs` opens an album's page**, for this driver and those of
+  KAMP-844 and KAMP-884.
+
 ### What is guaranteed, and how
 
 | Guard | Where | Test |

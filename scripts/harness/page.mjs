@@ -1,7 +1,7 @@
 // What a renderer driver needs on top of electron.mjs: real mouse and key
 // input, waits that say what the page looked like when they gave up, a stub
 // for the renderer's own requests, and key spies. Shared by the drivers of
-// KAMP-844, 846, 847 and 884; the Needs Review view's own helpers are in
+// KAMP-844, 846, 847, 849 and 884; the Needs Review view's own helpers are in
 // reviewPage.mjs.
 
 import { check, sleep } from './electron.mjs'
@@ -11,6 +11,7 @@ const KEY_SPECS = {
   ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
   ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
   ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
   Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
   ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
@@ -62,7 +63,7 @@ export async function stubFetch(
   const cors = [
     { name: 'Access-Control-Allow-Origin', value: '*' },
     { name: 'Access-Control-Allow-Headers', value: 'X-Kamp-Token, Content-Type' },
-    { name: 'Access-Control-Allow-Methods', value: 'GET, POST, OPTIONS' }
+    { name: 'Access-Control-Allow-Methods', value: 'GET, POST, PATCH, OPTIONS' }
   ]
   const reply = (requestId, status, body) =>
     app.send('Fetch.fulfillRequest', {
@@ -185,6 +186,12 @@ export async function createPage(app, { targets = [], stubState = () => null } =
     }
     await app.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
     await sleep(150)
+  }
+
+  /** Replace what the focused text field holds, as select-all and typing would. */
+  const typeOver = async (text) => {
+    await app.call(() => (document.activeElement.select(), true))
+    await app.send('Input.insertText', { text })
   }
 
   /**
@@ -337,5 +344,17 @@ export async function createPage(app, { targets = [], stubState = () => null } =
     }
   }
 
-  return { until, press, giveUp, realClick, text, exists, ready, spyKeys, spiedKeys, step }
+  return {
+    until,
+    press,
+    typeOver,
+    giveUp,
+    realClick,
+    text,
+    exists,
+    ready,
+    spyKeys,
+    spiedKeys,
+    step
+  }
 }

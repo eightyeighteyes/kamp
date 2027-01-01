@@ -191,11 +191,29 @@ def _tag_mp3(path: Path, artist: str, album: str, number: int, total: int) -> No
     tags.save(str(path))
 
 
+def _set_mp3_text(path: Path, **frames: str | None) -> None:
+    """Replace text frames by ID; None removes one. Every other tag is kept."""
+    tags = id3.ID3(str(path))
+    for frame, text in frames.items():
+        tags.delall(frame)
+        if text is not None:
+            tags.add(getattr(id3, frame)(encoding=3, text=text))
+    tags.save(str(path))
+
+
 def set_mp3_date(path: Path, date: str) -> None:
     """Replace one synthetic MP3's date (TDRC), e.g. a split-album case (KAMP-844)."""
-    tags = id3.ID3(str(path))
-    tags.setall("TDRC", [id3.TDRC(encoding=3, text=date)])
-    tags.save(str(path))
+    _set_mp3_text(path, TDRC=date)
+
+
+def set_mp3_artist(path: Path, artist: str) -> None:
+    """Replace one synthetic MP3's track artist, not its album artist (KAMP-849)."""
+    _set_mp3_text(path, TPE1=artist)
+
+
+def set_mp3_numbers(path: Path, *, track: str | None, disc: str | None) -> None:
+    """Replace one synthetic MP3's ``n/total`` tags; None leaves it without (KAMP-849)."""
+    _set_mp3_text(path, TRCK=track, TPOS=disc)
 
 
 def set_mp3_mbids(path: Path, *, release: str, recording: str) -> None:

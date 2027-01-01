@@ -660,6 +660,7 @@ test('undo takes the album out of the tally, and forgets what was written', asyn
   t.session.undoReview()
   await t.settle()
   assert.deepEqual(t.state().sorted, {})
+  await t.session.openReview(1) // the view reads the selection
   t.replies.set('accept 1', WROTE_NOTHING)
   t.session.acceptReview(1)
   await t.settle()

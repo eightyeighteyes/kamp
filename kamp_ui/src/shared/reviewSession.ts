@@ -207,6 +207,9 @@ export function createReviewSession({
   const NOT_IN_A_READ = -1
   // Album names, for a message about one that is no longer listed.
   const names = new Map<number, string>()
+  // Albums this run of Kamp has written tags to and not undone (KAMP-852): a
+  // later retry or dismissal that writes nothing still leaves them fixed.
+  const wrote = new Set<number>()
   // How many albums the message that is showing or waiting speaks for.
   let left = { key: 0, count: 0 }
   const enqueue = serialQueue()
@@ -249,16 +252,33 @@ export function createReviewSession({
       .map((g) => ({ ...g, items: g.items.filter((r) => !gone(r.id)) }))
       .filter((g) => g.items.length > 0)
 
-  /** Take a filed album off the list without waiting for the next read. */
-  const remove = (id: number): void => {
+  /** The tally without *ids*: they are back on a list, or were never filed. */
+  const uncounted = (
+    sorted: ReviewsState['sorted'],
+    ids: ReadonlySet<number>
+  ): ReviewsState['sorted'] =>
+    Object.fromEntries(Object.entries(sorted).filter(([id]) => !ids.has(Number(id))))
+
+  /** What filing *id* now amounts to. *item* is the one loaded, if any: its last
+   * accept shows what a reply that never arrived had written. */
+  const filingOf = (id: number, item: ReviewItem | null | undefined): Filing =>
+    wrote.has(id) || item?.last_apply?.some((r) => r.status === 'written') ? 'fixed' : 'kept'
+
+  /**
+   * Take an album off the list without waiting for the next read. With
+   * *filing* the user filed it, and it is counted in the same change, so the
+   * list is never seen empty with its last album uncounted.
+   */
+  const remove = (id: number, filing?: Filing): void => {
     filed.set(id, seq.list)
-    set((s) =>
-      relist(
+    set((s) => ({
+      ...relist(
         s,
         without(s.served, (x) => x === id),
         s.skipped.filter((x) => x !== id)
-      )
-    )
+      ),
+      ...(filing && { sorted: { ...s.sorted, [id]: filing } })
+    }))
   }
 
   const patchEntry = (id: number, change: (e: ReviewEntry) => ReviewEntry): void =>
@@ -423,9 +443,10 @@ export function createReviewSession({
       return noAnswer(id, key, name)
     }
     const out = acceptOutcome(reply)
+    if ((out.kind === 'filed' || out.kind === 'partial') && out.wrote) wrote.add(id)
     if (out.kind === 'filed') {
       settle(key, id, out.wrote ? 'undo' : 'reopen')
-      remove(id)
+      remove(id, filingOf(id, item))
       return { kind: 'filed', text: filedText('Filed', leftOver()) }
     }
     if (out.kind === 'partial') {
@@ -475,8 +496,9 @@ export function createReviewSession({
       return noAnswer(id, key, name)
     }
     if (reply.ok) {
+      const filing = filingOf(id, get().entries[id]?.item)
       settle(key, id, 'restore')
-      remove(id)
+      remove(id, filing)
       return { kind: 'filed', text: filedText('Dismissed', leftOver()) }
     }
     settle(key, id, null)
@@ -599,6 +621,7 @@ export function createReviewSession({
     let problems = 0
     let refusal = ''
     let retry: UndoEntry['steps'] = []
+    const undone = new Set<number>()
     for (const step of entry.steps) {
       if (step.call === null) continue
       const { id } = step
@@ -611,6 +634,9 @@ export function createReviewSession({
         refusal = `${nameOf(id)}: ${out.message}`
         if (out.again) retry = [...retry, step]
       } else {
+        // A restore reverts no tags, so what was written still counts.
+        if (step.call === 'undo' || step.call === 'reopen') wrote.delete(id)
+        if (step.call !== 'unskip') undone.add(id)
         problems += out.problems
         if (out.listed) back.push(id)
         // Its tags changed while it was dismissed.
@@ -625,6 +651,8 @@ export function createReviewSession({
     }))
     for (const id of back) filed.delete(id)
     if (back.length > 0) await showAgain(back[0])
+    // After the list is back, so it is not seen empty with the tally gone.
+    set((s) => ({ sorted: uncounted(s.sorted, undone) }))
     tell(refusal || undoneText(back.length, problems))
   }
 
@@ -689,6 +717,8 @@ export function createReviewSession({
           : []
         set((s) => ({
           ...relist(s, served),
+          // Listed as open again, so it is not sorted after all.
+          ...(filter === 'open' && { sorted: uncounted(s.sorted, listed) }),
           loaded: true,
           failed: false,
           receivedAt: now()
@@ -779,7 +809,8 @@ export function createReviewSession({
               ...e,
               steps: e.steps.filter((x) => !(x.id === id && x.call === 'restore'))
             }))
-            .filter((e) => e.steps.length > 0)
+            .filter((e) => e.steps.length > 0),
+          sorted: uncounted(s.sorted, new Set([id]))
         }))
         remove(id)
         tell(out.listed ? 'Restored. The album is back on the list.' : leftListText(1))

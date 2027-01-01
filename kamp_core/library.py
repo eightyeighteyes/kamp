@@ -66,9 +66,11 @@ from .recheck import LibraryTrackRow
 # KAMP-836: one copy of the KAMP-789 guards, shared with the import repair's
 # writer. tag_writer imports only album_tags/album_normalizer/tag_reader, so
 # this can't cycle back into library.
+from .album_normalizer import PatchValue
 from .mp3_recording_mbid import read_recording_mbid, set_recording_mbid
 from .tag_writer import load_id3_for_write as _load_id3_for_write
 from .tag_writer import require_existing_file as _require_existing_file
+from .tag_writer import write_track_fields
 
 logger = logging.getLogger(__name__)
 
@@ -15476,9 +15478,14 @@ def write_artist_to_file(path: Path, artist: str) -> None:
 
 
 def write_album_tags_to_file(
-    path: Path, album: str, album_artist: str, artist: str | None = None
+    path: Path,
+    album: str | None,
+    album_artist: str | None,
+    artist: str | None = None,
 ) -> None:
     """Write album and album_artist tags to an audio file without touching other tags.
+
+    None leaves a tag alone.
 
     artist, when provided, also updates the per-track artist tag (TPE1 / ©ART /
     ARTIST).  Pass it when track.artist matched the old album_artist so that
@@ -15488,8 +15495,10 @@ def write_album_tags_to_file(
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         tags = _load_id3_for_write(path)
-        tags["TALB"] = id3.TALB(encoding=3, text=album)
-        tags["TPE2"] = id3.TPE2(encoding=3, text=album_artist)
+        if album is not None:
+            tags["TALB"] = id3.TALB(encoding=3, text=album)
+        if album_artist is not None:
+            tags["TPE2"] = id3.TPE2(encoding=3, text=album_artist)
         if artist is not None:
             tags["TPE1"] = id3.TPE1(encoding=3, text=artist)
         tags.save(str(path))
@@ -15497,8 +15506,10 @@ def write_album_tags_to_file(
         audio = mutagen.mp4.MP4(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["\xa9alb"] = [album]  # type: ignore[index]
-        audio.tags["aART"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["\xa9alb"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["aART"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["\xa9ART"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15506,8 +15517,10 @@ def write_album_tags_to_file(
         audio = mutagen.flac.FLAC(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["ALBUM"] = [album]  # type: ignore[index]
-        audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["ALBUM"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["ARTIST"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15515,8 +15528,10 @@ def write_album_tags_to_file(
         audio = mutagen.oggvorbis.OggVorbis(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["ALBUM"] = [album]  # type: ignore[index]
-        audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["ALBUM"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["ARTIST"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15599,8 +15614,10 @@ def write_meta_tags_to_file(
         if genre_list is not None:
             if genre_list:
                 audio.tags["GENRE"] = genre_list  # type: ignore[index]
-            else:
-                audio.tags.pop("GENRE", None)  # type: ignore[union-attr]
+            elif "GENRE" in audio.tags:  # type: ignore[operator]
+                # Not pop(key, None): a Vorbis comment's pop takes no default,
+                # so clearing the genres of a FLAC or OGG raised TypeError.
+                del audio.tags["GENRE"]  # type: ignore[union-attr]
         if label is not None:
             audio.tags["LABEL"] = [label]  # type: ignore[index]
         if release_date is not None:
@@ -15645,6 +15662,80 @@ def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
         audio.save()
     else:
         raise ValueError(f"Unsupported format for MBID tag write: {path.suffix}")
+
+
+def write_number_tags_to_file(
+    path: Path, *, track_number: int | None = None, disc_number: int | None = None
+) -> None:
+    """Write a track and/or disc number without touching other tags (KAMP-848).
+
+    The import repair's writer does the work, because it is the one that keeps
+    the totals ("3/12" stays "/12"). Its strict ID3 load comes with it: a
+    damaged header raises ``TagWriteRefused`` instead of being started over.
+    """
+    fields: dict[str, PatchValue] = {}
+    if track_number is not None:
+        fields["track_number"] = track_number
+    if disc_number is not None:
+        fields["disc_number"] = disc_number
+    write_track_fields(path, fields)
+
+
+#: The ``tracks`` columns (plus the ``genres`` list) write_fields_to_file takes.
+FILE_FIELDS: tuple[str, ...] = (
+    "title",
+    "artist",
+    "album",
+    "album_artist",
+    "release_date",
+    "label",
+    "genres",
+    "mb_release_id",
+    "mb_recording_id",
+    "track_number",
+    "disc_number",
+)
+_META_FIELDS = ("genres", "label", "release_date", "mb_release_id")
+
+
+def write_fields_to_file(path: Path, fields: Mapping[str, Any]) -> None:
+    """Write *fields* (:data:`FILE_FIELDS` names) to an audio file's tags.
+
+    The one place an in-app edit reaches a file (KAMP-848): the single-field
+    endpoints, the batch and the deferred-op drain all call it. None means
+    "leave alone", as it does for the writers below. Tags only, never a rename.
+
+    Numbers go first: theirs is the only strict ID3 load, so a damaged header
+    is refused before another writer starts a fresh tag block over it.
+    """
+    unknown = sorted(fields.keys() - set(FILE_FIELDS))
+    if unknown:
+        raise ValueError(f"cannot write {unknown}; writable: {FILE_FIELDS}")
+    given = {name: value for name, value in fields.items() if value is not None}
+
+    if "track_number" in given or "disc_number" in given:
+        write_number_tags_to_file(
+            path,
+            track_number=given.get("track_number"),
+            disc_number=given.get("disc_number"),
+        )
+    if "album" in given or "album_artist" in given:
+        write_album_tags_to_file(
+            path,
+            given.get("album"),
+            given.get("album_artist"),
+            artist=given.get("artist"),
+        )
+    elif "artist" in given:
+        write_artist_to_file(path, given["artist"])
+    if "title" in given:
+        write_title_to_file(path, given["title"])
+    if any(name in given for name in _META_FIELDS):
+        write_meta_tags_to_file(
+            path, **{name: given.get(name) for name in _META_FIELDS}
+        )
+    if "mb_recording_id" in given:
+        write_track_mbid_to_file(path, mb_recording_id=given["mb_recording_id"])
 
 
 def _read_tags(path: Path) -> Track | None:

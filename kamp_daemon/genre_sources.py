@@ -316,7 +316,7 @@ def enrich_album_genres(
         to_apply,
         len(tracks),
     )
-    from kamp_core.library import write_meta_tags_to_file  # noqa: PLC0415
+    from kamp_core.library import write_fields_to_file  # noqa: PLC0415
 
     with _ENRICH_LOCK:
         index.apply_genres([t.id for t in tracks], to_apply, mode="merge")
@@ -331,7 +331,12 @@ def enrich_album_genres(
                 continue
             names = [g.strip() for g in merged.genre.split(";") if g.strip()]
             try:
-                write_meta_tags_to_file(Path(merged.file_path), genres=names)
+                write_fields_to_file(Path(merged.file_path), {"genres": names})
+                # An edit deferred for playback holds the pre-merge genres, and
+                # its drain would drop the ones just added (KAMP-848).
+                index.forget_deferred_fields(
+                    track.id, ["genres"], Path(merged.file_path)
+                )
             except Exception as exc:  # noqa: BLE001 — best-effort file write
                 logger.warning(
                     "genre enrich: file write failed for %s (best-effort): %s",

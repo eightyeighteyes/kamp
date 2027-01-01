@@ -13,7 +13,7 @@ import sys
 import threading
 import time as _time
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +49,7 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from . import curation_review as cr
+from .deferred_ops import merge_payloads, op_type_for, without_written
 from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
@@ -66,9 +67,11 @@ from .recheck import LibraryTrackRow
 # KAMP-836: one copy of the KAMP-789 guards, shared with the import repair's
 # writer. tag_writer imports only album_tags/album_normalizer/tag_reader, so
 # this can't cycle back into library.
+from .album_normalizer import PatchValue
 from .mp3_recording_mbid import read_recording_mbid, set_recording_mbid
 from .tag_writer import load_id3_for_write as _load_id3_for_write
 from .tag_writer import require_existing_file as _require_existing_file
+from .tag_writer import write_track_fields
 
 logger = logging.getLogger(__name__)
 
@@ -1681,6 +1684,30 @@ def _retire_conn(
         # thread that owned this connection is already gone. Note that closing
         # with an open write transaction rolls it back silently.
         pass
+
+
+#: What apply_tag_edits may set: the tag columns, plus the ``genres`` list.
+_EDIT_COLUMNS = frozenset(
+    {
+        "title",
+        "artist",
+        "album",
+        "album_artist",
+        "release_date",
+        "label",
+        "genres",
+        "track_number",
+        "disc_number",
+    }
+)
+#: The magic-playlist criteria each of them can change.
+_MAGIC_FIELDS = {
+    "artist": "track.artist",
+    "album": "track.album",
+    "album_artist": "track.album_artist",
+    "release_date": "track.year",
+    "genres": "track.genre",
+}
 
 
 class LibraryIndex:
@@ -5961,6 +5988,7 @@ class LibraryIndex:
                     dataclasses.replace(self._accept_of(review_id), writes=()),
                 )
             written = [r.track_id for r in results if r.reread is not None]
+            self._forget_deferred_review_writes(results)
             current = self._current_track_hashes(written)
             self._conn.executemany(
                 "UPDATE curation_review_tracks SET state_hash = ?"
@@ -6238,6 +6266,21 @@ class LibraryIndex:
             missing=missing,
         )
 
+    def _forget_deferred_review_writes(
+        self, results: "Sequence[cr.UndoTrackResult | cr.AcceptTrackResult]"
+    ) -> None:
+        """An accept or undo wrote these files directly: pending ops lose them.
+
+        A locked file is never written by either, but an op can outlive its
+        lock (a failed drain waiting for its retry). Caller's transaction.
+        """
+        for r in results:
+            names = r.restored if isinstance(r, cr.UndoTrackResult) else r.written
+            if r.reread is not None and names:
+                self._forget_deferred_fields_locked(
+                    r.track_id, names, r.reread.file_path
+                )
+
     def finish_apply(
         self,
         review_id: int,
@@ -6325,6 +6368,7 @@ class LibraryIndex:
                         cr.ReviewChange(r.track_id, name, previous, new, source),
                     )
             written = [r.track_id for r in results if r.reread is not None]
+            self._forget_deferred_review_writes(results)
             current = self._current_track_hashes(written)
             self._conn.executemany(
                 "UPDATE curation_review_tracks SET state_hash = ?"
@@ -11685,6 +11729,9 @@ class LibraryIndex:
                     "UPDATE albums SET album_artist = ?, album = ? WHERE id = ?",
                     (new_album_artist, new_album, album_id),
                 )
+            elif new_album and touched:
+                # Tracks without an album tag have no row to rename (KAMP-848).
+                self._link_to_new_album(touched, new_album_artist, new_album)
             self._record_edit_tag_sources(tag_sources, touched)
             self._rebuild_fts()
             self._conn.commit()
@@ -11693,6 +11740,108 @@ class LibraryIndex:
             self._drop_review_notice()
             raise
         self._flush_review_notice()
+
+    def _link_to_new_album(
+        self, track_ids: list[int], album_artist: str, album: str
+    ) -> None:
+        """Give *track_ids* the albums row a scan of their new tags would make.
+
+        A plain INSERT: an album of that name raises IntegrityError, the same
+        collision renaming onto it does. Caller's transaction.
+        """
+        if album_artist and album_artist != "Various Artists":
+            self._conn.execute(
+                "INSERT OR IGNORE INTO artists (name) VALUES (?)", (album_artist,)
+            )
+        album_id = int(
+            self._conn.execute(
+                "INSERT INTO albums (album_artist, album, artist_id) VALUES (?, ?,"
+                " (SELECT id FROM artists WHERE name = ? COLLATE NOCASE))",
+                (album_artist, album, album_artist),
+            ).lastrowid
+            or 0
+        )
+        self._conn.executemany(
+            "UPDATE tracks SET album_id = ? WHERE id = ?",
+            [(album_id, tid) for tid in track_ids],
+        )
+        self._refresh_album_aggregates([album_id])
+
+    def local_album_tracks(self, track: Track) -> list[Track]:
+        """Every track with a local file in *track*'s album, itself included.
+
+        What a batch must hold to rename the album (KAMP-848). Streaming
+        tracks have no file to move, so they don't count. Tracks without an
+        album tag have no albums row; the ones sharing the exact same album
+        artist are the group a rename of that empty album would mean.
+        """
+        where, args = (
+            ("album_id = ?", (track.album_id,))
+            if track.album_id
+            else (
+                "album_id IS NULL AND album = ? AND album_artist = ?",
+                (track.album, track.album_artist),
+            )
+        )
+        rows = self._conn.execute(
+            f"SELECT * FROM tracks_with_stats WHERE {where}"
+            " ORDER BY disc_number, track_number",
+            args,
+        ).fetchall()
+        return [t for t in map(_row_to_track, rows) if not t.is_remote]
+
+    def apply_tag_edits(
+        self,
+        edits: Mapping[int, Mapping[str, Any]],
+        *,
+        tag_sources: "TagSourceChanges | None" = None,
+    ) -> None:
+        """Record tag-only edits of several tracks in one transaction (KAMP-848).
+
+        *edits* maps a track id to ``{column: value}``, with ``genres`` as a
+        list. DB only: the files are written already, or a deferred op owes
+        them. Never moves a track between albums, so a changed album name
+        belongs to :meth:`rename_album_tracks_bulk`.
+
+        Everything that follows from a tag change lands in the same commit:
+        the album's aggregates, the search index, *tag_sources* (KAMP-840)
+        and the review stale check (KAMP-841).
+        """
+        unknown = {n for values in edits.values() for n in values} - _EDIT_COLUMNS
+        if unknown:
+            raise ValueError(f"cannot record {sorted(unknown)}")
+        if not edits:
+            return
+
+        def body() -> None:
+            for track_id, values in edits.items():
+                columns = {n: v for n, v in values.items() if n != "genres"}
+                if columns:
+                    # Names come from _EDIT_COLUMNS, never from the caller.
+                    assigned = ", ".join(f"{name} = ?" for name in columns)
+                    self._conn.execute(
+                        f"UPDATE tracks SET {assigned} WHERE id = ?",
+                        (*columns.values(), track_id),
+                    )
+                if "genres" in values:
+                    self._set_track_genres(track_id, list(values["genres"]))
+            ids = list(edits)
+            self._refresh_album_aggregates(
+                sorted(set(self._album_ids_of(ids).values()))
+            )
+            self._record_edit_tag_sources(tag_sources, ids)
+            for track_id in ids:
+                self._refresh_track_fts_row(track_id)
+
+        self._in_write_txn(body)
+        fields = {
+            _MAGIC_FIELDS[n]
+            for values in edits.values()
+            for n in values
+            if n in _MAGIC_FIELDS
+        }
+        if fields and self.on_fields_changed:
+            self.on_fields_changed(fields)
 
     # ------------------------------------------------------------------
     # Deferred ops (KAMP-309)
@@ -11714,6 +11863,69 @@ class LibraryIndex:
         )
         self._conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
+
+    def merge_deferred_op(self, track_id: int, payload: Mapping[str, Any]) -> int:
+        """Queue *payload* on top of what *track_id* still has pending (KAMP-848).
+
+        The one way an edit is deferred. Read and replace share a write
+        transaction, or two edits landing together would each merge into the
+        same old row and one would be lost. Returns the row id; the attempt
+        count starts over, because this is a new edit.
+        """
+
+        def body() -> int:
+            merged = merge_payloads(self.deferred_payload(track_id) or {}, payload)
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO deferred_ops"
+                " (op_type, track_id, payload_json, created_at) VALUES (?,?,?,?)",
+                (op_type_for(merged), track_id, json.dumps(merged), _time.time()),
+            )
+            return int(cur.lastrowid or 0)
+
+        op_id: int = self._in_write_txn(body)
+        return op_id
+
+    def forget_deferred_fields(
+        self, track_id: int, names: Collection[str], path: Path
+    ) -> None:
+        """Drop *names* from *track_id*'s pending op: the file, at *path*, has them.
+
+        Call it after every direct tag write (KAMP-848), or the drain restores
+        the older value. Costs one indexed read when nothing is pending.
+        """
+        if self.deferred_payload(track_id) is None:
+            return
+        self._in_write_txn(
+            lambda: self._forget_deferred_fields_locked(track_id, names, path)
+        )
+
+    def _forget_deferred_fields_locked(
+        self, track_id: int, names: Collection[str], path: Path
+    ) -> None:
+        """:meth:`forget_deferred_fields` inside the caller's transaction."""
+        payload = self.deferred_payload(track_id)
+        if payload is None:
+            return
+        left = without_written(payload, names, path)
+        if left is None:
+            self._conn.execute("DELETE FROM deferred_ops WHERE track_id=?", (track_id,))
+        elif left != payload:
+            self._conn.execute(
+                "UPDATE deferred_ops SET op_type=?, payload_json=? WHERE track_id=?",
+                (op_type_for(left), json.dumps(left), track_id),
+            )
+
+    def deferred_payload(self, track_id: int) -> dict[str, Any] | None:
+        """What *track_id* still owes its file (see ``deferred_ops``), or None."""
+        row = self._conn.execute(
+            "SELECT payload_json FROM deferred_ops WHERE track_id=?", (track_id,)
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def local_file_path(self, track_id: int) -> Path | None:
+        """Where *track_id*'s file is now, or None when it has no local file."""
+        sources = self._file_sources([track_id])
+        return Path(sources[0][1]) if sources else None
 
     def pending_deferred_ops_for_track(self, track_id: int) -> list[DeferredOp]:
         """Return pending ops for *track_id* in insertion order."""
@@ -11795,30 +12007,6 @@ class LibraryIndex:
             "UPDATE deferred_ops SET attempts=attempts+1, last_error=? WHERE id=?",
             (error, op_id),
         )
-        self._conn.commit()
-
-    def rewrite_deferred_op_old_path(
-        self, track_id: int, old_path_str: str, new_path_str: str
-    ) -> None:
-        """Update pending deferred_op payloads whose old_path matches *old_path_str*.
-
-        Called after a per-file move in an album rename so that any previously
-        queued op for the same track still points to the file's new location.
-        """
-        import json as _json
-
-        rows = self._conn.execute(
-            "SELECT id, payload_json FROM deferred_ops WHERE track_id=?",
-            (track_id,),
-        ).fetchall()
-        for row in rows:
-            payload = _json.loads(row["payload_json"])
-            if payload.get("old_path") == old_path_str:
-                payload["old_path"] = new_path_str
-                self._conn.execute(
-                    "UPDATE deferred_ops SET payload_json=? WHERE id=?",
-                    (_json.dumps(payload), row["id"]),
-                )
         self._conn.commit()
 
     def list_pending_deferred_ops_summary(self) -> list[dict[str, Any]]:
@@ -15476,9 +15664,14 @@ def write_artist_to_file(path: Path, artist: str) -> None:
 
 
 def write_album_tags_to_file(
-    path: Path, album: str, album_artist: str, artist: str | None = None
+    path: Path,
+    album: str | None,
+    album_artist: str | None,
+    artist: str | None = None,
 ) -> None:
     """Write album and album_artist tags to an audio file without touching other tags.
+
+    None leaves a tag alone.
 
     artist, when provided, also updates the per-track artist tag (TPE1 / ©ART /
     ARTIST).  Pass it when track.artist matched the old album_artist so that
@@ -15488,8 +15681,10 @@ def write_album_tags_to_file(
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         tags = _load_id3_for_write(path)
-        tags["TALB"] = id3.TALB(encoding=3, text=album)
-        tags["TPE2"] = id3.TPE2(encoding=3, text=album_artist)
+        if album is not None:
+            tags["TALB"] = id3.TALB(encoding=3, text=album)
+        if album_artist is not None:
+            tags["TPE2"] = id3.TPE2(encoding=3, text=album_artist)
         if artist is not None:
             tags["TPE1"] = id3.TPE1(encoding=3, text=artist)
         tags.save(str(path))
@@ -15497,8 +15692,10 @@ def write_album_tags_to_file(
         audio = mutagen.mp4.MP4(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["\xa9alb"] = [album]  # type: ignore[index]
-        audio.tags["aART"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["\xa9alb"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["aART"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["\xa9ART"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15506,8 +15703,10 @@ def write_album_tags_to_file(
         audio = mutagen.flac.FLAC(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["ALBUM"] = [album]  # type: ignore[index]
-        audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["ALBUM"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["ARTIST"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15515,8 +15714,10 @@ def write_album_tags_to_file(
         audio = mutagen.oggvorbis.OggVorbis(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["ALBUM"] = [album]  # type: ignore[index]
-        audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
+        if album is not None:
+            audio.tags["ALBUM"] = [album]  # type: ignore[index]
+        if album_artist is not None:
+            audio.tags["ALBUMARTIST"] = [album_artist]  # type: ignore[index]
         if artist is not None:
             audio.tags["ARTIST"] = [artist]  # type: ignore[index]
         audio.save()
@@ -15599,8 +15800,10 @@ def write_meta_tags_to_file(
         if genre_list is not None:
             if genre_list:
                 audio.tags["GENRE"] = genre_list  # type: ignore[index]
-            else:
-                audio.tags.pop("GENRE", None)  # type: ignore[union-attr]
+            elif "GENRE" in audio.tags:  # type: ignore[operator]
+                # Not pop(key, None): a Vorbis comment's pop takes no default,
+                # so clearing the genres of a FLAC or OGG raised TypeError.
+                del audio.tags["GENRE"]  # type: ignore[union-attr]
         if label is not None:
             audio.tags["LABEL"] = [label]  # type: ignore[index]
         if release_date is not None:
@@ -15645,6 +15848,80 @@ def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
         audio.save()
     else:
         raise ValueError(f"Unsupported format for MBID tag write: {path.suffix}")
+
+
+def write_number_tags_to_file(
+    path: Path, *, track_number: int | None = None, disc_number: int | None = None
+) -> None:
+    """Write a track and/or disc number without touching other tags (KAMP-848).
+
+    The import repair's writer does the work, because it is the one that keeps
+    the totals ("3/12" stays "/12"). Its strict ID3 load comes with it: a
+    damaged header raises ``TagWriteRefused`` instead of being started over.
+    """
+    fields: dict[str, PatchValue] = {}
+    if track_number is not None:
+        fields["track_number"] = track_number
+    if disc_number is not None:
+        fields["disc_number"] = disc_number
+    write_track_fields(path, fields)
+
+
+#: The ``tracks`` columns (plus the ``genres`` list) write_fields_to_file takes.
+FILE_FIELDS: tuple[str, ...] = (
+    "title",
+    "artist",
+    "album",
+    "album_artist",
+    "release_date",
+    "label",
+    "genres",
+    "mb_release_id",
+    "mb_recording_id",
+    "track_number",
+    "disc_number",
+)
+_META_FIELDS = ("genres", "label", "release_date", "mb_release_id")
+
+
+def write_fields_to_file(path: Path, fields: Mapping[str, Any]) -> None:
+    """Write *fields* (:data:`FILE_FIELDS` names) to an audio file's tags.
+
+    The one place an in-app edit reaches a file (KAMP-848): the single-field
+    endpoints, the batch and the deferred-op drain all call it. None means
+    "leave alone", as it does for the writers below. Tags only, never a rename.
+
+    Numbers go first: theirs is the only strict ID3 load, so a damaged header
+    is refused before another writer starts a fresh tag block over it.
+    """
+    unknown = sorted(fields.keys() - set(FILE_FIELDS))
+    if unknown:
+        raise ValueError(f"cannot write {unknown}; writable: {FILE_FIELDS}")
+    given = {name: value for name, value in fields.items() if value is not None}
+
+    if "track_number" in given or "disc_number" in given:
+        write_number_tags_to_file(
+            path,
+            track_number=given.get("track_number"),
+            disc_number=given.get("disc_number"),
+        )
+    if "album" in given or "album_artist" in given:
+        write_album_tags_to_file(
+            path,
+            given.get("album"),
+            given.get("album_artist"),
+            artist=given.get("artist"),
+        )
+    elif "artist" in given:
+        write_artist_to_file(path, given["artist"])
+    if "title" in given:
+        write_title_to_file(path, given["title"])
+    if any(name in given for name in _META_FIELDS):
+        write_meta_tags_to_file(
+            path, **{name: given.get(name) for name in _META_FIELDS}
+        )
+    if "mb_recording_id" in given:
+        write_track_mbid_to_file(path, mb_recording_id=given["mb_recording_id"])
 
 
 def _read_tags(path: Path) -> Track | None:

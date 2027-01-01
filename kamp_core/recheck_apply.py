@@ -140,6 +140,7 @@ def apply_recheck(
         rereads = [t for t in out["rereads"].values() if t is not None]
         if rereads:
             index.upsert_many(rereads)
+        _forget_deferred(index, unit, root, written)
         review = out.get("review")
         if review is not None:
             result["review"] = _save_review(index, unit, review, out)
@@ -151,6 +152,27 @@ def apply_recheck(
             index.release_recheck_claims(claims)
         except Exception:
             logger.warning("Releasing Re-check's review claims failed", exc_info=True)
+
+
+def _forget_deferred(
+    index: "LibraryIndex",
+    unit: RecheckUnit,
+    root: Path,
+    written: Iterable[tuple[str, str]],
+) -> None:
+    """Drop what the apply wrote from any tag op still pending (KAMP-848).
+
+    Re-check skips a unit with a pending op when it plans, but an edit can be
+    deferred between the preview and the apply, and its drain would then put
+    the older value back.
+    """
+    by_file: dict[str, set[str]] = {}
+    for rel, name in written:
+        by_file.setdefault(rel, set()).add(name)
+    for rel, names in by_file.items():
+        tid = unit.track_id_of(rel)
+        if tid is not None:
+            index.forget_deferred_fields(tid, names, root / rel)
 
 
 def _save_review(

@@ -232,6 +232,16 @@ Retagging one side of a split album (two album-artist spellings) moves its track
 - **Not done here:** an auto-fix leaves an existing active review in place (now stale).
 - **`creates_review` is what the outcome asks for, not what happens (KAMP-884).** A review the user dismissed stays dismissed while its evidence is the same. The server's preview adds `review_dismissed`, and the apply result adds `review` (`open`, `dismissed`, `not_saved`). `recheck_apply.stays_dismissed` is the one rule for both. It stays out of `plan.to_json`, so the token does not change.
 
+## Writing many tracks' tags in one request — KAMP-848
+`POST /api/v1/tracks/batch-tags`: `tag_edit.py` (pure rules), `batch_tags.py` (the run), and the quick-edit renames shared as `_retitle`/`_rename_album` in `server.py`. Every in-app tag write goes through `library.write_fields_to_file`.
+- **A deferred op is merged, never replaced.** `deferred_ops` is UNIQUE(track_id), and the old `INSERT OR REPLACE` lost the first of two edits to a playing track. Queue with `merge_deferred_op`. One payload holds everything the file is owed, and its key table is at the top of `deferred_ops.py`.
+- **A direct write must forget what it wrote from a pending op** (`forget_deferred_fields`). An op can outlive its lock (a failed drain retries), and it then puts the old value back over the newer one. Any new writer of a library file's tags needs the call. Accept, undo, Re-check and the genre enrich have it too.
+- **A merged dict with a `None` in it masks the real value.** The drain built `{**fields, "title": payload.get("title")}`, so a title held in `fields` was written as "leave alone" and the op completed. Only the "file disagrees, library doesn't" test saw it.
+- **The drain finds its file through the DB,** not the payload's `old_path`, which is wrong once an earlier attempt moved the file.
+- **"Did it land" is a read-back, and "may it be written" is a stat right before the write.** Numbers need the raw reader: the scanner reads a missing disc as 1.
+- **Renaming a folder moves everything in it.** An album over two folders has their common parent as its folder. The batch checks for other audio first (`_only_audio_in`); the quick edit does not.
+- **Creating a folder costs one extra scan.** The event is on the new folder's parent, which no suppression covers. Count scans on a rename inside an existing folder.
+
 ## DDL that runs on every open is atomic — KAMP-873
 `LibraryIndex.__init__` runs in every spawn worker (the pipeline, the Bandcamp sync, Re-check), so anything it does on every open must hold up when several processes open the DB at once. The `tracks_with_stats` rebuild was `executescript("DROP …; CREATE …")`, two autocommit statements. Four pipelines opening together interleaved, one failed with "view tracks_with_stats already exists", and that pipeline ran with no index. The import then recorded `import` for everything MusicBrainz wrote.
 - **A DROP + CREATE pair goes in one `BEGIN IMMEDIATE`, never in `executescript`,** which COMMITs first and autocommits each statement. Read the `PRAGMA table_info` inputs inside the lock, or a peer's migration can slip in between the read and the CREATE.

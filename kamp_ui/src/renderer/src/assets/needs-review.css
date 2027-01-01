@@ -326,10 +326,6 @@
   padding-left: 16px;
 }
 
-.modal-body.review-confirm__body {
-  color: var(--text);
-}
-
 /* The album page's toast sits inside its view; this one is the window's, above
    the transport, clear of the flash toast in the corner. */
 .review-toast {

@@ -31,7 +31,7 @@ import {
 } from './harness/reviewPage.mjs'
 
 const [PYTHON, MUSIC] = process.argv.slice(2)
-const DIALOG = '[data-review-confirm]'
+const DIALOG = '[data-confirm]'
 
 // Check names: each appears exactly once (tests/test_harness_example_847.py).
 const ENTER =
@@ -473,7 +473,7 @@ await withKamp(async (app) => {
     await openRange()
     const since = mark()
     await press('Enter')
-    const asked = await exists('[data-review-confirm="3"]')
+    const asked = await exists('[data-confirm="review-3"]')
     const title = await text(`${DIALOG} h2`)
     const onCancel = await app.call(() => document.activeElement?.textContent === 'Cancel')
     await press('Escape')
@@ -496,7 +496,7 @@ await withKamp(async (app) => {
     await openRange()
     const since = mark()
     await press('Enter', { held: 10 })
-    const asking = await exists('[data-review-confirm="3"]')
+    const asking = await exists('[data-confirm="review-3"]')
     const nothing = calls(since).length === 0
     await press('Escape')
     return result({ asking, nothing }, { calls: calls(since) })
@@ -534,7 +534,7 @@ await withKamp(async (app) => {
     await openRange()
     await press('Enter')
     const since = mark()
-    await realClick('[data-review-confirm-yes]')
+    await realClick('[data-confirm-yes]')
     const filed = await until(async () => (await said())?.startsWith('Filed 3.'), 20000)
     const sent = stub.paused.slice(since)
     const read = ids.every((id) => {

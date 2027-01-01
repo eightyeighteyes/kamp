@@ -179,6 +179,10 @@
   line-height: 1.5;
 }
 
+.modal-body.confirm-dialog__body {
+  color: var(--text);
+}
+
 .modal-actions {
   display: flex;
   flex-wrap: wrap;

@@ -149,6 +149,12 @@ print(seen[0] if seen else "NOT-RUN")
 """
 
 
+_SEEN_AGENT = "musicbrainzngs.musicbrainz._useragent"
+_SEEN_MARKER = (
+    "getattr(musicbrainzngs.musicbrainz._safe_read, '_kamp_logs_refusals', False)"
+)
+
+
 def _agent_seen_by(shim: str) -> str:
     out = subprocess.run(
         [sys.executable, "-c", shim],
@@ -168,3 +174,11 @@ class TestWorkersApplyTheIdentity:
     )
     def test_real_worker_entry_sends_the_product_agent(self, shim: str) -> None:
         assert _agent_seen_by(shim) == mb_identity.user_agent()
+
+    @pytest.mark.parametrize(
+        "shim", [_PIPELINE_SHIM, _EXTENSION_SHIM], ids=["pipeline", "extension"]
+    )
+    def test_real_worker_entry_logs_musicbrainz_refusals(self, shim: str) -> None:
+        # KAMP-892: a spawn child starts unwrapped, like it starts unnamed.
+        assert _SEEN_AGENT in shim
+        assert _agent_seen_by(shim.replace(_SEEN_AGENT, _SEEN_MARKER)) == "True"

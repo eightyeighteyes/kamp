@@ -253,7 +253,7 @@ def _record_rename(
     if "new_album" in payload:
         album: str = payload["new_album"]
         album_artist: str = payload["new_album_artist"]
-        artist = _file_tags(payload)["artist"]
+        artist = _file_tags(payload).get("artist")
         # The endpoint already updated (and recorded) the DB row when it queued
         # this op, so this usually finds nothing changed; it records whatever did.
         edits = None

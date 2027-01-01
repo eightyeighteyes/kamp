@@ -2,6 +2,7 @@
 // `node --test` covers it without a component.
 
 import type { ReviewsState } from './reviewSession.ts'
+import { flattenGroups } from './reviewView.ts'
 
 export type SittingView = {
   /** The list is done: the line and the tally under it. */
@@ -15,7 +16,46 @@ export type SittingState = Pick<
   'filter' | 'loaded' | 'failed' | 'away' | 'groups' | 'skipped' | 'sorted' | 'busy'
 >
 
+const QUIET: SittingView = { receipt: null, pending: false }
+
+// Skipped albums stay listed, so a list with skips is done when only they are
+// left. The number sorted includes them, so that the parts add up to it.
+function receiptText(
+  sorted: ReviewsState['sorted'],
+  skipped: number
+): { title: string; tally: string } {
+  const filings = Object.values(sorted)
+  const fixed = filings.filter((f) => f === 'fixed').length
+  const kept = filings.length - fixed
+  const total = filings.length + skipped
+  const parts = [
+    fixed && `${fixed} fixed`,
+    kept && `${kept} kept as ${kept === 1 ? 'it was' : 'they were'}`,
+    skipped && `${skipped} skipped`
+  ].filter(Boolean)
+  return {
+    title: skipped
+      ? 'That’s the lot, apart from what you skipped.'
+      : 'That’s the lot. Nothing left to sort.',
+    tally: `Sorted ${total} ${total === 1 ? 'album' : 'albums'}: ${parts.join(', ')}.`
+  }
+}
+
 export function sittingView(s: SittingState): SittingView {
-  void s
-  return { receipt: null, pending: false }
+  // A failed load has its own message, and the Dismissed list no sitting.
+  if (s.filter !== 'open' || !s.loaded || s.failed) return QUIET
+  const rows = flattenGroups(s.groups)
+  const listed = new Set(rows.map((r) => r.id))
+  const skipped = new Set(s.skipped)
+  const left = rows.filter((r) => skipped.has(r.id)).length
+  const filed = Object.keys(s.sorted).length > 0
+  // The list can lose an album before the reply that counts it.
+  const writing = Object.keys(s.busy)
+    .map(Number)
+    .some((id) => !listed.has(id) && !(id in s.sorted))
+  const done = rows.length === left && filed && !writing && !s.away
+  return {
+    receipt: done ? receiptText(s.sorted, left) : null,
+    pending: rows.length === 0 && (writing || (s.away && filed))
+  }
 }

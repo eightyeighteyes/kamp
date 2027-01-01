@@ -13,6 +13,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useStore } from '../store'
 import { keyAction } from '../../../shared/reviewActions'
 import type { KeyAction } from '../../../shared/reviewActions'
+import { sittingView } from '../../../shared/reviewSitting'
 import { flattenGroups, stepSelection } from '../../../shared/reviewView'
 import { ReviewDetail } from './ReviewDetail'
 import { ReviewList } from './ReviewList'
@@ -28,7 +29,10 @@ export function NeedsReviewView({ active = false }: { active?: boolean }): React
   const groups = useStore((s) => s.reviews.groups)
   const selectedId = useStore((s) => s.reviews.selectedId)
   const drawerOpen = useStore((s) => s.reviews.drawerOpen)
-  const loadReviews = useStore((s) => s.loadReviews)
+  const visitReviews = useStore((s) => s.visitReviews)
+  const leaveReviews = useStore((s) => s.leaveReviews)
+  const seeReceipt = useStore((s) => s.seeReceipt)
+  const cleared = useStore((s) => sittingView(s.reviews).receipt !== null)
   const rangeSize = useStore((s) => s.reviews.range.length)
   const dismissed = useStore((s) => s.reviews.filter === 'dismissed')
   const confirming = useStore((s) => s.reviews.confirm !== null)
@@ -42,8 +46,15 @@ export function NeedsReviewView({ active = false }: { active?: boolean }): React
   const selected = rows.find((r) => r.id === selectedId) ?? null
 
   useEffect(() => {
-    if (active) void loadReviews()
-  }, [active, loadReviews])
+    if (!active) return
+    void visitReviews()
+    return leaveReviews
+  }, [active, visitReviews, leaveReviews])
+
+  // Seen is what lets leaving end the sitting, and the receipt is read out.
+  useEffect(() => {
+    if (active && cleared) seeReceipt()
+  }, [active, cleared, seeReceipt])
 
   useEffect(() => {
     if (!active || selectedId === null) return

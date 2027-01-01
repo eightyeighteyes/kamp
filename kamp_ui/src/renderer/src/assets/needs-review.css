@@ -499,6 +499,13 @@
   margin: 0;
 }
 
+/* The receipt over the skipped albums (KAMP-852): less room, and it never
+   shrinks under the list. */
+.review-cleared--above {
+  flex-shrink: 0;
+  padding: 16px 16px 20px;
+}
+
 .review-skeleton {
   border-radius: 4px;
   background: var(--surface-hover);

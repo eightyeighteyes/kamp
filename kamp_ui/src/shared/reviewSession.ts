@@ -57,6 +57,7 @@ import {
   startPick
 } from './reviewEntry.ts'
 import type { RequestPlan, ReviewEntry } from './reviewEntry.ts'
+import { sittingView } from './reviewSitting.ts'
 import { albumLabel, failedTracks, flattenGroups, selectionAfter } from './reviewView.ts'
 import type { ReviewFilter, ReviewGroup, ReviewItem, ReviewList } from './reviewView.ts'
 import { MESSAGE_TOAST_MS, UNDO_TOAST_MS } from './toastTimes.ts'
@@ -222,6 +223,11 @@ export function createReviewSession({
   // Albums this run of Kamp has written tags to and not undone (KAMP-852): a
   // later retry or dismissal that writes nothing still leaves them fixed.
   const wrote = new Set<number>()
+  // Whether the view is on screen, as it last said. Not `isShowing`, which is
+  // still true while a search or the editor covers the view.
+  let onScreen = true
+  // The receipt the live region was last given, so it is read out once.
+  let announced = ''
   // How many albums the message that is showing or waiting speaks for.
   let left = { key: 0, count: 0 }
   const enqueue = serialQueue()
@@ -321,7 +327,20 @@ export function createReviewSession({
 
   // ---------------------------------------------------------------- messages
 
-  const say = (text: string): void => set((s) => ({ said: { key: s.said.key + 1, text } }))
+  const receiptNow = (): string => {
+    const { receipt } = sittingView(get())
+    return receipt ? `${receipt.title} ${receipt.tally}` : ''
+  }
+  // The receipt is read out by the one live region, with the message that
+  // finished the list. The view may draw it before that message or after, so a
+  // message that would replace a bare receipt takes it along.
+  const say = (text: string): void => {
+    const receipt = receiptNow()
+    const add = receipt !== text && (receipt !== announced || get().said.text === receipt)
+    announced = receipt
+    const full = receipt && add ? `${text} ${receipt}` : text
+    set((s) => ({ said: { key: s.said.key + 1, text: full } }))
+  }
 
   const startToastTimer = (): void => {
     const { shown } = get().toasts
@@ -733,6 +752,7 @@ export function createReviewSession({
           ...(filter === 'open' && { sorted: uncounted(s.sorted, listed) }),
           loaded: true,
           failed: false,
+          ...(onScreen && { away: false }),
           receivedAt: now()
         }))
         if (changed.length > 0) tellLeft(changed.length)
@@ -741,9 +761,26 @@ export function createReviewSession({
         set(() => ({ failed: true }))
       }
     },
-    visitReviews: async () => {},
-    leaveReviews: () => {},
-    seeReceipt: () => {},
+    visitReviews: () => {
+      onScreen = true
+      return session.loadReviews()
+    },
+    // A sitting ends when the user leaves after seeing its receipt: a detour
+    // to search or to the editor before that keeps the count.
+    leaveReviews: () => {
+      onScreen = false
+      set((s) => ({
+        away: true,
+        receiptSeen: false,
+        ...(s.receiptSeen && { sorted: {} })
+      }))
+    },
+    seeReceipt: () => {
+      const receipt = receiptNow()
+      if (!receipt) return
+      if (!get().receiptSeen) set(() => ({ receiptSeen: true }))
+      if (announced !== receipt) say(receipt)
+    },
     setReviewFilter: (filter) => {
       if (filter === get().filter) return
       set(() => emptied(filter))

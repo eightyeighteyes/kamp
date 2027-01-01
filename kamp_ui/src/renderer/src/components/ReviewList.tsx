@@ -2,6 +2,7 @@ import React, { memo } from 'react'
 import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
+import { sittingView } from '../../../shared/reviewSitting'
 import {
   albumLabel,
   artistLabel,
@@ -103,9 +104,9 @@ function lastChecked(receivedAt: number): string {
 }
 
 export function ReviewList(): React.JSX.Element {
-  const { filter, groups, loaded, failed, receivedAt, selectedId, range } = useStore(
-    (s) => s.reviews
-  )
+  const reviews = useStore((s) => s.reviews)
+  const { filter, groups, loaded, failed, receivedAt, selectedId, range } = reviews
+  const { receipt, pending } = sittingView(reviews)
   const loadReviews = useStore((s) => s.loadReviews)
   const setReviewFilter = useStore((s) => s.setReviewFilter)
   const tooltip = useTooltip()
@@ -148,7 +149,14 @@ export function ReviewList(): React.JSX.Element {
           {retry}
         </div>
       )}
-      {state === 'empty' && (
+      {/* No role="status": the view's one live region says this. */}
+      {receipt && (
+        <div className={`review-empty${state === 'rows' ? ' review-cleared--above' : ''}`}>
+          <p className="review-empty__title">{receipt.title}</p>
+          <p className="review-empty__text">{receipt.tally}</p>
+        </div>
+      )}
+      {state === 'empty' && !receipt && !pending && (
         <div className="review-empty" role="status">
           <p className="review-empty__title">
             {dismissed ? 'Nothing dismissed' : 'Nothing to review'}

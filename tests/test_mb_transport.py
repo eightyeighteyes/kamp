@@ -84,7 +84,7 @@ class TestSwappedTransport:
         def transport(fn: Any, args: Any, kwargs: Any) -> Any:
             nonlocal calls
             calls += 1
-            raise musicbrainzngs.NetworkError("broker queue deadline")
+            raise musicbrainzngs.NetworkError("broker died mid-call")
 
         tagger.set_mb_transport(transport)
         with patch("kamp_daemon.tagger.time.sleep"):

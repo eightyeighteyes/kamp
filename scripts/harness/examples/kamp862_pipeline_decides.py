@@ -31,7 +31,8 @@ Rows (one check each; a check that can't run is a FAIL):
 - H5b all-tagged, 3 tracks: fixed and flagged ``low_confidence_match``.
 - H6 album-search only: fixed and flagged ``album_search_only``.
 - H7 all-tagged, its lookup forced to 503, dropped last: held
-  ``lookup_failed``, exactly 4 requests to its key, done within 30 s.
+  ``lookup_failed``, exactly 1 request to its key (KAMP-895: a busy call is
+  not repeated), done within 30 s.
 - H7b all-tagged, forced 400: held ``lookup_refused``, exactly 1 request.
 - H8 a compilation whose files all say "Various Artists": per-track credits.
 - H8b "feat." on track 2: track 2 is "A feat. B".
@@ -558,8 +559,8 @@ _REVIEW_ROWS = {"H2", "H3", "H3b", "H4", "H5b", "H6", "H7", "H7b"}
 #: - EP flag suppressed for an MBID claim: H5b is auto-fixed.
 #: - outage escapes: H7 never leaves the watch folder (no review).
 #: - refused as failed: H7b reads lookup_failed.
-#: - knob off: 8 tries per attempt, so H7 takes minutes and 32 requests,
-#:   and broker-config reads 8 (KNOB).
+#: - knob off: a busy server is asked for about 90 s (up to 20 requests), so
+#:   H7 is too slow and too many, and broker-config reads 8 (KNOB).
 #: - rank by search: H5's and H5b's searches show; H7 and H7b still hold
 #:   with their forced status, their key asked as often as before.
 #: - evidence album artist: H8 and H8b take the album artist.
@@ -938,7 +939,7 @@ class TreeRun:
         out["H6"] = _outcome("H6", problems + _written(lib, H6, 5))
 
         problems = hold(H7, "lookup_failed", 5)
-        if _key_requests(server, H7) != 4:
+        if _key_requests(server, H7) != 1:
             problems.append(f"{_key_requests(server, H7)} requests to its key")
         if h7_seconds > 30:
             problems.append(f"took {h7_seconds:.0f} s")

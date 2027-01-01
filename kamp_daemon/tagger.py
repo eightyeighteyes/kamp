@@ -27,6 +27,7 @@ from kamp_core.release_scoring import (
     rank_releases,
 )
 from kamp_core.tag_writer import require_existing_file
+from kamp_daemon import mb_http_log, mb_retry
 from kamp_daemon.ext.types import TrackMetadata
 
 logger = logging.getLogger(__name__)
@@ -1303,15 +1304,18 @@ def fetch_release_raw_once(mbid: str) -> dict[str, Any]:
     LookupRefusedError, anything else LookupUnavailableError (the caller
     starts its cooldown). Returns the raw release dict.
 
-    Residual: musicbrainzngs still retries a 5xx inside the one call
-    (``BrokerConfig.inner_retries``, 8 in production), and the broker has
-    no per-call budget, so the caller bounds the wait with its own
-    deadline (``review_api.FETCH_DEADLINE_S``).
+    Inside the one call a busy server is asked again, and musicbrainzngs
+    retries its own failures, but only within ``mb_retry.click_limits``: at
+    most 8 requests, and none once the caller has stopped waiting
+    (``review_api.FETCH_DEADLINE_S``), wherever the call runs (KAMP-895).
     """
     try:
-        detail = _transport(
-            musicbrainzngs.get_release_by_id, (mbid,), {"includes": _RELEASE_INCLUDES}
-        )
+        with mb_retry.limited(mb_retry.click_limits()):
+            detail = _transport(
+                musicbrainzngs.get_release_by_id,
+                (mbid,),
+                {"includes": _RELEASE_INCLUDES},
+            )
     except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
         code = getattr(getattr(exc, "cause", None), "code", None)
         if code == 404:
@@ -1329,9 +1333,9 @@ def fetch_release_raw_once(mbid: str) -> dict[str, Any]:
 
 #: HTTP statuses _mb_call does not retry besides 404: a bad request and an
 #: authentication failure answer the same every time. Not 429 (a rate
-#: limit) and not 5xx, which are transient. musicbrainzngs already retries a
-#: 5xx up to 8 times itself, so a key that keeps failing costs up to 32 HTTP
-#: requests through the 4 attempts here; left as is (KAMP-856 follow-up).
+#: limit) and not 5xx, which are transient. musicbrainzngs retries most of
+#: those up to 8 times itself, so a key that keeps failing costs up to 32
+#: HTTP requests through the 4 attempts here. A 503 is handled apart.
 _NOT_RETRIED = frozenset({400, 401})
 
 
@@ -1372,12 +1376,17 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     allowlisted musicbrainzngs functions, so a spy that wraps *fn* in a
     closure (the tag-compare evidence child does) works only in process;
     a spy on the broker path must wrap the transport instead.
+
+    All attempts together send at most ``mb_retry.LOOKUP_REQUESTS``
+    (KAMP-895): each one is told what the ones before it left.
     """
     delay = 1.0
     max_retries = 3
+    mb_http_log.reset_total()
     for attempt in range(max_retries + 1):
         try:
-            return _transport(fn, args, kwargs)
+            with mb_retry.limited(mb_retry.import_limits(mb_http_log.total())):
+                return _transport(fn, args, kwargs)
         except (musicbrainzngs.WebServiceError, musicbrainzngs.NetworkError) as exc:
             # A 404 is deterministic — retrying only burns the backoff delay.
             cause = getattr(exc, "cause", None)
@@ -1394,9 +1403,18 @@ def _mb_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
                 raise LookupRefusedError(
                     f"MusicBrainz refused the request (HTTP {code}): {exc}"
                 ) from exc
-            if attempt == max_retries:
+            if code == 503:
+                # The call has already asked for as long as it may; four of
+                # those in a row was the stacking KAMP-895 removed.
                 raise LookupUnavailableError(
-                    f"MusicBrainz request failed after {max_retries} retries: {exc}"
+                    f"MusicBrainz is busy (HTTP 503): {exc}"
+                ) from exc
+            if (
+                attempt == max_retries
+                or mb_http_log.total() >= mb_retry.LOOKUP_REQUESTS
+            ):
+                raise LookupUnavailableError(
+                    f"MusicBrainz request failed after {attempt} retries: {exc}"
                 ) from exc
             logger.warning(
                 "MusicBrainz request failed (attempt %d/%d), retrying in %gs: %s",

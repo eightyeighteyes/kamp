@@ -210,7 +210,7 @@ Retagging one side of a split album (two album-artist spellings) moves its track
 - **Kamp's own tag-edit endpoints don't refresh `track_sources.file_mtime`.** Accept (and undo, since 841) after an in-app edit answers `files_changed` until a scan. Safe, but a UX gap (follow-up); the harness scans after the edit.
 - **A read takes no write lock unless it found something to persist.** `peek_proposal` runs the check without `BEGIN IMMEDIATE`; `revalidate_review` takes it only for `tags_changed`/`review_stale`.
 - **A schema bump breaks every literal `== 68`.** Assert `_SCHEMA_VERSION`. A v69 failure (no backup) makes the store unavailable (`_curation_tables_present` needs the columns), never the scans.
-- **The MusicBrainz cooldown is per process.** The broker keeps no rate-limit state the API could read, and can't take a per-call budget, so `MusicBrainzGate` holds the cooldown and a 20 s client-side deadline itself. A refused click never moves the cooldown.
+- **The MusicBrainz cooldown is per process.** The broker keeps no rate-limit state the API could read, so `MusicBrainzGate` holds the cooldown and a 20 s client-side deadline itself. Since KAMP-895 the call carries its own, shorter deadline to the broker (`mb_retry.click_limits`), so nothing is sent for a click that stopped waiting. A refused click never moves the cooldown.
 
 ## Undoing one accept, and only that — KAMP-847
 `POST /reviews/{id}/undo` with no body reverts everything Kamp ever wrote to the album, the import's fix included. The Needs Review view must not: its user undid one accept.

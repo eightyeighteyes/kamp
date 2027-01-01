@@ -349,7 +349,7 @@ EVIDENCE_CONTROLS: tuple[EvidenceControl, ...] = (
 )
 
 #: KAMP-862: the controls the product looks up by their claimed MBID, with
-#: exactly one lookup request each (E19's 503 is retried, so it is apart).
+#: exactly one lookup request each (E19's 503 may be retried, so it is apart).
 _ONE_MBID_LOOKUP = ("E15-", "E20-", "E21-")
 
 #: The KAMP-866 controls (artists checked on disk and in the evidence).

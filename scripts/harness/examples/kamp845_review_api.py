@@ -2,9 +2,8 @@
 
 A real daemon (``IsolatedDaemon``, scratch state, refuses a taken 47483)
 imports synthetic albums through the KAMP-862 setup: the tag-compare
-stand-in MusicBrainz behind a scratch ``CacheServer``, netguard, and
-``KAMP_HARNESS_MB_INNER_RETRIES=1`` (musicbrainzngs's own tries per broker
-call). The harness then drives ``/api/v1/reviews`` over HTTP only, as the
+stand-in MusicBrainz behind a scratch ``CacheServer`` and netguard, with
+production's retries (R8 is about them, KAMP-895). The harness then drives ``/api/v1/reviews`` over HTTP only, as the
 Needs Review view will, and reads the files and the scratch DB back.
 
     python -m scripts.harness.examples.kamp845_review_api --tree branch
@@ -31,9 +30,9 @@ Checks (one each; a check that can't run is a FAIL, never a skip):
   then the new token is accepted.
 - R7 an RD file deleted + rescan: dropped (stale list, ``tracks_missing``),
   accept answers 409 ``review_dropped``.
-- R8 pick an unstored MBID with the cache forcing 503: exactly one request,
-  503 + ``retry_after``, inside the deadline; a second pick in the
-  cooldown sends nothing.
+- R8 pick an unstored MBID with the cache forcing 503: asked again, at most
+  8 requests, 503 + ``retry_after`` inside the deadline, nothing sent after
+  the answer; a second pick in the cooldown sends nothing.
 - R9 dismiss/restore RF: ``library.changed`` on the WebSocket for each.
 - R10 a ``user`` artist on RU (the artist edit endpoint) survives accept.
 
@@ -41,10 +40,9 @@ Positive controls (``--controls``; mutants in a worktree of HEAD):
 
 - no cooldown -> R8; resolve on partial success -> R5; user fields
   overwritten (both the proposal skip and the in-lock check) -> R10;
-  the ``_mb_call`` retry loop for a click -> R8 (four requests); no token
-  check -> R6; ``knob-off`` (production's eight inner tries) -> R8 (the
-  abandoned call keeps sending; the click still answers inside the
-  deadline, which the detail shows).
+  no click limit -> R8 (the abandoned call keeps sending for the import's
+  90 s; the click is answered by the API's own deadline); no token check
+  -> R6.
 
 The plan's "remove expected_hash" control is not reachable here: finish
 re-baselines and sets the status itself, so the end state is the same;
@@ -128,8 +126,6 @@ def write_album(spec: EvidenceControl, dest: Path) -> None:
 
 CHECKS = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10"]
 
-KNOB_OFF = "knob-off"
-
 #: label -> [(file, old, new)]; each ``old`` must occur exactly once at HEAD.
 MUTANTS: dict[str, list[tuple[str, str, str]]] = {
     "mutant-no-cooldown": [
@@ -158,17 +154,11 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
             "                if False:\n",
         ),
     ],
-    "mutant-retry-loop": [
+    "mutant-no-click-limit": [
         (
             "kamp_daemon/tagger.py",
-            "        detail = _transport(\n"
-            "            musicbrainzngs.get_release_by_id, (mbid,),"
-            ' {"includes": _RELEASE_INCLUDES}\n'
-            "        )\n",
-            "        detail = _mb_call(\n"
-            "            musicbrainzngs.get_release_by_id, mbid,"
-            " includes=_RELEASE_INCLUDES\n"
-            "        )\n",
+            "        with mb_retry.limited(mb_retry.click_limits()):\n",
+            "        with mb_retry.limited(mb_retry.import_limits()):\n",
         )
     ],
     "mutant-no-token-check": [
@@ -184,23 +174,21 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 #: - no cooldown: R8's second pick sends a request.
 #: - resolve on partial: R5's first accept answers resolved.
 #: - user overwritten: RU's track 1 gets the release artist back.
-#: - retry loop: R8's key is asked four times (``_mb_call``'s attempts).
+#: - no click limit: R8's key is asked past the 20 s deadline.
 #: - no token check: R6's stale token is re-diffed and accepted (200).
-#: - knob off: R8's key is asked eight times by the abandoned broker call.
 EXPECTED_FAILURES: dict[str, set[str]] = {
     "branch": set(),
     "mutant-no-cooldown": {"R8"},
     "mutant-resolve-on-partial": {"R5"},
     "mutant-user-overwritten": {"R10"},
-    "mutant-retry-loop": {"R8"},
+    "mutant-no-click-limit": {"R8"},
     "mutant-no-token-check": {"R6"},
-    KNOB_OFF: {"R8"},
 }
 
 
 @contextmanager
 def _tree(label: str, scratch: Path) -> Iterator[Path]:
-    if label in ("branch", KNOB_OFF):
+    if label == "branch":
         yield REPO_ROOT
         return
     with worktree("HEAD", scratch / "trees") as wt:
@@ -277,7 +265,7 @@ class ReviewRun(k862.TreeRun):
                     self.layout,
                     code_dir=self.code_dir,
                     mb_host=f"127.0.0.1:{server.port}",
-                    retries=None if self.label == KNOB_OFF else "1",
+                    retries=None,
                 )
             )
             self.lib = daemon.library_root
@@ -503,12 +491,15 @@ class ReviewRun(k862.TreeRun):
             problems.append(f"pick -> {status} {body.get('code')}")
         if not body.get("retry_after"):
             problems.append("no retry_after")
-        if took > 25:
+        if took >= 20:
             problems.append(f"answered after {took:.0f} s")
-        time.sleep(3.0)  # an abandoned or retried call shows by now
         first = asked()
-        if first != 1:
+        if not 2 <= first <= 8:
             problems.append(f"{first} requests for one click")
+        time.sleep(12.0)  # longer than any wait between two retries
+        if asked() != first:
+            problems.append(f"{asked() - first} sent after the answer")
+            first = asked()
         status, _ = _call(
             daemon, "POST", f"/api/v1/reviews/{rid}/pick", {"release_mbid": UNSTORED}
         )
@@ -520,7 +511,7 @@ class ReviewRun(k862.TreeRun):
         if problems:
             problems.append(f"(answered in {took:.1f} s, {asked()} requests)")
         return _outcome(
-            "R8", problems, f"1 request, 503 in {took:.1f} s, then nothing sent"
+            "R8", problems, f"{first} sent, 503 in {took:.1f} s, then nothing"
         )
 
     def _r9(self, daemon: IsolatedDaemon) -> Outcome:

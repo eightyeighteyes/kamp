@@ -313,8 +313,9 @@ def _install_musicbrainz_hooks() -> None:
 
 
 #: KAMP-862: musicbrainzngs's own tries per broker call (``BrokerConfig.
-#: inner_retries``, production's 8), so a forced 503 costs 4 requests and
-#: about 7 s of ``_mb_call`` back-off instead of 32 requests and minutes.
+#: inner_retries``, production's 8). One try means a 503 is not asked again
+#: either, so a forced one costs 1 request and no wait instead of about 16
+#: over 90 s (KAMP-895).
 MB_INNER_RETRIES_ENV = "KAMP_HARNESS_MB_INNER_RETRIES"
 
 

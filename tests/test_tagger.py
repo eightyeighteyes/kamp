@@ -1133,7 +1133,7 @@ class TestLookupErrorTypes:
         )
 
         def busy(*args: Any, **kwargs: Any) -> None:
-            raise musicbrainzngs.NetworkError(cause=_http_error(503))
+            raise musicbrainzngs.NetworkError(cause=_http_error(502))
 
         with patch("kamp_daemon.tagger.time.sleep"):
             with pytest.raises(tagger.LookupUnavailableError) as raised2:
@@ -1177,7 +1177,7 @@ def rows_ids(rows: dict[str, Any]) -> list[str]:
 
 class TestNoRetryOnDeterministicRefusal:
     """KAMP-856 cut B: a 400 (or 401) answers the same every time, so
-    _mb_call no longer retries it; a 404 already wasn't, a 5xx still is."""
+    _mb_call no longer retries it; a 404 already wasn't, a 502 still is."""
 
     def _call(self, exc: Exception) -> tuple[int, list[float], BaseException]:
         calls = 0
@@ -1208,9 +1208,17 @@ class TestNoRetryOnDeterministicRefusal:
         )
         assert calls == 1 and type(raised) is tagger.LookupRefusedError
 
-    def test_a_503_is_still_retried_with_backoff(self) -> None:
+    def test_a_503_is_not_repeated(self) -> None:
+        # KAMP-895: the call itself asked a busy server for about 90 s.
         calls, sleeps, raised = self._call(
             musicbrainzngs.NetworkError(cause=_http_error(503))
+        )
+        assert calls == 1 and sleeps == []
+        assert type(raised) is tagger.LookupUnavailableError
+
+    def test_a_502_is_still_retried_with_backoff(self) -> None:
+        calls, sleeps, raised = self._call(
+            musicbrainzngs.NetworkError(cause=_http_error(502))
         )
         assert calls == 4 and sleeps == [1.0, 2.0, 4.0]
         assert "after 3 retries" in str(raised)
@@ -1224,10 +1232,10 @@ class TestNoRetryOnDeterministicRefusal:
         calls, _, _ = self._call(musicbrainzngs.WebServiceError("503"))
         assert calls == 4
 
-    def test_a_persistent_503_costs_32_http_requests(
+    def test_a_persistent_502_costs_32_http_requests(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # Amendment 6: musicbrainzngs retries a 5xx itself (8 tries), and
+        # Amendment 6: musicbrainzngs retries a 502 itself (8 tries), and
         # _mb_call wraps that 4 times. Pinned, not changed, by KAMP-856.
         import musicbrainzngs.musicbrainz as mbz
 
@@ -1237,7 +1245,7 @@ class TestNoRetryOnDeterministicRefusal:
             def open(self, req: Any, body: Any = None) -> Any:
                 opens.append(req.get_full_url())
                 raise mbz.compat.HTTPError(
-                    req.get_full_url(), 503, "busy", Message(), None
+                    req.get_full_url(), 502, "down", Message(), None
                 )
 
         monkeypatch.setattr(mbz, "_useragent", "kamp-test/0 ( unit test )")

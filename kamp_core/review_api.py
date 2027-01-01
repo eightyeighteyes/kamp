@@ -23,8 +23,8 @@ token) when it is not the one the client was shown; the store then checks
 the state again inside its own transaction (``plan_apply``).
 
 **MusicBrainz from a click (KAMP-808).** A release the review does not
-store is fetched once (``tagger.fetch_release_raw_once``, no retries)
-behind :class:`MusicBrainzGate`: during a cooldown the request is refused
+store is fetched with one call (``tagger.fetch_release_raw_once``: a busy
+server is asked again only while the click still waits, KAMP-895) behind :class:`MusicBrainzGate`: during a cooldown the request is refused
 with ``retry_after`` and nothing is sent, and a refused click never
 extends the cooldown. The cooldown is this process's own: the broker keeps
 no rate-limit state the API could read (its only state is the request
@@ -59,10 +59,10 @@ if TYPE_CHECKING:  # pragma: no cover - types only
 
 logger = logging.getLogger(__name__)
 
-#: How long a click may wait for MusicBrainz. One request at 1/s plus a
-#: queue behind the broker's other work; the broker's own budget for one
-#: call is minutes (musicbrainzngs's inner retries), which a person can't
-#: wait for. Past this the request is abandoned and the cooldown starts.
+#: How long a click may wait for MusicBrainz. One request at 1/s, retries of
+#: a busy server and a queue behind the broker's other work. The lookup ends
+#: itself a little sooner (``mb_retry.CLICK_BUDGET_S``, KAMP-895); past this
+#: it is abandoned and the cooldown starts.
 FETCH_DEADLINE_S = 20.0
 #: Cooldown after MusicBrainz failed a click: the governor's first rung
 #: (KAMP-808), unless the server's Retry-After asks for longer.
@@ -111,9 +111,9 @@ class MusicBrainzGate:
     - **Single flight**: a second fetch while one is running is refused,
       not queued, so a double click is one request.
     - **Deadline**: the fetch runs on its own thread and is abandoned after
-      *deadline* seconds (the broker can't take a per-call budget). An
-      abandoned request may still finish in the broker; the cooldown keeps
-      the next click from adding to it.
+      *deadline* seconds. A request already sent may still finish in the
+      broker, but it sends no more for this click (KAMP-895); the cooldown
+      keeps the next click from adding to it.
     """
 
     def __init__(

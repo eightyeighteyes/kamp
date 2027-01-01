@@ -2,6 +2,7 @@
 
 Real musicbrainzngs against a loopback server that answers from a script, so
 each test sees what upstream's own retry loop does with the wrapper in place.
+When a 503 is asked again is tests/test_mb_retry.py's (KAMP-895).
 Nothing here reaches musicbrainz.org.
 """
 
@@ -266,22 +267,35 @@ class TestServerText:
 
 
 class TestNothingElseChanges:
-    def test_a_persistent_503_costs_the_same_and_raises_the_same(
+    def test_a_persistent_500_costs_the_same_and_raises_the_same(
         self,
         server: Server,
         sleeps: list[float],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        server.script, server.repeat = [_refusal()], True
+        server.script, server.repeat = [_refusal(500)], True
         mb_http_log.install()
         with pytest.raises(musicbrainzngs.NetworkError) as raised:
             _search()
         assert raised.value.message == "retried 8 times"
-        assert raised.value.cause.code == 503
+        assert raised.value.cause.code == 500
         assert len(server.requests) == 8
         assert sleeps == [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
-        assert len(_lines(caplog)) == 8
+        assert _lines(caplog) == []
         assert mb_http_log.total() >= 8
+
+    def test_a_persistent_503_says_what_it_spent_and_keeps_its_cause(
+        self, server: Server, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The limiter is off here, so the waits are 0 and the count ends it.
+        server.script, server.repeat = [_refusal()], True
+        mb_http_log.install()
+        with pytest.raises(musicbrainzngs.NetworkError) as raised:
+            _search()
+        assert raised.value.message.startswith("gave up after 20 requests in ")
+        assert raised.value.cause.code == 503
+        assert len(server.requests) == len(_lines(caplog)) == 20
+        assert " attempt=20 " in _lines(caplog)[-1]
 
     def test_an_unreadable_body_changes_nothing(
         self,

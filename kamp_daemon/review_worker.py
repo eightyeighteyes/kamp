@@ -15,11 +15,11 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 from kamp_core import curation_review as cr
 
+from .mb_retry import parse_retry_after
 from .pipeline import _spawn_worker
 from .recheck_worker import call_in_subprocess
 
@@ -93,16 +93,7 @@ def _retry_after(exc: BaseException) -> float | None:
         headers = getattr(node, "headers", None)
         value = headers.get("Retry-After") if headers is not None else None
         if value:
-            try:
-                return max(0.0, float(value))
-            except ValueError:
-                try:
-                    when = parsedate_to_datetime(str(value))
-                except (TypeError, ValueError):
-                    return None
-                import time
-
-                return max(0.0, when.timestamp() - time.time())
+            return parse_retry_after(value)
         cause = getattr(node, "cause", None)
         node = cause if isinstance(cause, BaseException) else node.__cause__
     return None

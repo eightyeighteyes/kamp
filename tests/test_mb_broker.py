@@ -34,7 +34,7 @@ from urllib.parse import unquote_plus
 import musicbrainzngs
 import pytest
 
-from kamp_daemon import mb_broker, tagger
+from kamp_daemon import mb_broker, mb_http_log, mb_retry, tagger
 from kamp_daemon.mb_broker import (
     BrokerConfig,
     BrokerEndpoint,
@@ -284,7 +284,9 @@ class TestRefusals:
     ) -> None:
         with broker(fast(standin)) as ep:
             conn = mb_broker.connect(ep)
-            conn.send(("call", 1, "browse_releases", (), {}, time.time() + 300))
+            limits = mb_retry.import_limits()
+            late = time.time() + 300
+            conn.send(("call", 1, "browse_releases", (), {}, late, limits))
             assert conn.poll(5)
             assert conn.recv() == ("refused", "browse_releases")
             conn.close()
@@ -391,12 +393,67 @@ class TestErrorsKeepTheirMeaning:
         assert "HTTP 400" in str(raised.value)
         assert len(standin.log) == 1
 
-    def test_a_persistent_503_still_costs_exactly_32_requests(
+    @pytest.mark.parametrize("limit", [20, 5])
+    def test_a_persistent_503_is_one_call_within_its_limit(
+        self, standin: StandIn, monkeypatch: pytest.MonkeyPatch, limit: int
+    ) -> None:
+        # KAMP-895: the caller's limit crosses to the broker, and _mb_call
+        # does not repeat a call that already asked for as long as it may.
+        monkeypatch.setattr(mb_retry, "BUSY_REQUESTS", limit)
+        standin.answers.force_status = {"/ws/2/release/": 503}
+        with broker(fast(standin)) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
+            with pytest.raises(tagger.LookupUnavailableError, match="busy"):
+                tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
+        assert len(standin.log) == limit
+
+    def test_a_pick_carries_its_own_limits_and_leaves_none_behind(
+        self, standin: StandIn
+    ) -> None:
+        standin.answers.force_status = {"/ws/2/release/": 503}
+        with broker(fast(standin)) as ep:
+            tagger.set_mb_transport(BrokerTransport(ep, Priority.INTERACTIVE))
+            with pytest.raises(tagger.LookupUnavailableError):
+                tagger.fetch_release_raw_once(_mbid(1))
+            assert len(standin.log) == mb_retry.CLICK_REQUESTS
+            # The next call on the executor's thread is an import's again.
+            with pytest.raises(tagger.LookupUnavailableError):
+                tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(2))
+        assert len(standin.log) == mb_retry.CLICK_REQUESTS + mb_retry.BUSY_REQUESTS
+
+    def test_a_pick_whose_caller_stopped_waiting_is_never_sent(
+        self, standin: StandIn
+    ) -> None:
+        # It sat behind an import in the queue until its time was up.
+        late = dataclasses.replace(mb_retry.click_limits(), deadline=time.time())
+        with broker(fast(standin)) as ep:
+            with mb_retry.limited(late):
+                with pytest.raises(musicbrainzngs.NetworkError, match="0 requests"):
+                    BrokerTransport(ep, Priority.INTERACTIVE)(*_get(_mbid(1)))
+        assert standin.log == []
+
+    def test_a_lookup_counts_what_the_broker_sent(self, standin: StandIn) -> None:
+        # 24 requests of 502s, then a busy server: the fourth attempt is
+        # told that 8 of the lookup's 32 are left.
+        def failing(path: str) -> tuple[int, bytes, Any]:
+            if len(standin.log) <= 24:
+                return 502, b"", None
+            return 503, b"", None
+
+        with patch.object(standin.answers, "respond", failing):
+            with broker(fast(standin)) as ep:
+                tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
+                with patch("kamp_daemon.tagger.time.sleep"):
+                    with pytest.raises(tagger.LookupUnavailableError):
+                        tagger._mb_call(musicbrainzngs.get_release_by_id, _mbid(1))
+        assert len(standin.log) == mb_retry.LOOKUP_REQUESTS == 32
+
+    def test_a_persistent_502_still_costs_exactly_32_requests(
         self, standin: StandIn
     ) -> None:
         # KAMP-856's ceiling (4 _mb_call attempts x 8 musicbrainzngs tries)
         # holds through the broker; nothing is duplicated or added.
-        standin.answers.force_status = {"/ws/2/release/": 503}
+        standin.answers.force_status = {"/ws/2/release/": 502}
         with broker(fast(standin)) as ep:
             tagger.set_mb_transport(BrokerTransport(ep, Priority.BATCH))
             with patch("kamp_daemon.tagger.time.sleep"):
@@ -429,7 +486,7 @@ class TestErrorsKeepTheirMeaning:
         assert [m.rsplit(" ", 1)[-1] for m in served] == [
             "attempts=3",
             "attempts=1",
-            "attempts=8",
+            "attempts=20",
         ]
 
     def test_a_non_musicbrainz_error_comes_back_as_an_error(
@@ -452,6 +509,12 @@ class TestDeadline:
     def test_call_budget_matches_the_formula(self) -> None:
         assert BrokerConfig().call_budget_s == 8 * 20 + 2.0 * 8 * 7 / 2 + 1 == 217
         assert BrokerConfig(inner_retries=1, socket_timeout_s=5).call_budget_s == 6
+
+    def test_call_budget_covers_a_busy_server(self) -> None:
+        # KAMP-895: with short timeouts the retry budget is the longer path:
+        # 90 s busy, one last request timing out, and the back-off after it.
+        quick = BrokerConfig(socket_timeout_s=1.0)
+        assert quick.call_budget_s == 90 + 1 + 14 + 1
 
     def test_a_request_that_could_overrun_its_deadline_is_never_sent(
         self, standin: StandIn, debug_logs: pytest.LogCaptureFixture
@@ -497,7 +560,15 @@ class TestDeadline:
             _wait(lambda: len(standin.log) == 1)
             conn = mb_broker.connect(ep)
             conn.send(
-                ("call", 1, "get_release_by_id", (_mbid(2),), {}, time.time() + 300)
+                (
+                    "call",
+                    1,
+                    "get_release_by_id",
+                    (_mbid(2),),
+                    {},
+                    time.time() + 300,
+                    mb_retry.import_limits(),
+                )
             )
             _wait(lambda: 2 in _seqs(debug_logs, "enqueued"))
             conn.close()
@@ -697,8 +768,11 @@ class TestFallback:
                 return Dying()
 
             with patch.object(mb_broker, "connect", connect_then_die):
+                mb_http_log.reset_total()
                 with pytest.raises(musicbrainzngs.NetworkError, match="mid-call"):
                     BrokerTransport(ep, Priority.BATCH)(*_get(_mbid(1)))
+        # It can't say what it sent, so the lookup is charged the most (KAMP-895).
+        assert mb_http_log.total() == mb_retry.BUSY_REQUESTS
         assert _fallback_warnings(caplog) == 0
 
     def test_a_broker_that_never_answers_is_marked_unhealthy(

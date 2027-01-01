@@ -19,12 +19,16 @@ Design notes (the review that shaped them is KAMP-861-2-review.md):
 
 - **One time budget.** One broker call can take at most
   :attr:`BrokerConfig.call_budget_s` (musicbrainzngs's own retries, socket
-  timeouts and back-off). The client stamps a deadline of queue allowance
+  timeouts and back-off, or a busy server's retries). The client stamps a deadline of queue allowance
   plus that budget, the executor starts a call only if it can finish
   before the deadline, and the client waits until the deadline plus a
   grace. So a started call always finishes before its client stops
   waiting, and a retry from ``_mb_call`` never duplicates a request that
   is still in flight. A queued request whose client hung up is skipped.
+- **The caller's limits travel with the call** (KAMP-895): how many
+  requests, for how long, and for a click until when
+  (``mb_retry.RetryLimits``). The reply to a failed call carries how many
+  requests it sent, so a lookup's attempts share one ceiling.
 - **The handshake is ours, outside accept.** ``multiprocessing``'s authkey
   handshake runs inside ``Listener.accept()``, so one stalled or bad peer
   would wedge every caller. The listener has no authkey; each accepted
@@ -64,7 +68,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import mb_http_log
+from . import mb_http_log, mb_retry
 
 logger = logging.getLogger(__name__)
 
@@ -106,8 +110,9 @@ class BrokerConfig:
 
     *inner_retries* and *retry_delay_s* are musicbrainzngs's own ``_safe_read``
     defaults (8 tries, ``retry_num * 2`` s apart), reached through a
-    broker-local wrapper, so production behaviour is unchanged. Tests set
-    the delay to 0. *hostname* empty leaves musicbrainzngs's host alone.
+    broker-local wrapper, so production behaviour is unchanged. They don't
+    govern a 503 (``mb_retry`` does), except that one try means one. Tests
+    set the delay to 0. *hostname* empty leaves musicbrainzngs's host alone.
     *stall_handler_s* is test-only: every connection handler sleeps that
     long first, which is how a health-ping failure is produced.
     """
@@ -124,10 +129,19 @@ class BrokerConfig:
 
     @property
     def call_budget_s(self) -> float:
-        """The worst case for one call: every try times out, with
-        musicbrainzngs's back-off between tries, plus 1 s of rate limit."""
+        """The worst case for one call, plus 1 s of rate limit.
+
+        Either every try times out, with musicbrainzngs's back-off between
+        tries; or the server was busy until the retry budget ran out, and
+        the last request it allowed timed out into one more back-off.
+        """
         n = self.inner_retries
-        return n * self.socket_timeout_s + self.retry_delay_s * n * (n - 1) / 2 + 1.0
+        tries = n * self.socket_timeout_s + self.retry_delay_s * n * (n - 1) / 2
+        busy = 0.0
+        if n > 1:
+            busy = mb_retry.IMPORT_BUDGET_S + self.socket_timeout_s
+            busy += self.retry_delay_s * (n - 1)
+        return max(tries, busy) + 1.0
 
 
 @dataclass(frozen=True)
@@ -335,6 +349,7 @@ class _Request:
     deadline: float
     enqueued_at: float
     done: threading.Event
+    limits: mb_retry.RetryLimits
     reply: Any = None
     cancelled: bool = False
 
@@ -354,7 +369,8 @@ class _BrokerState:
 
 def _encode_error(exc: BaseException) -> tuple[Any, ...]:
     """An error as a value: the client rebuilds the same musicbrainzngs
-    type with the HTTP code where ``_mb_call`` looks for it."""
+    type with the HTTP code where ``_mb_call`` looks for it. The last field
+    is how many requests this thread's call sent."""
     import musicbrainzngs
 
     if isinstance(exc, musicbrainzngs.WebServiceError):
@@ -366,6 +382,7 @@ def _encode_error(exc: BaseException) -> tuple[Any, ...]:
             code if isinstance(code, int) else None,
             getattr(exc, "message", None),
             None if cause is None else str(cause),
+            mb_http_log.total(),
         )
     return ("other", type(exc).__name__, str(exc))
 
@@ -387,7 +404,8 @@ def _execute(state: _BrokerState, req: _Request) -> None:
     state.busy_since = now
     mb_http_log.reset_total()
     try:
-        result = getattr(musicbrainzngs, req.fn_name)(*req.args, **req.kwargs)
+        with mb_retry.limited(req.limits):
+            result = getattr(musicbrainzngs, req.fn_name)(*req.args, **req.kwargs)
         req.reply = ("ok", result)
     except Exception as exc:  # noqa: BLE001 - returned to the caller
         req.reply = _encode_error(exc)
@@ -431,7 +449,7 @@ def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -
                 ("pong", state.busy_since, state.queue.qsize(), state.last_served_at)
             )
             return
-        _kind, priority, fn_name, args, kwargs, deadline = msg
+        _kind, priority, fn_name, args, kwargs, deadline, limits = msg
         if fn_name not in ALLOWED:
             logger.warning("mb-broker: refused %r (not allowlisted)", fn_name)
             conn.send(("refused", str(fn_name)))
@@ -445,6 +463,7 @@ def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -
             float(deadline),
             time.time(),
             threading.Event(),
+            limits,
         )
         state.queue.put((req.priority, req.seq, req))
         logger.debug(
@@ -627,7 +646,7 @@ def _rebuild(reply: tuple[Any, ...]) -> BaseException:
     # this free of type: ignore on every platform (root CLAUDE.md, KAMP-749).
     rebuilt: BaseException
     if reply[0] == "mberror":
-        _, type_name, code, message, cause_text = reply
+        _, type_name, code, message, cause_text, _sent = reply
         cls = getattr(musicbrainzngs, type_name, None)
         if not (
             isinstance(cls, type) and issubclass(cls, musicbrainzngs.WebServiceError)
@@ -688,13 +707,16 @@ class BrokerTransport:
         timeout = self.config.handshake_timeout_s
         deadline = time.time() + self.config.queue_allowance_s
         deadline += self.config.call_budget_s
+        limits = mb_retry.current()
         try:
             conn = connect(self.endpoint, timeout)
         except (OSError, EOFError, TimeoutError, HandshakeError) as exc:
             return self._fallback(fn, args, kwargs, f"{type(exc).__name__}: {exc}")
         try:
             try:
-                conn.send(("call", int(self.priority), name, args, kwargs, deadline))
+                conn.send(
+                    ("call", int(self.priority), name, args, kwargs, deadline, limits)
+                )
             except (OSError, EOFError) as exc:
                 return self._fallback(fn, args, kwargs, f"{type(exc).__name__}: {exc}")
             if not conn.poll(max(0.0, deadline + _REPLY_GRACE_S - time.time())):
@@ -702,11 +724,14 @@ class BrokerTransport:
                 # ends before the deadline. Stay off it for a while.
                 with _health.lock:
                     _health.unhealthy_until = time.time() + _UNHEALTHY_S
+                # It can't say what it sent: assume all it was allowed.
+                mb_http_log.add_to_total(limits.requests)
                 logger.warning("MusicBrainz broker did not answer; marked unhealthy")
                 raise musicbrainzngs.NetworkError("broker did not answer")
             try:
                 reply = conn.recv()
             except (OSError, EOFError) as exc:
+                mb_http_log.add_to_total(limits.requests)
                 raise musicbrainzngs.NetworkError(
                     f"broker died mid-call: {type(exc).__name__}"
                 ) from exc
@@ -715,6 +740,8 @@ class BrokerTransport:
         self._recovered()
         if reply[0] == "ok":
             return reply[1]
+        if reply[0] == "mberror":
+            mb_http_log.add_to_total(reply[-1])
         raise _rebuild(reply)
 
     def _fallback(

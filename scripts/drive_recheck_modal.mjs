@@ -14,12 +14,12 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createAlbumPage, PANE } from './harness/albumPage.mjs'
 import { withKamp, finish, sleep } from './harness/electron.mjs'
 import { createPage, stubFetch } from './harness/page.mjs'
 import { createReviewPage, same, WAIT } from './harness/reviewPage.mjs'
 
 const [MUSIC, MUSICBRAINZ] = process.argv.slice(2)
-const PANE = '.view-pane--active'
 const PILL = `${PANE} .mb-pill--third`
 const MODAL = '.recheck-modal'
 const APPLY = `${MODAL} .modal-btn--primary`
@@ -101,6 +101,7 @@ await withKamp(async (app) => {
   })
   const { until, press, giveUp, realClick, exists, step } = page
   const view = await createReviewPage(app, page)
+  const { closeAlbum, openAlbum, clickEdit } = createAlbumPage(app, page)
   const badge = async () => Number((await view.tab()).badge ?? 0)
 
   // ------------------------------------------------------------ helpers
@@ -136,16 +137,6 @@ await withKamp(async (app) => {
       PANE
     )
   const inPhase = (phase, ms = RELOAD) => until(async () => (await look()).phase === phase, ms)
-  const clickText = (selector, wanted) =>
-    app.call(
-      (s, w) => {
-        const el = [...document.querySelectorAll(s)].find((e) => e.textContent.trim() === w)
-        el?.click()
-        return !!el
-      },
-      selector,
-      wanted
-    )
 
   /** Back at the grid with no dialog, whatever the last check left. */
   const reset = async () => {
@@ -153,33 +144,13 @@ await withKamp(async (app) => {
     expired = false
     await until(async () => (await look()).phase !== 'applying', RELOAD)
     if (await exists(MODAL)) await press('Escape')
-    await clickText('.view-tabs__group--left button', 'Library')
-    if (await exists(`${PANE} .breadcrumb`)) {
-      await clickText(`${PANE} .breadcrumb > button`, 'Library')
-    }
-    if (!(await until(() => exists(`${PANE} .album-card`), WAIT))) await giveUp('no Library grid')
+    await closeAlbum()
   }
   /** Open *album*'s page and press its Re-check pill, holding *hold* from then. */
   const openDialog = async (album, hold = () => false) => {
     await reset()
-    const opened = await until(async () => {
-      if ((await look()).album === album) return true
-      await app.call(
-        (s, a) => {
-          ;[...document.querySelectorAll(s)]
-            .find((c) => c.querySelector('.album-title')?.textContent.trim() === a)
-            ?.click()
-        },
-        `${PANE} .album-card`,
-        album
-      )
-      return false
-    }, WAIT)
-    if (!opened) await giveUp(`${album}'s page never opened`)
-    if (!(await until(async () => (await look()).rows > 0, WAIT))) {
-      await giveUp(`${album} never showed its tracks`)
-    }
-    if (!(await exists(PILL))) await clickText(`${PANE} .breadcrumb-edit-btn`, 'Edit tags')
+    await openAlbum(album)
+    if (!(await exists(PILL))) await clickEdit('Quick edit')
     if (!(await until(() => exists(PILL), WAIT))) await giveUp('no Re-check pill')
     holding = hold
     await realClick(PILL)

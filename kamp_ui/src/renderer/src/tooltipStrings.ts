@@ -21,12 +21,23 @@ export const TOOLTIPS = {
   LIBRARY_ADD_TO_QUEUE: 'Add to queue',
   LIBRARY_PLAY_NEXT: 'Play next',
 
+  // Advanced edit (KAMP-849)
+  ADVANCED_OPEN: 'Edit disc, track, title and artist for every track, then save them together',
+  ADVANCED_QUICK_BLOCKED: 'Finish or discard advanced edits',
+  ADVANCED_SET_ALL: 'Put this value on every track (Enter)',
+  ADVANCED_AUTO_NUMBER: 'Number the tracks in the order of the rows',
+  ADVANCED_CANCEL: 'Leave advanced edit (Esc)',
+  ADVANCED_DISCARD: 'Put every value back. Undo brings your changes back',
+  ADVANCED_SAVE: 'Write the changes to the files',
+  ADVANCED_DEFERRED: 'The file is written when playback ends',
+
   // MusicBrainz dialog (KAMP-844)
   MB_ALL_LOCAL: 'Keep every local value that differs (L)',
   MB_ALL_MB: 'Use every MusicBrainz value that differs (A)',
   MB_MIXED: 'Shows when some rows use local and some MusicBrainz; not a choice',
   MB_DIFFS_ONLY: 'Show only the rows that differ',
-  MB_MORE_FIELDS: 'Disc and track numbers, totals, original date, release group',
+  MB_MORE_FIELDS:
+    'For comparison: totals, original date, release group, and disc numbers that agree',
 
   // Needs Review (KAMP-846)
   REVIEW_CONFIDENCE:

@@ -86,7 +86,7 @@ from kamp_core.tag_provenance import (
     genre_key,
     user_edits,
 )
-from kamp_core.tag_reader import AUDIO_SUFFIXES
+from kamp_core.tag_reader import AUDIO_SUFFIXES, read_track_tags
 from kamp_core.transport_floor import MAIN, PREVIEW, FloorClaim
 from kamp_core.ui_views import ACTIVE_VIEWS
 
@@ -387,6 +387,12 @@ class TrackOut(BaseModel):
     # changed in between is refused. Only filled where it is asked for: the
     # player state serialises tracks on every ping, and this costs a stat each.
     file_version: str | None = None
+    # KAMP-849: filled with the version, for the advanced grid. The totals live
+    # only in the files, and a batch refuses a number past them. A title
+    # deferred while the track plays is in no column until the rename lands.
+    track_total: int | None = None
+    disc_total: int | None = None
+    pending_title: str | None = None
 
     @classmethod
     def from_track(
@@ -1344,11 +1350,20 @@ def _tracks_out(index: LibraryIndex, tracks: "list[Track]") -> list[TrackOut]:
 def _tracks_out_with_versions(
     index: LibraryIndex, tracks: "list[Track]"
 ) -> list[TrackOut]:
-    """:func:`_tracks_out` plus each local file's ``file_version`` (KAMP-848)."""
+    """:func:`_tracks_out` plus what an editor of the local files needs.
+
+    The ``file_version`` (KAMP-848), the totals and the pending title (KAMP-849).
+    """
     out = _tracks_out(index, tracks)
     for track, item in zip(tracks, out):
-        if not track.is_remote:
-            item.file_version = file_version(track.file_path)
+        if track.is_remote:
+            continue
+        item.pending_title = (index.deferred_payload(track.id) or {}).get("title")
+        # Before the tags: a file changed in between then reads as stale.
+        item.file_version = file_version(track.file_path)
+        if item.file_version is not None:
+            tags = read_track_tags(track.file_path)
+            item.track_total, item.disc_total = tags.track_total, tags.disc_total
     return out
 
 

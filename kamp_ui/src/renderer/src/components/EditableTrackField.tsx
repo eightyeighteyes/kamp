@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
+import { ringStep } from '../../../shared/cellRing'
 
 // Generalized inline editor for per-track text fields (title, artist —
 // KAMP-582). One shared input class drives both the styling and the Tab
@@ -90,11 +91,14 @@ export function EditableTrackField({
             setValue(fieldValue)
             inputRef.current?.blur()
           } else if (e.key === 'Tab') {
-            const inputs = Array.from(
-              document.querySelectorAll<HTMLInputElement>('.track-row-title--input:not(:disabled)')
-            )
-            const idx = inputRef.current ? inputs.indexOf(inputRef.current) : -1
-            const next = e.shiftKey ? inputs[idx - 1] : inputs[idx + 1]
+            // Only this list's fields: another editor's are not this Tab's.
+            const inputs = [
+              ...(e.currentTarget
+                .closest('.track-rows')
+                ?.querySelectorAll<HTMLInputElement>('.track-row-title--input:not(:disabled)') ??
+                [])
+            ]
+            const next = ringStep(inputs, e.currentTarget, e.shiftKey ? -1 : 1)
             if (next) {
               // Prevent the browser landing on the <li tabIndex={0}> between inputs.
               e.preventDefault()

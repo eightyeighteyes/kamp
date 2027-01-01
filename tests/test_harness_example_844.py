@@ -50,6 +50,7 @@ def test_expected_failures_are_pinned() -> None:
         "branch": set(),
         "mutant-applyall": {ex.ALL_LOCAL, ex.TRACKS_MB, ex.KEYS},
         "mutant-nostop": {ex.NO_LEAK},
+        "mutant-numbers": {ex.APPLY},
     }
     for failures in ex.EXPECTED_FAILURES.values():
         assert failures <= set(ex.CHECK_NAMES)
@@ -104,10 +105,15 @@ def test_set_mp3_date_rewrites_only_the_date(tmp_path: Path) -> None:
 
 
 def test_a_mutant_failing_another_way_is_a_mismatch() -> None:
-    def outcomes(leak: str, local: str) -> dict[str, list[Outcome]]:
+    right_applied = '{"closed":true,"written":true,"discWritten":false}'
+
+    def outcomes(
+        leak: str, local: str, applied: str = right_applied
+    ) -> dict[str, list[Outcome]]:
         return {
             "mutant-nostop": [Outcome(ex.NO_LEAK, "FAIL", leak)],
             "mutant-applyall": [Outcome(ex.ALL_LOCAL, "FAIL", local)],
+            "mutant-numbers": [Outcome(ex.APPLY, "FAIL", applied)],
         }
 
     right_local = 'rows={"album:label":"MB"} album:title=MB page=All MusicBrainz'
@@ -118,3 +124,11 @@ def test_a_mutant_failing_another_way_is_a_mismatch() -> None:
         ex.check_mutant_reasons(outcomes("error: the dialog never opened", right_local))
     with pytest.raises(ControlMismatch):
         ex.check_mutant_reasons(outcomes('window=["l"]', "error: no All local in page"))
+    with pytest.raises(ControlMismatch):
+        ex.check_mutant_reasons(
+            outcomes(
+                'window=["l"]',
+                right_local,
+                '{"closed":true,"written":false,"discWritten":false}',
+            )
+        )

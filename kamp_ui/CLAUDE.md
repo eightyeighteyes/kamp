@@ -119,6 +119,17 @@ Every sentence comes from `shared/recheck.ts` (`outcomeBanner`, `changeLine`, `r
 - **An error's `detail` is a string or `{ code, message }`.** `errorMessage` reads both; reading only the string hid every coded refusal.
 - **`MusicBrainzWait` is the one "MusicBrainz is down" banner**, for this dialog and Needs Review. Its countdown stays out of the live region, or a screen reader reads every second.
 
+## The advanced edit grid — KAMP-849
+`shared/advancedEdit.ts` holds the rules (staging, undo, Set for all, auto-number, validation, what a save's reply means, the grid's keys), `shared/advancedSession.ts` the open, save, reload and leave sequences, `shared/mbApply.ts` the MusicBrainz dialog's Apply. The last two take their requests as arguments, so `node --test` can fail any of them.
+- **A batch edit needs the version each file had when its row was read** (`?versions=true`). A background reload must not hand a pending row the new version: the user would overwrite a change they never saw. The exceptions are changes Kamp made itself: a failed row takes the version in the save's reply, and a deferred write that has run, or a save whose answer never came, is marked with `release`.
+- **`library.changed` arrives before the save's own answer.** A reload during a save keeps the edits that are out, or a failed row comes back blank.
+- **Everything that leaves the grid goes through `advanced.guard(fn)`,** and several calls can wait on one question: the breadcrumb clears the album and the artist in two. Changing tab is not leaving, because the pane stays mounted.
+- **The grid's keys are a pure function with a "this key is mine" answer.** App's window shortcuts see whatever is not stopped (Space plays, arrows seek), and a cell holding half-typed text must keep the browser's own undo.
+- **A sticky header or column needs `scroll-padding`,** or a cell focused with Tab stops underneath it.
+- **One matcher for the MusicBrainz dialog, `pairTracks`, keyed by track id.** Keys made of disc and number collide on an unnumbered album, and they change under an edit. A number that the pairing itself went by can never differ, so unnumbered tracks are paired by exact, unique title; without that, a track-number row could never appear.
+- **One bad field fails the whole row of a batch, its title too.** Apply leaves out a number past the file's total and names it in the toast.
+- **A rescan announces nothing when only a file's mtime changed.** A harness that needs the page to reread has to make a change that sends `library.changed`, and prove the reread happened before it saves.
+
 ## Sandboxed iframes (community extensions)
 
 - **srcdoc iframes inherit the parent document's CSP** — even if the srcdoc has its own `<meta http-equiv=Content-Security-Policy>`, the parent's CSP overrides script-src. To allow an inline script, hash-whitelist it in the parent CSP (`'sha256-...'` in `src/renderer/index.html`). Recompute the hash every time the shim changes: `node -e "const s='...';console.log('sha256-'+require('crypto').createHash('sha256').update(s,'utf8').digest('base64'))"`.

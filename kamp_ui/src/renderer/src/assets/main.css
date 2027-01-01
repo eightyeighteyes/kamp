@@ -13,6 +13,7 @@
 @import './new-arrival-highlight.css'; /* highlight modifier classes for .album-card */
 @import './transport.css';
 @import './track-list.css';
+@import './advanced-edit.css';
 @import './queue.css';
 @import './downloads.css';
 @import './crate.css';

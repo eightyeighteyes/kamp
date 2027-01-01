@@ -5,6 +5,7 @@ import {
   buildRows,
   bulkState,
   choiceOf,
+  chosenTracks,
   countDiffering,
   dialogKeyAction,
   differLabel,
@@ -103,7 +104,13 @@ const byId = (rs: DialogRow[], id: string): DialogRow => {
   return r
 }
 
-const emptySel = (): DialogSelection => ({ album: {}, tracks: {}, trackArtists: {} })
+const emptySel = (): DialogSelection => ({
+  album: {},
+  tracks: {},
+  trackArtists: {},
+  trackDiscs: {},
+  trackNumbers: {}
+})
 
 test('album rows compare the hydrated release, not the shallow candidate', () => {
   assert.equal(byId(rows.album, 'album:label').mb, 'Stub Label')
@@ -164,24 +171,44 @@ test('an unmatched track is a row of its own, never counted', () => {
   assert.equal(u.sel, undefined)
 })
 
-test('the disc shift of track 4 is a loud, read-only More row; matching numbers are not', () => {
-  const shift = byId(rows.moreTracks, 'more:4:disc')
-  assert.equal(shift.loud, true)
-  assert.equal(shift.differs, true)
-  assert.equal(shift.applicable, false)
-  assert.equal(shift.sel, undefined)
-  assert.equal(byId(rows.moreTracks, 'more:1:disc').differs, false)
+test('a disc number that differs is a row with a choice, counted, and loud', () => {
+  const disc = byId(rows.tracks, 'track:4:disc')
+  assert.deepEqual([disc.kind, disc.local, disc.mb], ['sub', '1', '2'])
+  assert.deepEqual(disc.sel, { group: 'trackDiscs', key: '4' })
+  assert.deepEqual([disc.applicable, disc.loud], [true, true])
+  // One that agrees is only for comparison.
+  const same = byId(rows.moreTracks, 'more:1:disc')
+  assert.deepEqual([same.differs, same.applicable], [false, false])
+  assert.equal(
+    rows.moreTracks.some((r) => r.id === 'more:4:disc'),
+    false
+  )
 })
 
-test('a disc shift from an unset local disc (0) differs but is not loud', () => {
+test('a disc that the library has no number for differs quietly', () => {
   const r = buildRows({
     localTracks: [local(1, { disc_number: 0 })],
     candidate: CANDIDATE,
     release: { ...RELEASE, total_discs: 1, tracks: [mbt(1, 1, 'MBAlbum 1', 1)] }
   })
-  const d = byId(r.moreTracks, 'more:1:disc')
-  assert.equal(d.differs, true)
-  assert.equal(d.loud, false)
+  const d = byId(r.tracks, 'track:1:disc')
+  assert.deepEqual([d.local, d.applicable, d.loud], ['', true, false])
+})
+
+test('an unnumbered track has a number row, and a name that is not "Track 0"', () => {
+  const r = buildRows({
+    localTracks: [local(1, { track_number: 0 })],
+    candidate: CANDIDATE,
+    release: { ...RELEASE, tracks: [mbt(2, 7, 'MBAlbum 1', 9)] }
+  })
+  const title = byId(r.tracks, 'track:1:title')
+  assert.deepEqual([title.label, title.a11yName], ['–', 'Track “MBAlbum 1” title'])
+  const number = byId(r.tracks, 'track:1:number')
+  assert.deepEqual([number.local, number.mb, number.applicable], ['', '7', true])
+  assert.deepEqual(number.sel, { group: 'trackNumbers', key: '1' })
+  // Paired by title, so the disc is a correction and not a doubt.
+  const disc = byId(r.tracks, 'track:1:disc')
+  assert.deepEqual([disc.mb, disc.applicable, disc.loud], ['2', true, false])
 })
 
 test('per-disc totals compare the library count with MusicBrainz', () => {
@@ -229,8 +256,8 @@ test('every More row is read-only', () => {
 })
 
 test('countDiffering counts applicable rows only', () => {
-  // album: date, label; tracks: 2, 3 titles and 3's artist.
-  assert.equal(countDiffering([...rows.album, ...rows.tracks]), 5)
+  // album: date, label; tracks: 2, 3 titles, 3's artist and 4's disc.
+  assert.equal(countDiffering([...rows.album, ...rows.tracks]), 6)
   assert.equal(countDiffering(rows.album), 2)
   assert.equal(countDiffering([...rows.moreAlbum, ...rows.moreTracks]), 0)
 })
@@ -247,7 +274,7 @@ test('bulkState: none, all mb, all local, mixed', () => {
   assert.equal(bulkState(all, applyAll(all, emptySel(), 'mb')), 'mb')
   assert.equal(bulkState(all, emptySel()), 'local')
   const mixed = applyAll(all, emptySel(), 'mb')
-  mixed.tracks['1-2'] = 'local'
+  mixed.tracks['2'] = 'local'
   assert.equal(bulkState(all, mixed), 'mixed')
 })
 
@@ -255,14 +282,17 @@ test('applyAll sets every applicable row and touches nothing else', () => {
   const all = [...rows.album, ...rows.tracks]
   const sel = emptySel()
   sel.album.title = 'local'
-  sel.tracks['1-1'] = 'local'
+  sel.tracks['1'] = 'local'
   const next = applyAll(all, sel, 'mb')
   assert.notEqual(next, sel)
   assert.deepEqual(next.album, { title: 'local', release_date: 'mb', label: 'mb' })
-  assert.deepEqual(next.tracks, { '1-1': 'local', '1-2': 'mb', '1-3': 'mb' })
-  assert.deepEqual(next.trackArtists, { '1-3': 'mb' })
+  assert.deepEqual(next.tracks, { 1: 'local', 2: 'mb', 3: 'mb' })
+  assert.deepEqual(next.trackArtists, { 3: 'mb' })
+  // A bulk choice is the user's word, a loud row's too.
+  assert.deepEqual(next.trackDiscs, { 4: 'mb' })
   // The input is not mutated.
-  assert.deepEqual(sel.tracks, { '1-1': 'local' })
+  assert.deepEqual(sel.tracks, { 1: 'local' })
+  assert.deepEqual(sel.trackDiscs, {})
 })
 
 test('a section-scoped applyAll leaves the other section alone', () => {
@@ -275,13 +305,12 @@ test('a section-scoped applyAll leaves the other section alone', () => {
 
 test('choiceOf defaults to local, and a read-only row is always local', () => {
   assert.equal(choiceOf(byId(rows.tracks, 'track:2:title'), emptySel()), 'local')
-  assert.equal(choiceOf(byId(rows.moreTracks, 'more:4:disc'), emptySel()), 'local')
+  assert.equal(choiceOf(byId(rows.moreTracks, 'more:1:disc'), emptySel()), 'local')
 })
 
 test('diffs-only hides agreeing tracks and counts them; unmatched stays shown', () => {
   const on = visibleTrackRows(rows.tracks, true)
-  // Tracks 1 and 4 agree on their titles (4's disc shift is a More row).
-  assert.equal(on.hiddenTracks, 2)
+  assert.equal(on.hiddenTracks, 1)
   assert.ok(on.rows.some((r) => r.id === 'track:5:unmatched'))
   assert.ok(!on.rows.some((r) => r.id === 'track:1:title'))
   const off = visibleTrackRows(rows.tracks, false)
@@ -289,14 +318,30 @@ test('diffs-only hides agreeing tracks and counts them; unmatched stays shown', 
   assert.equal(off.rows.length, rows.tracks.length)
 })
 
-test('track 4 agrees on its title, so diffs-only hides it with track 1', () => {
+test('a track that differs only in its disc keeps its title row, to say which it is', () => {
   const on = visibleTrackRows(rows.tracks, true)
-  assert.ok(!on.rows.some((r) => r.id === 'track:4:title'))
+  assert.ok(on.rows.some((r) => r.id === 'track:4:title'))
+  assert.ok(on.rows.some((r) => r.id === 'track:4:disc'))
+})
+
+test('chosenTracks carries the pair and its choices to Apply, unmatched tracks left out', () => {
+  const sel = applyAll(rows.tracks, emptySel(), 'mb')
+  sel.tracks['2'] = 'local'
+  const got = chosenTracks(RELEASE, LOCALS, sel)
+  assert.deepEqual(
+    got.map((t) => [t.localId, t.mb.title, t.title, t.artist, t.disc, t.number]),
+    [
+      [1, 'MBAlbum 1', 'local', 'local', 'local', 'local'],
+      [2, 'Renamed Two', 'local', 'local', 'local', 'local'],
+      [3, 'Renamed Three', 'mb', 'mb', 'local', 'local'],
+      [4, 'MBAlbum 4', 'local', 'local', 'mb', 'local']
+    ]
+  )
 })
 
 test('More rows: agreeing hidden under diffs-only, loud and info always shown', () => {
   const shown = visibleMoreRows([...rows.moreAlbum, ...rows.moreTracks], true).map((r) => r.id)
-  assert.ok(shown.includes('more:4:disc'))
+  assert.ok(shown.includes('more:disc1:total'))
   assert.ok(shown.includes('more:album:original_date'))
   assert.ok(!shown.includes('more:1:disc'))
   assert.equal(visibleMoreRows(rows.moreTracks, false).length, rows.moreTracks.length)
@@ -304,7 +349,7 @@ test('More rows: agreeing hidden under diffs-only, loud and info always shown', 
 
 test('moreFieldsSummary counts differing rows and drives the auto-expand', () => {
   const s = moreFieldsSummary(rows.moreTracks)
-  assert.equal(s.differs, 3) // track 4's disc, disc 1 total, disc 2 total
+  assert.equal(s.differs, 2) // disc 1 total, disc 2 total
   assert.equal(moreExpanded(null, s), true)
   assert.equal(moreExpanded(false, s), false)
   assert.equal(moreExpanded(null, moreFieldsSummary([])), false)

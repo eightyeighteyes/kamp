@@ -467,10 +467,13 @@ it needs, all in `stubFetch` (`scripts/harness/page.mjs`, see below):
   the driver has checked the pre-hydration state, then answered.
 
 Each tree builds its own synthetic library (check 14 writes tags), with
-`media.set_mp3_date` re-dating one track for a split album. The mutants:
+`media.set_mp3_date` re-dating one track for a split album, and
+`media.set_mp3_numbers` taking the disc total off another, so MusicBrainz's
+disc 2 can be written to it (KAMP-849). The mutants:
 `applyAll` made a no-op must fail only the three checks a bulk choice
 decides; the dialog's `stopPropagation` removed must fail only the window
-key-spy check, which is last because a leaked `?` opens an overlay. Every
+key-spy check, which is last because a leaked `?` opens an overlay; numbers
+left out of Apply's batch must fail only the Apply check. Every
 bulk check starts from a state set by per-row clicks, so a failed check
 can't change what the next one sees. `tests/test_harness_example_844.py`
 pins the names, mutants and expectations.
@@ -562,6 +565,28 @@ what Apply does, and the album page following a rename. Twelve mutants.
   some of them, so two replies can arrive in the order a check needs.
 - **"Never empty" needs an observer.** A `MutationObserver` keeps the fewest
   rows the page ever had; polling would miss one empty frame.
+
+### Worked example: KAMP-849 the advanced edit grid, where every failure is real
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp849_advanced_edit --controls
+```
+
+`scripts/drive_advanced_edit.mjs` records 16 checks on staging, undo, numbering,
+validation, saving and leaving. Fifteen mutants: every check has one that fails
+it, which `tests/test_harness_example_849.py` pins.
+
+- **Each check starts from `app.reload()`.** About two seconds each, and nothing
+  a broken check leaves staged can reach the next. Only Retry goes on from Save.
+- **The failing row fails in the daemon.** The driver moves the file's modified
+  time, and the batch answers `stale_file`. To show that a reload in between
+  doesn't hide it, the check proves that the grid read the album again first. A
+  scan that finds nothing new announces nothing, so the driver edits another
+  album to make the daemon say that the library changed.
+- **Type without the keys under test.** `edit()` clicks, types (`typeOver`) and
+  blurs, so a mutant of Tab or Enter fails only the check about them.
+- **`albumPage.mjs` opens an album's page**, for this driver and those of
+  KAMP-844 and KAMP-884.
 
 ### What is guaranteed, and how
 

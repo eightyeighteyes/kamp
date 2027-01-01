@@ -184,6 +184,83 @@ class TestFileVersion:
         assert one["file_version"]
 
 
+class TestTotalsOnTheVersionsRead:
+    """The advanced grid checks a number against the file's total (KAMP-849)."""
+
+    def test_every_format_reports_its_totals(self, lib: Library) -> None:
+        for track in lib.tracks():
+            path = lib.track(track["id"]).file_path
+            write_track_fields(path, {"track_total": 12, "disc_total": 2})
+        read = [(t["track_total"], t["disc_total"]) for t in lib.tracks()]
+        assert read == [(12, 2)] * 4
+
+    def test_a_file_without_totals_reports_none(self, lib: Library) -> None:
+        read = [(t["track_total"], t["disc_total"]) for t in lib.tracks()]
+        assert read == [(None, None)] * 4
+
+    def test_they_cost_a_file_read_so_only_when_asked_for(self, lib: Library) -> None:
+        path = lib.track(lib.tracks()[0]["id"]).file_path
+        write_track_fields(path, {"track_total": 12, "disc_total": 2})
+        plain = lib.client.get("/api/v1/tracks", params=KEY).json()
+        assert [t["track_total"] for t in plain] == [None] * 4
+        assert [t["disc_total"] for t in plain] == [None] * 4
+
+    def test_a_missing_file_and_a_stream_have_none(self, lib: Library) -> None:
+        path = lib.track(lib.tracks()[0]["id"]).file_path
+        write_track_fields(path, {"track_total": 12})
+        path.unlink()
+        assert lib.tracks()[0]["track_total"] is None
+        _stream(lib.index)
+        streams = lib.tracks(album_artist="Band", album="Streamed")
+        assert [t["track_total"] for t in streams] == [None, None]
+
+    def test_a_batch_result_carries_them(self, lib: Library) -> None:
+        path = lib.track(lib.tracks()[0]["id"]).file_path
+        write_track_fields(path, {"track_total": 12, "disc_total": 2})
+        result = lib.one(lib.tracks()[0], track_number=7)
+        assert (result["track"]["track_total"], result["track"]["disc_total"]) == (
+            12,
+            2,
+        )
+
+
+class TestPendingTitleOnTheVersionsRead:
+    """A deferred title is in no column yet, so the grid is told (KAMP-849)."""
+
+    def test_it_is_there_until_the_rename_lands(self, lib: Library) -> None:
+        first = lib.tracks()[0]
+        assert first["pending_title"] is None
+        lib.play(first["id"])
+
+        result = lib.one(first, title="Renamed")
+
+        assert result["status"] == "deferred"
+        assert result["track"]["title"] == "Song 1"
+        assert result["track"]["pending_title"] == "Renamed"
+        assert lib.tracks()[0]["pending_title"] == "Renamed"
+        plain = lib.client.get("/api/v1/tracks", params=KEY).json()
+        assert plain[0]["pending_title"] is None
+        lib.drain(first["id"])
+        (after,) = lib.tracks(track_id=str(first["id"]))
+        assert (after["title"], after["pending_title"]) == ("Renamed", None)
+
+    def test_the_old_title_can_be_put_back(self, lib: Library) -> None:
+        first = lib.tracks()[0]
+        lib.play(first["id"])
+        renamed = lib.one(first, title="Renamed")
+        back = lib.one(renamed["track"], title="Song 1")
+        assert back["status"] == "deferred"
+        lib.drain(first["id"])
+        assert lib.disk(first["id"]).title == "Song 1"
+
+    def test_a_deferred_number_is_not_a_pending_title(self, lib: Library) -> None:
+        first = lib.tracks()[0]
+        lib.play(first["id"])
+        result = lib.one(first, track_number=9)
+        assert result["status"] == "deferred"
+        assert result["track"]["pending_title"] is None
+
+
 # ------------------------------------------------------------ tag-only fields
 
 

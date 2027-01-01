@@ -42,6 +42,10 @@ import type { AlbumKey, RecheckPlan, RecheckResult, RenameFollow } from '../../s
 import { flattenGroups } from '../../shared/reviewView'
 import { INITIAL_REVIEWS, createReviewSession } from '../../shared/reviewSession'
 import type { ReviewSession, ReviewsState } from '../../shared/reviewSession'
+import { CLOSED_ADVANCED, createAdvancedSession } from '../../shared/advancedSession'
+import type { AdvancedSession, AdvancedState, AlbumRef } from '../../shared/advancedSession'
+import { applyRelease } from '../../shared/mbApply'
+import type { MBApply } from '../../shared/mbApply'
 import { albumForTrackNav } from './utils/albumFromTrack'
 import type { DisplayStyle } from './components/modules/registry'
 import { applyTheme } from '../../shared/theme'
@@ -160,6 +164,10 @@ type PlayerStore = ReviewSession & {
   stereoRackPlasmaMode: PlasmaMode
   stereoRackTraceStyle: TraceStyle
   albumEditMode: boolean
+  // KAMP-849: the advanced grid's state, and what changes it. Here and not in
+  // the grid, because anything that navigates away has to ask it first.
+  advancedEdit: AdvancedState
+  advanced: AdvancedSession
   albumMetaExpanded: boolean
   albumRenameProgress: { done: number; total: number } | null
   sortOrder:
@@ -480,7 +488,10 @@ type PlayerStore = ReviewSession & {
     displayAlbum: string | null,
     displayAlbumArtist: string | null
   ) => Promise<void>
+  // Write what the MusicBrainz dialog chose, and say what could not be written.
+  applyMusicBrainz: (album: AlbumRef, payload: MBApply) => Promise<void>
   deferredOps: Record<number, number> // track_id → op_id
+  loadDeferredOps: () => Promise<void>
   clearDeferredOp: (trackId: number) => void
   setAlbumRenameProgress: (progress: { done: number; total: number } | null) => void
   refreshOpenAlbum: () => Promise<void>
@@ -738,6 +749,7 @@ export const useStore = create<PlayerStore>((set, get) => ({
     (localStorage.getItem('stereo-rack:plasma-mode') as PlasmaMode) ?? 'sometimes',
   stereoRackTraceStyle: (localStorage.getItem('stereo-rack:trace-style') as TraceStyle) ?? 'glowy',
   albumEditMode: false,
+  advancedEdit: CLOSED_ADVANCED,
   albumMetaExpanded: localStorage.getItem('kamp:meta-expanded') === 'true',
   albumRenameProgress: null,
   sortOrder: 'album_artist',
@@ -1142,6 +1154,24 @@ export const useStore = create<PlayerStore>((set, get) => ({
     get().goToTrackAlbum(track)
     get().setAlbumEditMode(true)
   },
+  // ---------------------------------------------------------------------------
+  // Advanced edit (KAMP-849)
+  // ---------------------------------------------------------------------------
+  advanced: createAdvancedSession({
+    get: () => get().advancedEdit,
+    set: (change) =>
+      set((s) => ({ advancedEdit: { ...s.advancedEdit, ...change(s.advancedEdit) } })),
+    api: {
+      getTracks: (a) =>
+        api.getTracksForAlbum(a.album_artist, a.album, a.track_id, { versions: true }),
+      batchTags: api.batchTags
+    },
+    tell: (text) => get().showFlashToast(text, 'error'),
+    // The daemon announces what it wrote, so the library reloads by itself.
+    onSaved: (reply) => {
+      if (reply && reply.deferred > 0) void get().loadDeferredOps()
+    }
+  }),
   // ---------------------------------------------------------------------------
   // Wishlist (KAMP-807)
   // ---------------------------------------------------------------------------
@@ -1596,16 +1626,17 @@ export const useStore = create<PlayerStore>((set, get) => ({
     set({ stereoRackTraceStyle: v })
   },
 
-  setAlbumEditMode: (mode) => {
-    // Auto-expand the liner notes panel when entering edit mode so the
-    // editable fields are always visible without a separate interaction.
-    if (mode && !get().albumMetaExpanded) {
-      localStorage.setItem('kamp:meta-expanded', 'true')
-      set({ albumEditMode: mode, albumMetaExpanded: true })
-    } else {
-      set({ albumEditMode: mode })
-    }
-  },
+  setAlbumEditMode: (mode) =>
+    get().advanced.guard(() => {
+      // Auto-expand the liner notes panel when entering edit mode so the
+      // editable fields are always visible without a separate interaction.
+      if (mode && !get().albumMetaExpanded) {
+        localStorage.setItem('kamp:meta-expanded', 'true')
+        set({ albumEditMode: mode, albumMetaExpanded: true })
+      } else {
+        set({ albumEditMode: mode })
+      }
+    }),
 
   setAlbumMetaExpanded: (expanded) => {
     localStorage.setItem('kamp:meta-expanded', String(expanded))
@@ -1744,9 +1775,11 @@ export const useStore = create<PlayerStore>((set, get) => ({
         },
         ...(next.step === 'swap' ? { albumEditMode: false } : {})
       }))
+      if (next.step === 'swap') get().advanced.follow(album)
     } catch {
       // Best-effort — stale track list is better than a broken UI.
     }
+    void get().advanced.reload()
   },
 
   applyRecheck: async (album, plan) => {
@@ -1773,15 +1806,21 @@ export const useStore = create<PlayerStore>((set, get) => ({
 
   // Artist and genre filters are mutually exclusive (KAMP-550): selecting one
   // clears the other so only one filter is ever active.
+  // KAMP-849: these three leave the album page, so they go through the advanced
+  // grid's guard, which holds them back while it has edits that would be lost.
   selectArtist: (artist) =>
-    set((s) => ({
-      library: { ...s.library, selectedArtist: artist, selectedGenre: null, selectedAlbum: null }
-    })),
+    get().advanced.guard(() =>
+      set((s) => ({
+        library: { ...s.library, selectedArtist: artist, selectedGenre: null, selectedAlbum: null }
+      }))
+    ),
 
   selectGenre: (genre) =>
-    set((s) => ({
-      library: { ...s.library, selectedGenre: genre, selectedArtist: null, selectedAlbum: null }
-    })),
+    get().advanced.guard(() =>
+      set((s) => ({
+        library: { ...s.library, selectedGenre: genre, selectedArtist: null, selectedAlbum: null }
+      }))
+    ),
 
   // KAMP-611: navigate to a genre's filter from a genre pill. Applies the filter
   // (which clears the open album back to the grid) and opens the Collection panel
@@ -1820,14 +1859,18 @@ export const useStore = create<PlayerStore>((set, get) => ({
   },
 
   selectAlbum: async (album) => {
-    set((s) => ({
-      library: { ...s.library, selectedAlbum: album },
-      albumEditMode: false,
-      // A finished rename has nothing more to follow; one still being written
-      // does, if the user comes back to that album.
-      recheckFollow: s.recheckFollow?.done ? null : s.recheckFollow
-    }))
-    if (album) await get().loadTracks(album.album_artist, album.album, album.track_id)
+    let loading: Promise<void> | undefined
+    get().advanced.guard(() => {
+      set((s) => ({
+        library: { ...s.library, selectedAlbum: album },
+        albumEditMode: false,
+        // A finished rename has nothing more to follow; one still being written
+        // does, if the user comes back to that album.
+        recheckFollow: s.recheckFollow?.done ? null : s.recheckFollow
+      }))
+      if (album) loading = get().loadTracks(album.album_artist, album.album, album.track_id)
+    })
+    await loading
   },
 
   loadTracks: async (albumArtist, album, trackId = null) => {
@@ -2305,12 +2348,24 @@ export const useStore = create<PlayerStore>((set, get) => ({
     void get().loadQueue()
   },
 
-  clearDeferredOp: (trackId) =>
+  loadDeferredOps: async () => {
+    try {
+      const ops = await api.getDeferredOps()
+      set({ deferredOps: Object.fromEntries(ops.map((o) => [o.track_id, o.op_id])) })
+    } catch {
+      // Best-effort: the marks are only hints.
+    }
+  },
+
+  clearDeferredOp: (trackId) => {
     set((s) => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { [trackId]: _removed, ...rest } = s.deferredOps
       return { deferredOps: rest }
-    }),
+    })
+    // Kamp has written the file, so the grid's version of it is out of date.
+    get().advanced.release(trackId)
+  },
 
   setAlbumRenameProgress: (progress) => set({ albumRenameProgress: progress }),
 
@@ -2346,9 +2401,26 @@ export const useStore = create<PlayerStore>((set, get) => ({
     )
     if (updatedAlbum) {
       set((s) => ({ library: { ...s.library, selectedAlbum: updatedAlbum } }))
+      get().advanced.follow(updatedAlbum)
       await get().loadTracks(newArtist, newAlbum)
     }
     return null
+  },
+
+  applyMusicBrainz: async (album, payload) => {
+    const told = await applyRelease(album, payload, {
+      patchMeta: (a, fields) => get().patchAlbumMeta(a.album_artist, a.album, fields),
+      rename: (a, fields) => get().patchAlbumTags(a.album_artist, a.album, fields),
+      getTracks: (a) =>
+        api.getTracksForAlbum(a.album_artist, a.album, a.track_id, { versions: true }),
+      batchTags: api.batchTags,
+      setRecording: api.patchTrackMeta
+    })
+    // The batch may have left changes waiting for playback to end.
+    void get().loadDeferredOps()
+    void get().loadQueue()
+    await get().refreshOpenAlbum()
+    if (told) get().showFlashToast(told, 'error')
   },
 
   patchAlbumDisplay: async (albumArtist, album, displayAlbum, displayAlbumArtist) => {

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useStore } from './store'
-import { connectStateStream, getDeferredOps } from './api/client'
+import { connectStateStream } from './api/client'
 import { CollectionPanel } from './components/CollectionPanel'
 import { PanelToggleTabs } from './components/PanelToggleTabs'
 import { BaseKampView } from './components/BaseKampView'
@@ -12,6 +12,7 @@ import { DownloadsView } from './components/DownloadsView'
 import { CrateView } from './components/CrateView'
 import { WishlistView } from './components/WishlistView'
 import { NeedsReviewView } from './components/NeedsReviewView'
+import { AdvancedLeave } from './components/AdvancedLeave'
 import { ReviewConfirm } from './components/ReviewConfirm'
 import { ReviewToast } from './components/ReviewToast'
 import { PreferencesDialog } from './components/PreferencesDialog'
@@ -402,11 +403,7 @@ export default function App(): React.JSX.Element {
           void useStore.getState().refreshReviews() // KAMP-846: seed the badge
           // Reconcile pip state in case deferred_op.completed was missed
           // while the WS was disconnected.
-          void getDeferredOps().then((ops) => {
-            const map: Record<number, number> = {}
-            for (const { track_id, op_id } of ops) map[track_id] = op_id
-            useStore.setState({ deferredOps: map })
-          })
+          void useStore.getState().loadDeferredOps()
         },
         onLibraryChanged,
         onAlbumRenameProgress: (done, total) => {
@@ -836,8 +833,12 @@ export default function App(): React.JSX.Element {
     } else if (panel.kind === 'builtin' && panel.id === 'kamp.library') {
       void setActiveView('library')
       setActiveExtPanel(null)
-      const { selectedArtist, selectedAlbum } = useStore.getState().library
-      if (selectedArtist !== null || selectedAlbum !== null) selectArtist(null)
+      const { library, advancedEdit } = useStore.getState()
+      const { selectedArtist, selectedAlbum } = library
+      // KAMP-849: coming back from another tab shows the advanced grid as it was
+      // left. Resetting would ask to discard it each time the user looks away.
+      const resume = advancedEdit.album !== null && !wasCurrent
+      if ((selectedArtist !== null || selectedAlbum !== null) && !resume) selectArtist(null)
     } else if (panel.kind === 'builtin' && panel.id === 'kamp.review') {
       // Same rule as Playlists: a click on the tab you are already on goes back
       // to the plain list, and Ctrl+Tab cycling past leaves it as it was.
@@ -1094,6 +1095,7 @@ export default function App(): React.JSX.Element {
       <SandboxedExtensionLoader extensions={phase2Extensions} />
       <StreamingLimitNudge />
       <ReviewConfirm />
+      <AdvancedLeave />
       <ReviewToast />
       {flashToast && (
         <div

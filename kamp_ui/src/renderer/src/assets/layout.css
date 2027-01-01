@@ -754,6 +754,10 @@ html[data-fullscreen='true'] .view-tabs {
 /* KAMP-846: both scroll, or sit in something that does. */
 .review-row:focus-visible,
 .review-detail:focus-visible,
+/* KAMP-849: the grid is in an overflow:hidden page and its cells scroll. */
+.adv-edit:focus-visible,
+.adv-btn:focus-visible,
+.adv-strip__option:focus-visible,
 .hero-art-btn:focus-visible,
 .search-clear:focus-visible,
 .track-title:focus-visible,

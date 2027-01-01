@@ -9,6 +9,7 @@
 import { trackArtPath } from '../../../shared/wishlistTrack'
 import type { StreamingLimit } from '../../../shared/wishlistView'
 import type { ArtTrack } from '../../../shared/wishlistTrack'
+import type { BatchEdit, BatchReply } from '../../../shared/advancedEdit'
 import type { RecheckPlan, RecheckResult } from '../../../shared/recheck'
 import { errorMessage } from '../../../shared/recheck'
 import type { ActionReply } from '../../../shared/reviewActions'
@@ -60,6 +61,12 @@ export type Track = {
   display_album: string | null
   display_album_artist: string | null
   album_art_version: number | null
+  // Only filled by a read that asked for `versions`, and by a batch edit's
+  // results (KAMP-848/849). Totals live in the files, not in the library.
+  file_version?: string | null
+  track_total?: number | null
+  disc_total?: number | null
+  pending_title?: string | null
 }
 
 // The uri a track is reached by: prefer a local file source, else the first
@@ -513,11 +520,18 @@ export const getMagicPlaylistModuleContent = (
 export const getTracksForAlbum = (
   albumArtist: string,
   album: string,
-  trackId: number | null = null
+  trackId: number | null = null,
+  { versions = false }: { versions?: boolean } = {}
 ): Promise<Track[]> => {
   const base = `/api/v1/tracks?album_artist=${encodeURIComponent(albumArtist)}&album=${encodeURIComponent(album)}`
-  return get(trackId != null ? `${base}&track_id=${trackId}` : base)
+  return get(
+    `${base}${trackId != null ? `&track_id=${trackId}` : ''}${versions ? '&versions=true' : ''}`
+  )
 }
+
+/** Many tracks' tags in one request, with a result for each (KAMP-848). */
+export const batchTags = (tracks: BatchEdit[]): Promise<BatchReply> =>
+  postWithDetail('/api/v1/tracks/batch-tags', { tracks })
 
 export type PlaylistSearchResult = Playlist & { source: string }
 

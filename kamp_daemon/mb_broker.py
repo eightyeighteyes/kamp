@@ -19,10 +19,10 @@ Design notes (the review that shaped them is KAMP-861-2-review.md):
 
 - **One time budget.** One broker call can take at most
   :attr:`BrokerConfig.call_budget_s` (musicbrainzngs's own retries, socket
-  timeouts and back-off, or a busy server's retries). The client stamps a deadline of queue allowance
-  plus that budget, the executor starts a call only if it can finish
-  before the deadline, and the client waits until the deadline plus a
-  grace. So a started call always finishes before its client stops
+  timeouts and back-off, or a busy server's retries). The client stamps
+  a deadline of queue allowance plus that budget, the executor starts a
+  call only if it can finish before the deadline, and the client waits
+  until the deadline plus a grace. So a started call always finishes before its client stops
   waiting, and a retry from ``_mb_call`` never duplicates a request that
   is still in flight. A queued request whose client hung up is skipped.
 - **The caller's limits travel with the call** (KAMP-895): how many

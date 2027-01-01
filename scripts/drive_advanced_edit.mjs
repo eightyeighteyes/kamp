@@ -215,18 +215,23 @@ await withKamp(async (app) => {
     await clickEdit('Quick edit')
     await sleep(300)
     const stayed = { shown: await shown(), asked: await exists(ASK) }
+    const pair = same(clean.header, [
+      ['Quick edit', 'false', 'false'],
+      ['Advanced', 'true', null]
+    ])
+    const instead = same(clean.shown, [true, false, false])
+    const off = dirty[0][2] === 'true' && !stayed.asked && same(stayed.shown, [true, false, false])
+    // A Quick edit that is not off asks to leave, over the grid's own buttons.
+    if (!off) return result({ pair, instead, off }, { clean, dirty, stayed })
     await realClick(`${GRID} [data-adv="discard"]`)
     const again = await header()
     await clickEdit('Quick edit')
     await until(() => exists(QUICK_INPUT), WAIT)
     return result(
       {
-        pair: same(clean.header, [
-          ['Quick edit', 'false', 'false'],
-          ['Advanced', 'true', null]
-        ]),
-        instead: same(clean.shown, [true, false, false]),
-        off: dirty[0][2] === 'true' && !stayed.asked && same(stayed.shown, [true, false, false]),
+        pair,
+        instead,
+        off,
         on: again[0][2] === 'false' && same(await shown(), [false, true, true])
       },
       { clean, dirty, stayed }
@@ -486,7 +491,10 @@ await withKamp(async (app) => {
     for (const n of [1, 2, 3, 4]) touch('Persist Album', n)
     await scan()
     const library = await numbers('Persist Album')
-    return result({ written, files: same(files, want), rescanned: same(library, want) }, { files })
+    return result(
+      { written, files: same(files, want), rescanned: same(library, want) },
+      { onDisk: files }
+    )
   })
   await step(EARLY, async () => {
     const [one] = await openGrid('Early Album')

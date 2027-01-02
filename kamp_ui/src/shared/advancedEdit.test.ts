@@ -12,6 +12,7 @@ import {
   discardEdits,
   failSave,
   gridKeyAction,
+  hiddenProblems,
   isChanged,
   isDirty,
   numberingPreview,
@@ -44,6 +45,20 @@ const track = (id: number, over: Partial<GridTrack> = {}): GridTrack => ({
   track_total: null,
   disc_total: null,
   pending_title: null,
+  mb_recording_id: '',
+  release_date: '',
+  original_date: '',
+  mb_release_id: '',
+  mb_release_group_id: '',
+  mb_artist_ids: '',
+  compilation: false,
+  sort_artist: '',
+  sort_album_artist: '',
+  sort_album: '',
+  sort_title: '',
+  composer: '',
+  isrc: '',
+  catalog_number: '',
   ...over
 })
 const streamed = (id: number, over: Partial<GridTrack> = {}): GridTrack =>
@@ -260,17 +275,155 @@ test('a number must be whole, from 1 to 65535, and can’t be taken away', () =>
   assert.equal(saveBlock(set1(d, 1, 'title', 'New')), null)
 })
 
-test('a number past the file’s own total says what the file says', () => {
+test('a number past its total says so on the cell that was edited', () => {
   const d = openDraft([track(1, { track_total: 5, disc_total: 1 })])
   assert.equal(problemAt(set1(d, 1, 'track_number', '5'), 1, 'track_number'), null)
   assert.equal(
     problemAt(set1(d, 1, 'track_number', '9'), 1, 'track_number'),
-    'This file says 5 tracks. Totals can’t be edited yet.'
+    'The total is 5 tracks. Raise it or lower this number.'
   )
   assert.equal(
     problemAt(set1(d, 1, 'disc_number', '2'), 1, 'disc_number'),
-    'This file says 1 disc. Totals can’t be edited yet.'
+    'The total is 1 disc. Raise it or lower this number.'
   )
+  // Raising the total with it is the fix.
+  const both = set1(set1(d, 1, 'track_number', '9'), 1, 'track_total', '9')
+  assert.equal(problemAt(both, 1, 'track_number'), null)
+  assert.equal(saveBlock(both), null)
+})
+
+test('a total below the number says so on the total, and blocks Save', () => {
+  const d = set1(openDraft([track(4, { track_total: 5 })]), 4, 'track_total', '3')
+  assert.equal(problemAt(d, 4, 'track_total'), 'Track number 4 is past this total.')
+  assert.equal(problemAt(d, 4, 'track_number'), null)
+  assert.match(saveBlock(d) ?? '', /marked/i)
+})
+
+test('a pair nothing touched is not judged, however wrong it is in the file', () => {
+  const d = set1(openDraft([track(9, { track_total: 5 })]), 9, 'title', 'New')
+  assert.equal(saveBlock(d), null)
+})
+
+test('a total needs a number beside it, and can’t be removed', () => {
+  const blank = openDraft([track(1, { track_number: 0 })])
+  assert.equal(
+    problemAt(set1(blank, 1, 'track_total', '4'), 1, 'track_total'),
+    'A total needs a number beside it: set the track number too.'
+  )
+  const d = openDraft([track(1, { track_total: 4 })])
+  assert.match(problemAt(set1(d, 1, 'track_total', ''), 1, 'track_total') ?? '', /remove/i)
+  for (const bad of ['x', '0', '65536'])
+    assert.match(problemAt(set1(d, 1, 'track_total', bad), 1, 'track_total') ?? '', /1 to 65535/)
+})
+
+// A file with no disc tag reads as disc 1 in the library, but the daemon judges
+// the file: a total sent alone would be refused, and retyping "1" stages nothing.
+test('an edited total is sent with its number, edited or not', () => {
+  const d = openDraft([track(2, { disc_number: 1, disc_total: null })])
+  assert.deepEqual(buildEdits(set1(d, 2, 'disc_total', '2'))[0].fields, {
+    disc_number: 1,
+    disc_total: 2
+  })
+  assert.deepEqual(buildEdits(set1(d, 2, 'track_total', '12'))[0].fields, {
+    track_number: 2,
+    track_total: 12
+  })
+  assert.equal(changeCount(set1(d, 2, 'disc_total', '2')), 1)
+})
+
+test('a date is YYYY, YYYY-MM or YYYY-MM-DD, in the calendar, or empty', () => {
+  const d = openDraft([track(1, { release_date: '1999', original_date: '1998-01-02' })])
+  const at = (value: string): string | null =>
+    problemAt(set1(d, 1, 'original_date', value), 1, 'original_date')
+  for (const good of ['2001', '2001-12', '2000-02-29', ' 2001-02-03 ', ''])
+    assert.equal(at(good), null, good)
+  for (const bad of ['01', '2001-1', '2001/01/01', 'May 2001', '2001-01-01T00'])
+    assert.match(at(bad) ?? '', /YYYY/, bad)
+  for (const bad of ['2001-13', '2001-00', '2001-02-29', '1900-02-29', '2001-04-31', '0000'])
+    assert.match(at(bad) ?? '', /calendar/, bad)
+})
+
+const ID = '0f0e0d0c-1111-2222-3333-444455556666'
+
+test('a MusicBrainz ID is a UUID or empty; artist IDs are a list of them', () => {
+  const d = openDraft([track(1, { mb_release_id: ID })])
+  const at = (field: GridField, value: string): string | null =>
+    problemAt(set1(d, 1, field, value), 1, field)
+  assert.equal(at('mb_release_id', ''), null)
+  assert.equal(at('mb_recording_id', ID.toUpperCase()), null)
+  assert.match(at('mb_release_group_id', 'nope') ?? '', /UUID/)
+  assert.equal(at('mb_artist_ids', `${ID};${ID}`), null)
+  assert.match(at('mb_artist_ids', `${ID}; nope`) ?? '', /UUID/)
+  const list = set1(d, 1, 'mb_artist_ids', ` ${ID} ;; ${ID};`)
+  assert.equal(valueAt(list, list.rows[0], 'mb_artist_ids'), `${ID}; ${ID}`)
+})
+
+// The daemon splits the untrimmed value at "; ", so a trailing one is an empty
+// last entry. Trimming first would leave "A;".
+test('a list is split before it is trimmed', () => {
+  const d = openDraft([track(1)])
+  for (const field of ['composer', 'isrc', 'catalog_number'] as const) {
+    const at = set1(d, 1, field, ' A; ;  B ; ')
+    assert.equal(valueAt(at, at.rows[0], field), 'A; B', field)
+    const one = set1(d, 1, field, 'A; ')
+    assert.equal(valueAt(one, one.rows[0], field), 'A', field)
+  }
+  // A "; " in a sort title is punctuation.
+  const title = set1(d, 1, 'sort_title', 'A; ')
+  assert.equal(valueAt(title, title.rows[0], 'sort_title'), 'A;')
+})
+
+test('every tag field is read, and saved under its own name in column order', () => {
+  let d = openDraft([track(1, { compilation: true, composer: 'Bach', disc_total: 2 })])
+  assert.equal(valueAt(d, d.rows[0], 'compilation'), '1')
+  assert.equal(valueAt(d, d.rows[0], 'composer'), 'Bach')
+  assert.equal(valueAt(d, d.rows[0], 'disc_total'), '2')
+  d = set1(d, 1, 'catalog_number', 'X-1')
+  d = set1(d, 1, 'sort_artist', 'Bach, J. S.')
+  d = set1(d, 1, 'compilation', '')
+  d = set1(d, 1, 'release_date', '2001')
+  const [edit] = buildEdits(d)
+  assert.deepEqual(Object.entries(edit.fields), [
+    ['release_date', '2001'],
+    ['compilation', false],
+    ['sort_artist', 'Bach, J. S.'],
+    ['catalog_number', 'X-1']
+  ])
+  assert.equal(
+    buildEdits(set1(openDraft([track(1)]), 1, 'compilation', '1'))[0].fields.compilation,
+    true
+  )
+})
+
+test('a problem on a hidden column is named for the row heading', () => {
+  let d = set1(openDraft([track(1)]), 1, 'original_date', 'soon')
+  d = set1(d, 1, 'title', ' ')
+  assert.deepEqual(hiddenProblems(d, 1, ['title', 'artist']), [
+    {
+      field: 'original_date',
+      name: 'Original date',
+      message: 'Enter a date as YYYY, YYYY-MM or YYYY-MM-DD.'
+    }
+  ])
+  assert.deepEqual(hiddenProblems(d, 1, ['title', 'original_date']), [])
+})
+
+test('what the daemon said about a number goes when its total is edited', () => {
+  let d = set1(openDraft([track(1, { track_total: 5 })]), 1, 'track_number', '3')
+  d = settleSave(startSave(d), {
+    summary: '0 of 1 written',
+    deferred: 0,
+    results: [
+      result(track(1, { track_total: 2 }), 'failed', [], {
+        reason: 'number_exceeds_total',
+        field: 'track_number',
+        message: '3 is past the file’s 2 tracks'
+      })
+    ]
+  })
+  // The reloaded total is 2, so the cell says so in the grid's own words.
+  assert.match(problemAt(d, 1, 'track_number') ?? '', /2 tracks/)
+  assert.equal(problemAt(set1(d, 1, 'track_total', '6'), 1, 'track_number'), null)
 })
 
 test('a title can’t be empty; an artist can', () => {

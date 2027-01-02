@@ -3,6 +3,7 @@ import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
 import {
+  FIELD,
   GRID_FIELDS,
   applyNumbering,
   cancelNumbering,
@@ -28,13 +29,6 @@ import {
 import type { Draft, GridField, GridRow } from '../../../shared/advancedEdit'
 import { EditableCell } from './EditableCell'
 
-const HEADINGS: Record<GridField, string> = {
-  disc_number: 'Disc',
-  track_number: 'Track',
-  title: 'Title',
-  artist: 'Artist'
-}
-
 type Change = (fn: (draft: Draft) => Draft) => void
 
 /**
@@ -58,7 +52,7 @@ function SetForAll({
   const inputRef = useRef<HTMLInputElement>(null)
   const tooltip = useTooltip()
   const { value, mixed } = columnValue(draft, field)
-  const name = HEADINGS[field].toLowerCase()
+  const name = FIELD[field].name.toLowerCase()
 
   const apply = (): void => {
     if (typed === null || readOnly) return
@@ -89,7 +83,7 @@ function SetForAll({
         value={typed ?? value}
         placeholder={mixed ? '(mixed)' : ''}
         readOnly={readOnly}
-        aria-label={`${HEADINGS[field]} for every track${mixed ? ', mixed values' : ''}`}
+        aria-label={`${FIELD[field].name} for every track${mixed ? ', mixed values' : ''}`}
         onChange={(e) => setTyped(e.target.value)}
         onKeyDown={onKeyDown}
       />
@@ -285,7 +279,7 @@ export function AdvancedEditGrid({
                 </th>
                 {GRID_FIELDS.map((field) => (
                   <th scope="col" key={field} className={`adv-column adv-column--${field}`}>
-                    <div className="adv-column__name">{HEADINGS[field]}</div>
+                    <div className="adv-column__name">{FIELD[field].heading}</div>
                     {field === 'track_number' ? (
                       <button
                         type="button"
@@ -323,7 +317,7 @@ export function AdvancedEditGrid({
                       <EditableCell
                         key={field}
                         field={field}
-                        label={`${HEADINGS[field]}, ${row.original.title}`}
+                        label={`${FIELD[field].name}, ${row.original.title}`}
                         value={valueAt(draft, row, field)}
                         original={row.original[field]}
                         changed={isChanged(draft, row.id, field)}

@@ -306,8 +306,8 @@ export function AdvancedEditGrid({
   const visible = visibleFields(groups)
   const toggle = (group: ColumnGroup): void => {
     const next = toggleGroup(groups, group)
-    setGroups(next)
     saveGroups(next)
+    setGroups(next)
     // Its preview is in a column that is going.
     if (draft?.numbering && !next.includes('numbering')) change(cancelNumbering)
   }

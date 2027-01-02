@@ -27,8 +27,7 @@ process, production's settings; one process per scenario, side by side):
 - L7 click: a pick refused with Retry-After 1, 3 and 10 ends inside 20 s,
   after at most 8 requests, and sends nothing in the 15 s after that.
 - L8 queued click: a pick stuck behind a busy import sends nothing once its
-  caller has stopped waiting (20 s). The import is through before the
-  broker's own queue allowance (60 s) would drop the pick anyway.
+  caller has stopped waiting (20 s). The import is through within 60 s.
 - L9 mixed: 24 answers of 502, then only 503s: 32 requests at most.
 
 Daemon (``IsolatedDaemon``, scratch state, needs port 47483):
@@ -85,8 +84,8 @@ SHARE = 0.75
 LOOKUPS = 20
 #: The Review API's wait for a pick (``review_api.FETCH_DEADLINE_S``).
 CLICK_DEADLINE_S = 20.0
-#: ``BrokerConfig.queue_allowance_s``: a call queued longer is never sent,
-#: whatever its limits, which would hide a missing click limit (L8).
+#: The longest the import may hold L8's pick. Before KAMP-893 the broker
+#: dropped a pick queued this long, which hid a missing click limit.
 QUEUE_ALLOWANCE_S = 60.0
 #: How long an ended click is watched: longer than any wait it could be in
 #: (10 s and a quarter; 14 s before KAMP-895).

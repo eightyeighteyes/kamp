@@ -17,14 +17,19 @@ warning per outage. CLI paths with no daemon keep the in-process client.
 
 Design notes (the review that shaped them is KAMP-861-2-review.md):
 
-- **One time budget.** One broker call can take at most
-  :attr:`BrokerConfig.call_budget_s` (musicbrainzngs's own retries, socket
-  timeouts and back-off, or a busy server's retries). The client stamps
-  a deadline of queue allowance plus that budget, the executor starts a
-  call only if it can finish before the deadline, and the client waits
-  until the deadline plus a grace. So a started call always finishes before its client stops
-  waiting, and a retry from ``_mb_call`` never duplicates a request that
-  is still in flight. A queued request whose client hung up is skipped.
+- **Queue time is free** (KAMP-893). A request waits as long as the broker
+  keeps making progress, and its call is never counted as failed for it.
+  While it is queued the broker says so every ``heartbeat_s``, but only
+  while its executor is moving; a client that hears nothing for three
+  beats stops waiting.
+- **Nothing is sent without a go.** When its turn comes the broker says
+  ``started`` and waits for the caller's ``go``. A caller that already gave
+  up never sends one, so it can fall back in process without the request
+  also being sent, and without being charged for it. After ``go`` the
+  client waits :attr:`BrokerConfig.call_budget_s` (musicbrainzngs's own
+  retries, socket timeouts and back-off, or a busy server's retries) plus
+  a grace, so a retry from ``_mb_call`` never duplicates a request that is
+  still in flight.
 - **The caller's limits travel with the call** (KAMP-895): how many
   requests, for how long, and for a click until when
   (``mb_retry.RetryLimits``). The reply to a failed call carries how many
@@ -40,7 +45,8 @@ Design notes (the review that shaped them is KAMP-861-2-review.md):
   by a SIGKILL is unlinked first (only a socket, only in our own 0700
   directory).
 - **Supervised by health, not liveness.** ``is_alive()`` says nothing
-  about a wedged accept loop or executor; the supervisor pings.
+  about a wedged accept loop or executor; the supervisor pings, and the
+  pong says whether the executor is still moving.
 """
 
 from __future__ import annotations
@@ -64,7 +70,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -90,7 +96,8 @@ MAX_SOCKET_PATH = 104
 _PROTOCOL = b"KMB1"
 _NONCE_BYTES = 32
 _HANDSHAKE_MAX = 256
-#: How long a client keeps waiting past its own deadline for the reply.
+#: Slack on every client wait: past a call's budget, or past the heartbeats
+#: a queued request should have had.
 _REPLY_GRACE_S = 5.0
 #: How long a process stays on its in-process client after a broker that
 #: never answered (it is wedged; the supervisor will restart it).
@@ -115,6 +122,12 @@ class BrokerConfig:
     set the delay to 0. *hostname* empty leaves musicbrainzngs's host alone.
     *stall_handler_s* is test-only: every connection handler sleeps that
     long first, which is how a health-ping failure is produced.
+
+    *heartbeat_s* is how often a queued caller is told it is still queued.
+    *stall_s* is how long the executor may go without progress (idle and
+    not looking at its queue, or past a call's budget) before the broker
+    stops saying so and the supervisor restarts it. It must exceed
+    *handshake_timeout_s*, which the executor can spend waiting for a go.
     """
 
     hostname: str = ""
@@ -123,7 +136,8 @@ class BrokerConfig:
     retry_delay_s: float = 2.0
     inner_retries: int = 8
     socket_timeout_s: float = 20.0
-    queue_allowance_s: float = 60.0
+    heartbeat_s: float = 5.0
+    stall_s: float = 30.0
     handshake_timeout_s: float = 5.0
     stall_handler_s: float = 0.0
 
@@ -142,6 +156,11 @@ class BrokerConfig:
             busy = mb_retry.IMPORT_BUDGET_S + self.socket_timeout_s
             busy += self.retry_delay_s * (n - 1)
         return max(tries, busy) + 1.0
+
+    @property
+    def wedged_after_s(self) -> float:
+        """A call running longer than this is stuck, not slow."""
+        return self.call_budget_s + self.stall_s
 
 
 @dataclass(frozen=True)
@@ -346,10 +365,12 @@ class _Request:
     fn_name: str
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
-    deadline: float
     enqueued_at: float
-    done: threading.Event
     limits: mb_retry.RetryLimits
+    # The executor's turn for this request, the caller's go, the reply.
+    offered: threading.Event = field(default_factory=threading.Event)
+    confirmed: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
     reply: Any = None
     cancelled: bool = False
 
@@ -365,6 +386,17 @@ class _BrokerState:
         self.seq = itertools.count(1)
         self.busy_since: float | None = None
         self.last_served_at: float | None = None
+        self.executor: threading.Thread | None = None
+        self.ticked_at = time.monotonic()  # the executor's last progress
+
+    def executor_moving(self) -> bool:
+        """False once queued requests can no longer expect a turn."""
+        if self.executor is None or not self.executor.is_alive():
+            return False
+        busy_since = self.busy_since
+        if busy_since is not None:
+            return time.time() - busy_since <= self.config.wedged_after_s
+        return time.monotonic() - self.ticked_at <= self.config.stall_s
 
 
 def _encode_error(exc: BaseException) -> tuple[Any, ...]:
@@ -390,17 +422,19 @@ def _encode_error(exc: BaseException) -> tuple[Any, ...]:
 def _execute(state: _BrokerState, req: _Request) -> None:
     import musicbrainzngs
 
+    confirmed = False
+    if not req.cancelled:
+        # The handler asks the caller; only its go lets the request out.
+        state.ticked_at = time.monotonic()
+        req.offered.set()
+        confirmed = req.confirmed.wait(state.config.handshake_timeout_s)
+    if req.cancelled or not confirmed:
+        reason = "cancelled" if req.cancelled else "unconfirmed"
+        logger.debug("mb-broker: skipped seq=%d reason=%s", req.seq, reason)
+        # Only a caller that is still there reads this: nothing was sent.
+        req.reply = ("dropped",)
+        return
     now = time.time()
-    if req.cancelled:
-        logger.debug("mb-broker: skipped seq=%d reason=cancelled", req.seq)
-        req.reply = ("cancelled",)
-        return
-    # The start rule: never start a call that could outlive its client's
-    # patience, so nothing is still in flight when the client retries.
-    if now + state.config.call_budget_s > req.deadline:
-        logger.debug("mb-broker: skipped seq=%d reason=expired", req.seq)
-        req.reply = ("expired",)
-        return
     state.busy_since = now
     mb_http_log.reset_total()
     try:
@@ -410,6 +444,8 @@ def _execute(state: _BrokerState, req: _Request) -> None:
     except Exception as exc:  # noqa: BLE001 - returned to the caller
         req.reply = _encode_error(exc)
     finally:
+        # Tick first: a long call must not look like a stall once it ends.
+        state.ticked_at = time.monotonic()
         state.busy_since = None
         state.last_served_at = time.time()
     # New fields go on the end: harnesses match this line's prefix.
@@ -424,6 +460,7 @@ def _execute(state: _BrokerState, req: _Request) -> None:
 
 def _executor(state: _BrokerState, stop: threading.Event) -> None:
     while not stop.is_set():
+        state.ticked_at = time.monotonic()
         try:
             _, _, req = state.queue.get(timeout=0.25)
         except queue.Empty:
@@ -432,6 +469,44 @@ def _executor(state: _BrokerState, stop: threading.Event) -> None:
             _execute(state, req)
         finally:
             req.done.set()
+
+
+def _hung_up(conn: Any) -> bool:
+    """A readable connection nobody should be writing on is a hang-up (the
+    caller died, or gave up). A pipe whose peer closed raises instead."""
+    try:
+        return bool(conn.poll(0))
+    except (OSError, EOFError):
+        return True
+
+
+def _serve_call(
+    conn: Any, state: _BrokerState, req: _Request, stop: threading.Event
+) -> None:
+    """See one queued request through. This thread is the connection's only
+    writer. Returning early means the caller is gone."""
+    beat_at = time.monotonic() + state.config.heartbeat_s
+    while not req.offered.wait(0.2):
+        if stop.is_set() or _hung_up(conn):
+            return
+        # Silence is the signal: no beat from an executor that isn't moving.
+        if time.monotonic() >= beat_at and state.executor_moving():
+            conn.send(("queued",))
+            beat_at = time.monotonic() + state.config.heartbeat_s
+    conn.send(("started",))
+    # done without confirmed: the executor stopped waiting for the go.
+    while not req.done.is_set():
+        if conn.poll(0.2):
+            if conn.recv() != ("go",) or _hung_up(conn):
+                return
+            req.confirmed.set()
+            break
+        if stop.is_set():
+            return
+    while not req.done.wait(0.2):
+        if stop.is_set() or _hung_up(conn):
+            return
+    conn.send(req.reply)
 
 
 def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -> None:
@@ -446,10 +521,16 @@ def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -
         msg = conn.recv()
         if msg == ("ping",):
             conn.send(
-                ("pong", state.busy_since, state.queue.qsize(), state.last_served_at)
+                (
+                    "pong",
+                    state.busy_since,
+                    state.queue.qsize(),
+                    state.last_served_at,
+                    state.executor_moving(),
+                )
             )
             return
-        _kind, priority, fn_name, args, kwargs, deadline, limits = msg
+        _kind, priority, fn_name, args, kwargs, limits = msg
         if fn_name not in ALLOWED:
             logger.warning("mb-broker: refused %r (not allowlisted)", fn_name)
             conn.send(("refused", str(fn_name)))
@@ -460,9 +541,7 @@ def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -
             fn_name,
             tuple(args),
             dict(kwargs),
-            float(deadline),
             time.time(),
-            threading.Event(),
             limits,
         )
         state.queue.put((req.priority, req.seq, req))
@@ -473,20 +552,14 @@ def _handle(conn: Any, state: _BrokerState, key: bytes, stop: threading.Event) -
             fn_name,
             state.queue.qsize(),
         )
-        while not req.done.wait(0.2):
-            # A readable connection while we wait is the caller hanging up
-            # (it died, or gave up): its queued work must never run.
-            # A pipe whose peer closed raises instead of polling readable.
-            try:
-                hung_up = conn.poll(0)
-            except (OSError, EOFError):
-                hung_up = True
-            if hung_up:
+        try:
+            _serve_call(conn, state, req, stop)
+        finally:
+            # However we leave, the executor must not wait for this caller,
+            # and a request it never confirmed must never run.
+            if not req.confirmed.is_set():
                 req.cancelled = True
-                return
-            if stop.is_set():
-                return
-        conn.send(req.reply)
+                req.confirmed.set()
     except Exception as exc:  # noqa: BLE001 - one connection, one thread
         logger.debug("mb-broker: connection dropped: %s: %s", type(exc).__name__, exc)
     finally:
@@ -511,6 +584,7 @@ def serve(
     executor = threading.Thread(
         target=_executor, args=(state, stop), daemon=True, name="mb-broker-executor"
     )
+    state.executor = executor
     executor.start()
     if on_ready is not None:
         on_ready()
@@ -630,6 +704,10 @@ class _ProcessHealth:
 _health = _ProcessHealth()
 
 
+class _Unsent(Exception):
+    """The broker call ended before our go, so no request left for it."""
+
+
 class RemoteHTTPError(Exception):
     """The HTTP failure a broker call ended in; ``code`` is where
     ``_mb_call`` reads the status (404 not found, 400/401 refused)."""
@@ -664,9 +742,6 @@ def _rebuild(reply: tuple[Any, ...]) -> BaseException:
             rebuilt = found(message)
             return rebuilt
         return RuntimeError(f"{type_name}: {message}")
-    if reply[0] == "expired":
-        rebuilt = musicbrainzngs.NetworkError("broker queue deadline")
-        return rebuilt
     if reply[0] == "refused":
         return ValueError(f"the broker refused {reply[1]!r}")
     return RuntimeError(f"unexpected broker reply {reply[0]!r}")
@@ -676,9 +751,10 @@ class BrokerTransport:
     """A ``tagger`` transport that sends each attempt to the broker.
 
     One connection per call, so it is safe from the picker's threadpool.
-    Any failure before a reply falls back to the in-process client for
-    that call (the worker already applied the user agent); a broker that
-    dies after the request was sent raises NetworkError instead, so
+    Any failure before our go (connecting, or while queued) falls back to
+    the in-process client for that call (the worker already applied the
+    user agent), charged nothing. A broker that fails after the go may
+    have sent the request, so that raises NetworkError instead, and
     ``_mb_call``'s next attempt reconnects or falls back.
     """
 
@@ -704,45 +780,77 @@ class BrokerTransport:
             raise ValueError(f"{fn!r} is not an allowlisted musicbrainzngs function")
         if time.time() < _health.unhealthy_until:
             return self._fallback(fn, args, kwargs, "marked unhealthy")
-        timeout = self.config.handshake_timeout_s
-        deadline = time.time() + self.config.queue_allowance_s
-        deadline += self.config.call_budget_s
         limits = mb_retry.current()
         try:
-            conn = connect(self.endpoint, timeout)
+            conn = connect(self.endpoint, self.config.handshake_timeout_s)
         except (OSError, EOFError, TimeoutError, HandshakeError) as exc:
             return self._fallback(fn, args, kwargs, f"{type(exc).__name__}: {exc}")
+        unsent = ""
+        reply: tuple[Any, ...] = ()
         try:
-            try:
-                conn.send(
-                    ("call", int(self.priority), name, args, kwargs, deadline, limits)
-                )
-            except (OSError, EOFError) as exc:
-                return self._fallback(fn, args, kwargs, f"{type(exc).__name__}: {exc}")
-            if not conn.poll(max(0.0, deadline + _REPLY_GRACE_S - time.time())):
-                # Only a wedged broker gets here: a started call always
-                # ends before the deadline. Stay off it for a while.
-                with _health.lock:
-                    _health.unhealthy_until = time.time() + _UNHEALTHY_S
-                # It can't say what it sent: assume all it was allowed.
-                mb_http_log.add_to_total(limits.requests)
-                logger.warning("MusicBrainz broker did not answer; marked unhealthy")
-                raise musicbrainzngs.NetworkError("broker did not answer")
-            try:
-                reply = conn.recv()
-            except (OSError, EOFError) as exc:
-                mb_http_log.add_to_total(limits.requests)
-                raise musicbrainzngs.NetworkError(
-                    f"broker died mid-call: {type(exc).__name__}"
-                ) from exc
+            message = ("call", int(self.priority), name, args, kwargs, limits)
+            reply = self._exchange(conn, message, limits)
+        except _Unsent as exc:
+            unsent = str(exc)
         finally:
+            # Before falling back: a broker that wakes up must find us gone.
             conn.close()
+        if unsent:
+            return self._fallback(fn, args, kwargs, unsent)
         self._recovered()
         if reply[0] == "ok":
             return reply[1]
         if reply[0] == "mberror":
             mb_http_log.add_to_total(reply[-1])
         raise _rebuild(reply)
+
+    def _exchange(
+        self, conn: Any, message: tuple[Any, ...], limits: mb_retry.RetryLimits
+    ) -> tuple[Any, ...]:
+        """Send *message* and return the broker's final reply; :class:`_Unsent`
+        when the request certainly never went out."""
+        import musicbrainzngs
+
+        try:
+            conn.send(message)
+        except (OSError, EOFError) as exc:
+            raise _Unsent(f"{type(exc).__name__}: {exc}") from exc
+        # Queued: any number of heartbeats, so only silence ends the wait.
+        patience = 3 * self.config.heartbeat_s + _REPLY_GRACE_S
+        gone = False  # our go is sent: the request may be going out
+        while True:
+            try:
+                # Inside the try: a Windows pipe whose peer died raises from
+                # poll itself rather than reading as readable.
+                answered = conn.poll(patience)
+                if answered:
+                    reply: tuple[Any, ...] = conn.recv()
+                    if reply[0] == "started":
+                        conn.send(("go",))
+                        gone = True
+                        patience = self.config.call_budget_s + _REPLY_GRACE_S
+                        continue
+            except (OSError, EOFError) as exc:
+                if not gone:
+                    raise _Unsent(f"{type(exc).__name__} while queued") from exc
+                mb_http_log.add_to_total(limits.requests)
+                raise musicbrainzngs.NetworkError(
+                    f"broker died mid-call: {type(exc).__name__}"
+                ) from exc
+            if not answered:
+                # Only a wedged broker gets here. Stay off it for a while.
+                with _health.lock:
+                    _health.unhealthy_until = time.time() + _UNHEALTHY_S
+                logger.warning("MusicBrainz broker did not answer; marked unhealthy")
+                if not gone:
+                    raise _Unsent("silent with the request still queued")
+                # It can't say what it sent: assume all it was allowed.
+                mb_http_log.add_to_total(limits.requests)
+                raise musicbrainzngs.NetworkError("broker did not answer")
+            if reply[0] == "dropped":
+                raise _Unsent("the broker dropped the request unsent")
+            if reply[0] != "queued":
+                return reply
 
     def _fallback(
         self,
@@ -769,8 +877,9 @@ class BrokerTransport:
 
 
 def ping(endpoint: BrokerEndpoint, timeout: float) -> tuple[Any, ...] | None:
-    """``("pong", busy_since, queued, last_served_at)``, or None when the
-    broker did not answer a full handshake and request in *timeout*."""
+    """``("pong", busy_since, queued, last_served_at, executor_moving)``, or
+    None when the broker did not answer a full handshake and request in
+    *timeout*."""
     try:
         conn = connect(endpoint, timeout)
     except (OSError, EOFError, TimeoutError, HandshakeError):
@@ -900,7 +1009,7 @@ class BrokerSupervisor:
         wedged.
         """
         missed = 0
-        wedged_after = self.config.call_budget_s + 30.0
+        wedged_after = self.config.wedged_after_s
         next_ping = time.monotonic() + self.ping_interval_s
         while not self._stop.is_set():
             proc = self._proc
@@ -922,6 +1031,9 @@ class BrokerSupervisor:
             busy_since = pong[1]
             if busy_since is not None and time.time() - busy_since > wedged_after:
                 return f"a call has run {time.time() - busy_since:.0f}s"
+            # A dead executor still answers pings.
+            if not pong[4]:
+                return "its request thread stopped"
         return None
 
     def _run(self) -> None:

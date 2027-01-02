@@ -39,10 +39,10 @@ logger = logging.getLogger(__name__)
 TIMEOUT_SECONDS = 120.0
 #: A preview that asks MusicBrainz waits for it. An album search is about 17
 #: requests at 1/s (KAMP-856), and a CLI preview is BATCH, queued behind
-#: imports; the broker bounds each call itself (``call_budget_s``, 217 s
-#: with musicbrainzngs's retries). So a healthy but slow preview can take
-#: minutes, and a short timeout would kill it and read as a failure. This
-#: only stops a child that is truly stuck; MusicBrainz being down shows up
+#: imports. The broker bounds each call once it starts, not the time queued
+#: (KAMP-893), so a preview behind a large import can reach this timeout
+#: while healthy; a short one would do that often and read as a failure.
+#: MusicBrainz being down shows up
 #: as the lookup's own ``failed`` outcome, which is what starts the
 #: cooldown (KAMP-863 review F3), never a timeout.
 PLAN_TIMEOUT_SECONDS = 900.0

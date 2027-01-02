@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 from kamp_core import review_api
-from kamp_daemon.mb_broker import BrokerConfig
 from scripts.harness.examples import kamp895_busy_retries as k895
 from scripts.harness.isolation import REPO_ROOT
 from scripts.harness.tagcompare.mbcache import (
@@ -87,10 +86,9 @@ def test_a_queued_click_must_have_waited_and_never_be_sent_late() -> None:
     assert k895.check_queued(_run(busy, 1, 45)).passed
     assert not k895.check_queued(_run(busy + late, 1, 45)).passed
     assert not k895.check_queued(_run(busy[:1], 1, 45)).passed
-    # Past the broker's allowance the pick is dropped with no click limit.
+    # So long a wait is outside what the scenario is meant to measure.
     longer = _requests(0, 80, path=f"/ws/2/release/{k895.OTHER}")
     assert not k895.check_queued(_run(longer, 1, 85)).passed
-    assert k895.QUEUE_ALLOWANCE_S == BrokerConfig().queue_allowance_s
 
 
 def test_the_import_ahead_of_a_queued_click_gets_through() -> None:

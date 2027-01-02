@@ -50,22 +50,23 @@ CORE_TAG_FIELDS: tuple[str, ...] = (
 )
 
 #: The catalogue details KAMP-850 stores beside them (``detail_tags`` says which
-#: tag each one is).
-DETAIL_FIELDS: tuple[str, ...] = (
-    "track_total",
-    "disc_total",
-    "compilation",
-    "original_date",
-    "mb_release_group_id",
-    "mb_artist_ids",
-    "composer",
-    "sort_artist",
-    "sort_album_artist",
-    "sort_album",
-    "sort_title",
-    "isrc",
-    "catalog_number",
-)
+#: tag each one is), with the value of a file that has no such tag.
+DETAIL_BLANKS: Mapping[str, int | str] = {
+    "track_total": 0,
+    "disc_total": 0,
+    "compilation": 0,
+    "original_date": "",
+    "mb_release_group_id": "",
+    "mb_artist_ids": "",
+    "composer": "",
+    "sort_artist": "",
+    "sort_album_artist": "",
+    "sort_album": "",
+    "sort_title": "",
+    "isrc": "",
+    "catalog_number": "",
+}
+DETAIL_FIELDS: tuple[str, ...] = tuple(DETAIL_BLANKS)
 
 #: Every tag field provenance is kept for: the columns of ``tracks`` that a tag
 #: write or an edit can change.

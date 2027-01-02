@@ -54,6 +54,7 @@ from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
     CORE_TAG_FIELDS,
+    DETAIL_BLANKS,
     TagSource,
     TagSourceChanges,
     mb_may_overwrite,
@@ -340,7 +341,19 @@ def _credential_backend_id() -> str:
 
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a", ".flac", ".ogg"})
 
-_SCHEMA_VERSION = 69
+_SCHEMA_VERSION = 70
+
+#: KAMP-850's columns on ``tracks`` and their types, for _DDL and the upgrade.
+#: NULL means no build has read the field from this track's file yet; the scan
+#: fills those (:meth:`LibraryScanner.scan`). "" and 0 mean it was read and is
+#: blank. So they have no default, and every reader treats NULL as blank.
+#: No SQL comment goes beside them in _DDL: SQLite keeps it in the stored
+#: schema, and a later DROP COLUMN next to one leaves a table it can't parse.
+_DETAIL_COLUMNS: dict[str, str] = {
+    name: "INTEGER" if isinstance(blank, int) else "TEXT"
+    for name, blank in DETAIL_BLANKS.items()
+}
+_DETAIL_COLUMNS_DDL = ",\n    ".join(f"{n} {t}" for n, t in _DETAIL_COLUMNS.items())
 
 #: The review store (KAMP-841), kept out of _DDL so the v68 presence check
 #: means something: _DDL runs on every open, so a table in it is always
@@ -428,6 +441,10 @@ _REVIEW_V69_COLUMNS: tuple[str, ...] = ("last_apply_json", "write_claim")
 UNDO_CLAIM_TTL = 900.0
 
 _REVIEW_HASHED = frozenset(cr.REVIEW_HASH_FIELDS)
+
+
+class LibraryUpgradeError(RuntimeError):
+    """The library could not be brought up to what this build reads (KAMP-850)."""
 
 
 class ReviewStoreUnavailable(RuntimeError):
@@ -580,7 +597,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     display_title        TEXT,
     display_album        TEXT,
     display_album_artist TEXT,
-    display_artist       TEXT
+    display_artist       TEXT,
+    {_DETAIL_COLUMNS_DDL}
 );
 
 -- Canonical-track model, expand phase (KAMP-535, epic KAMP-533). A track's
@@ -1265,6 +1283,22 @@ class Track:
     # consumed by upsert_many to link the file to its album by identity, and the
     # link persists via album_id, so a later re-scan re-reads it from the file.
     sale_item_id: str = field(default="", compare=False)
+    # KAMP-850: the detail fields (tag_provenance.DETAIL_FIELDS). 0 is an
+    # unknown total. Artist ids, composers, ISRCs and catalog numbers are
+    # "; "-joined when the file has several (detail_tags).
+    track_total: int = 0
+    disc_total: int = 0
+    compilation: bool = False
+    original_date: str = ""
+    mb_release_group_id: str = ""
+    mb_artist_ids: str = ""
+    composer: str = ""
+    sort_artist: str = ""
+    sort_album_artist: str = ""
+    sort_album: str = ""
+    sort_title: str = ""
+    isrc: str = ""
+    catalog_number: str = ""
 
     @property
     def is_remote(self) -> bool:
@@ -1751,6 +1785,11 @@ class LibraryIndex:
         if db_path.exists():
             db_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self._migrate()
+        try:
+            self._ensure_detail_columns()
+        except BaseException:
+            self.close()
+            raise
         self._rebuild_view_on_open()
         # KAMP-841: catch what changed while no hook ran (an older build, a
         # writer that records nothing). A failure must never make the DB
@@ -3599,6 +3638,54 @@ class LibraryIndex:
         if version >= 68:
             self._curation_tables_present()
 
+    def _ensure_detail_columns(self) -> None:
+        """KAMP-850's columns on ``tracks`` (v69 -> v70), or LibraryUpgradeError.
+
+        Goes by which columns are there, not by the version. The ladder stays
+        behind when a step can't run (no room for a backup at v66), and every
+        upsert and read of this build needs these columns whatever the version
+        says. For the same reason a failure here is not a warning: going on
+        would fail on the first scan or listing with a bare SQL error.
+
+        An older build that opens the library later ignores the columns. Its
+        rescans don't update them, so an outside edit it picks up leaves a
+        stale value here until the file changes again under this build. That
+        is accepted: nothing tells this build that the other one ran.
+        """
+        conn = self._conn
+        conn.commit()
+        if self._missing_detail_columns():
+            if not self._backed_up_this_open and not self._backup_db(
+                "KAMP-850 v70 detail columns"
+            ):
+                raise LibraryUpgradeError(
+                    "Kamp could not back up the library before upgrading it,"
+                    f" so it was left as it was: {self._db_path}"
+                )
+        elif conn.execute("SELECT version FROM schema_version").fetchone()[0] != 69:
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # Read again under the lock: a peer may have finished meanwhile.
+            for name in self._missing_detail_columns():
+                conn.execute(
+                    f"ALTER TABLE tracks ADD COLUMN {name} {_DETAIL_COLUMNS[name]}"
+                )
+            # Only from 69: a library stuck lower still owes its own steps.
+            conn.execute("UPDATE schema_version SET version = 70 WHERE version = 69")
+            conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            if self._missing_detail_columns():
+                raise LibraryUpgradeError(
+                    f"The library could not be upgraded ({exc}): {self._db_path}"
+                ) from exc
+            logger.warning("KAMP-850: could not stamp v70 (%s)", exc)
+
+    def _missing_detail_columns(self) -> list[str]:
+        have = {r[1] for r in self._conn.execute("PRAGMA table_info(tracks)")}
+        return [name for name in _DETAIL_COLUMNS if name not in have]
+
     def _create_artist_name_nocase_index(self) -> None:
         """Enforce case-insensitive uniqueness on artists.name (KAMP-545).
 
@@ -4408,8 +4495,9 @@ class LibraryIndex:
             row = self._conn.execute("SELECT version FROM schema_version").fetchone()
             if row is not None and row[0] == 67 and self._migrate_curation_store():
                 row = (68,)
-            if row is not None and row[0] == 68:
-                self._migrate_review_apply()
+            if row is not None and row[0] == 68 and self._migrate_review_apply():
+                # Only stamps v70: this open already added the columns.
+                self._ensure_detail_columns()
         if not self._curation_tables_present():
             raise ReviewStoreUnavailable(
                 "the review store is not available yet (the v68/v69 step has not run)"
@@ -15301,7 +15389,17 @@ def _row_to_pending_ingest(row: sqlite3.Row) -> PendingIngest:
     )
 
 
+def _detail_attrs(row: sqlite3.Row, names: "Collection[str]") -> dict[str, Any]:
+    """The Track attributes of *row*'s detail columns; NULL reads as blank."""
+    values = {
+        name: (row[name] if name in names else None) or blank
+        for name, blank in DETAIL_BLANKS.items()
+    }
+    return {**values, "compilation": bool(values["compilation"])}
+
+
 def _row_to_track(row: sqlite3.Row) -> Track:
+    names = row.keys()
     # DB rows store canonical bandcamp:// form (ensured by _track_to_params and
     # migration v22). Path() on POSIX still collapses the double-slash to single,
     # but all callers that need a stable string key use _canonical_track_uri() or
@@ -15327,7 +15425,7 @@ def _row_to_track(row: sqlite3.Row) -> Track:
         # album matching) never key on the mutable album TAG. Guarded because a
         # few callers build from partial/synthetic rows without the column; every
         # row is a sqlite3.Row (row_factory), so .keys() is always valid.
-        album_id=row["album_id"] if "album_id" in row.keys() else 0,
+        album_id=row["album_id"] if "album_id" in names else 0,
         genre=row["genre"],
         label=row["label"],
         date_added=row["date_added"],
@@ -15341,6 +15439,7 @@ def _row_to_track(row: sqlite3.Row) -> Track:
         is_available=bool(row["is_available"]),
         duration=row["duration"],
         sale_item_id=row["sale_item_id"] or "",
+        **_detail_attrs(row, names),
     )
 
 

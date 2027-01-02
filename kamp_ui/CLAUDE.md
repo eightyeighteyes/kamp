@@ -129,6 +129,10 @@ Every sentence comes from `shared/recheck.ts` (`outcomeBanner`, `changeLine`, `r
 - **One matcher for the MusicBrainz dialog, `pairTracks`, keyed by track id.** Keys made of disc and number collide on an unnumbered album, and they change under an edit. A number that the pairing itself went by can never differ, so unnumbered tracks are paired by exact, unique title; without that, a track-number row could never appear.
 - **One bad field fails the whole row of a batch, its title too.** Apply leaves out a number past the file's total and names it in the toast.
 - **A rescan announces nothing when only a file's mtime changed.** A harness that needs the page to reread has to make a change that sends `library.changed`, and prove the reread happened before it saves.
+- **A value shown from the library may not be in the file.** A file with no disc tag shows disc 1, but the server judges the raw tag, and retyping "1" stages nothing. An edited total is sent with its number (KAMP-851).
+- **Every column is one row of a table** (key, heading, group, kind). Staging, validation, Set for all, the keys and the payload read it, so a new tag field is one line plus its server name.
+- **Anything that can be hidden must not hide a problem.** A column group's toggle counts its pending edits, and an error in a hidden column is said in the row heading.
+- **Save a view choice before setting it in state,** with both the read and the write in `try`. A failing write must cost only the memory of it.
 
 ## The sitting's count and receipt — KAMP-852
 `shared/reviewSitting.ts` derives the header count and the cleared line from the session; the session stores only `sorted` (review id to `fixed`/`kept`), so retries, batches and undo can't count twice.

@@ -23,8 +23,14 @@ from kamp_core.mp3_recording_mbid import set_recording_mbid
 from kamp_core.release_scoring import (
     ObservedTrack,
     ReleaseRanking,
+    could_be_conclusive,
     date_sort_key,
+    fully_described,
+    is_conclusive,
+    page_may_be_cut,
     rank_releases,
+    shortlist_hits,
+    worth_looking_up,
 )
 from kamp_core.tag_writer import require_existing_file
 from kamp_daemon import mb_http_log, mb_retry
@@ -1018,7 +1024,8 @@ class ReleaseChoice:
     lookup path ranks; None remains only for callers that build a choice
     without one.
 
-    *source* names the path: ``"recordings"`` (tier 1's per-track
+    *source* names the path: ``"album"`` (one album search that every title
+    and length confirmed, KAMP-894), ``"recordings"`` (tier 1's per-track
     searches), ``"album_search"`` (tier 2, always one candidate, margin
     None) or ``"mbid"`` (:func:`rank_by_mbid`). A single-candidate path has
     no runner-up to compare, so a consumer may want to treat it apart.
@@ -1082,7 +1089,12 @@ def _tier_one_candidates(observed: list[ObservedTrack]) -> list[str]:
     return ranked[:_MAX_MB_CANDIDATES]
 
 
-def _hydrate(mbids: list[str]) -> list[dict[str, Any]]:
+#: Release bodies one lookup already has, by the MBID asked for; None is a
+#: release that is gone or can't be parsed.
+_Fetched = dict[str, dict[str, Any] | None]
+
+
+def _hydrate(mbids: list[str], fetched: _Fetched | None = None) -> list[dict[str, Any]]:
     """Full release dicts for *mbids*, in order; missing and unparseable
     releases are skipped (the vinyl "A1" case is parsed, see _parse_release).
     A transient MusicBrainz failure still raises, as before KAMP-76: a
@@ -1092,30 +1104,102 @@ def _hydrate(mbids: list[str]) -> list[dict[str, Any]]:
     ValueError from the transport itself (the broker refusing a function,
     a programming error) used to be swallowed here as "unparseable", so
     a broken broker read as "no release found"; it now propagates, like
-    ``_first_usable_release`` always let it."""
-    raws: list[dict[str, Any]] = []
-    for mbid in mbids:
-        try:
-            detail = _mb_call(
-                musicbrainzngs.get_release_by_id, mbid, includes=_RELEASE_INCLUDES
-            )
-        except ReleaseNotFoundError:
-            logger.debug("Candidate release %s not found; skipped", mbid)
-            continue
-        try:
-            raw: dict[str, Any] = detail["release"]
-            _parse_release(raw)
-        except (ValueError, KeyError) as exc:
-            logger.debug("Skipping candidate release %s: %s", mbid, exc)
-            continue
-        raws.append(raw)
-    return raws
+    ``_first_usable_release`` always let it.
+
+    KAMP-894: *fetched* holds what this lookup already asked for, answers
+    and 404s alike, and is added to; nothing in it is requested again."""
+    fetched = {} if fetched is None else fetched
+    raws = (_release_body(mbid, fetched) for mbid in mbids)
+    return [raw for raw in raws if raw is not None]
+
+
+def _release_body(mbid: str, fetched: _Fetched) -> dict[str, Any] | None:
+    """One release's full dict, or None if it is gone or can't be parsed.
+    Any other failure raises (see :func:`_hydrate`)."""
+    if mbid in fetched:
+        return fetched[mbid]
+    fetched[mbid] = None
+    try:
+        detail = _mb_call(
+            musicbrainzngs.get_release_by_id, mbid, includes=_RELEASE_INCLUDES
+        )
+    except ReleaseNotFoundError:
+        logger.debug("Candidate release %s not found; skipped", mbid)
+        return None
+    try:
+        raw: dict[str, Any] = detail["release"]
+        _parse_release(raw)
+    except (ValueError, KeyError) as exc:
+        logger.debug("Skipping candidate release %s: %s", mbid, exc)
+        return None
+    fetched[mbid] = raw
+    return raw
+
+
+#: Hits one album-first search asks for: the most MusicBrainz gives. It costs
+#: the same one request as five, and an edition that isn't on the page can't
+#: be shortlisted.
+_ALBUM_FIRST_LIMIT = 100
+
+
+def _album_first(
+    observed: list[ObservedTrack], fetched: _Fetched
+) -> ReleaseChoice | None:
+    """The release one album search settles, or None to ask about each track.
+
+    KAMP-894: a search per track costs a request per track, at one request
+    a second. A well-tagged album is found by its name, and the files'
+    titles and lengths then confirm the release or they don't.
+    :func:`is_conclusive` is strict because None only costs requests, while
+    a wrong yes hides an edition the per-track searches would have found.
+
+    One search (two if an edition suffix has to go) and at most
+    _MAX_MB_CANDIDATES lookups; the lookups are skipped when no hit could be
+    conclusive. Every edition that could be a close runner-up is looked up,
+    not only those with the right track count: one track more is still close,
+    which the decision flags and the review offers.
+    """
+    if not fully_described(observed):
+        return None
+    first = observed[0]
+    hits = _search_release_candidates_raw(
+        first.album_artist or first.artist, first.album, _ALBUM_FIRST_LIMIT
+    )
+    short = [
+        hit
+        for hit in shortlist_hits(observed, hits, _MAX_MB_CANDIDATES)
+        if worth_looking_up(hit)
+    ]
+    if not any(could_be_conclusive(hit) for hit in short):
+        logger.debug("Album search: no edition fits; searching per track")
+        return None
+    if page_may_be_cut(observed, hits, _ALBUM_FIRST_LIMIT):
+        logger.debug("Album search: more editions than one page; searching per track")
+        return None
+    # By the id that came back: the index still lists a merged release, which
+    # answers as its target and would be its own close runner-up.
+    raws = {
+        str(raw.get("id", "")): raw
+        for raw in _hydrate([hit.mbid for hit in short], fetched)
+    }
+    if not raws:
+        return None
+    best = rank_releases(observed, list(raws.values())).best
+    if not is_conclusive(observed, raws[best.mbid], best):
+        logger.debug("Album search: %s is not conclusive", best.mbid)
+        return None
+    return _ranked_choice(observed, list(raws.values()), "album")
 
 
 def choose_release(
     tracks: Sequence[tuple[str, str, str] | ObservedTrack],
 ) -> ReleaseChoice:
     """Choose a MusicBrainz release for one album's tracks (KAMP-76).
+
+    Album first (:func:`_album_first`, KAMP-894): one search by the album's
+    name, used only when the files confirm its best release completely.
+    Otherwise the tiers below run exactly as if it had not been asked,
+    except that no release is looked up twice.
 
     Tier 1: per-track recording searches collect candidate releases
     (:func:`_tier_one_candidates`), up to _MAX_MB_CANDIDATES are hydrated,
@@ -1134,7 +1218,12 @@ def choose_release(
         raise TaggingError("No tracks provided for MusicBrainz lookup")
     observed = [_as_observed(t) for t in tracks]
 
-    raws = _hydrate(_tier_one_candidates(observed))
+    fetched: _Fetched = {}
+    settled = _album_first(observed, fetched)
+    if settled is not None:
+        return settled
+
+    raws = _hydrate(_tier_one_candidates(observed), fetched)
     if raws:
         return _ranked_choice(observed, raws, "recordings")
 
@@ -1146,7 +1235,7 @@ def choose_release(
         first.artist,
         first.album,
     )
-    _release, raw = _search_release_with_raw(first.artist, first.album)
+    _release, raw = _search_release_with_raw(first.artist, first.album, fetched)
     # KAMP-861: scored as a single candidate, so the evidence decision sees
     # a real ranking (margin None) instead of "unranked", which it always
     # held. The search and its one lookup are unchanged; scoring is local.
@@ -1433,12 +1522,12 @@ def _search_release(artist: str, album: str) -> ReleaseInfo:
 
 
 def _search_release_with_raw(
-    artist: str, album: str
+    artist: str, album: str, fetched: _Fetched | None = None
 ) -> tuple[ReleaseInfo, dict[str, Any]]:
     """The best-matching release and its hydrated dict, which tier 2's
     ranking scores (KAMP-861). Raises NoReleaseFoundError (never
     ReleaseNotFoundError) when no candidate hydrates and parses."""
-    found = _first_usable_release(artist, album)
+    found = _first_usable_release(artist, album, fetched)
     if found is not None:
         return found
     raise NoReleaseFoundError(
@@ -1453,8 +1542,8 @@ def _search_release_candidates_raw(
 
     Retries once with any iTunes edition suffix stripped from the album name
     (e.g. "Abbey Road (Super Deluxe Edition)" → "Abbey Road") when the first
-    attempt returns nothing.  Shared by the pipeline hydrate path
-    (_first_usable_release) and the manual shallow path
+    attempt returns nothing.  Shared by the pipeline hydrate paths
+    (_album_first, _first_usable_release) and the manual shallow path
     (search_release_candidates) so the retry and ordering logic never
     diverge.
     """
@@ -1494,7 +1583,7 @@ def _search_release_candidates_raw(
 
 
 def _first_usable_release(
-    artist: str, album: str
+    artist: str, album: str, fetched: _Fetched | None = None
 ) -> tuple[ReleaseInfo, dict[str, Any]] | None:
     """The first search result, best first, that hydrates and parses; None
     if none does.
@@ -1515,26 +1604,14 @@ def _first_usable_release(
     exactly one lookup; every other failure (400, 401, retries exhausted)
     still raises at once. When every candidate 404s the caller raises
     NoReleaseFoundError, never ReleaseNotFoundError.
+
+    KAMP-894: *fetched* is as in :func:`_hydrate`.
     """
-    sorted_raw = _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES)
-    for candidate in sorted_raw:
-        candidate_mbid: str = candidate["id"]
-        logger.debug("Fetching full release details for %s", candidate_mbid)
-        try:
-            detail = _mb_call(
-                musicbrainzngs.get_release_by_id,
-                candidate_mbid,
-                includes=_RELEASE_INCLUDES,
-            )
-        except ReleaseNotFoundError:
-            logger.debug("Search result %s not found; skipped", candidate_mbid)
-            continue
-        try:
-            raw: dict[str, Any] = detail["release"]
+    fetched = {} if fetched is None else fetched
+    for candidate in _search_release_candidates_raw(artist, album, _MAX_MB_CANDIDATES):
+        raw = _release_body(candidate["id"], fetched)
+        if raw is not None:
             return _parse_release(raw), raw
-        except (ValueError, KeyError) as exc:
-            # Skip a release whose metadata cannot be parsed.
-            logger.debug("Skipping release %s: %s", candidate_mbid, exc)
     return None
 
 

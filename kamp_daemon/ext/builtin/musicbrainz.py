@@ -5,9 +5,10 @@ Writing tags to audio files stays with the pipeline host (pipeline_impl.py)
 — this extension only resolves metadata and returns enriched TrackMetadata.
 
 AcoustID fingerprinting (tagger.py tier-0) is skipped because it requires
-reading audio file data, which extensions do not have access to.  Tier-1
-(per-track recording search) and tier-2 (album-level search) are used instead
-via ``tagger.choose_release``.
+reading audio file data, which extensions do not have access to.
+``tagger.choose_release`` is used instead: one album search the files confirm
+completely (KAMP-894), else tier-1 (per-track recording search), else tier-2
+(the album's name alone).
 
 KAMP-874: :meth:`KampMusicBrainzTagger.resolve` is the one lookup seam. It
 returns the choice (with its ranking and source), each file's place on the

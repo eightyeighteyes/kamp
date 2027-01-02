@@ -35,6 +35,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .album_tags import normalize_text
 from .release_match import ClusterMetadata, score_release, similarity2
 
 #: Weights of the evidence components. The album, album artist and title
@@ -84,6 +85,23 @@ TITLE_PAIR_MIN = 0.6
 #: what to do with it; the beets data showed the gap alone does not separate
 #: right from wrong, so it is a signal, not a verdict).
 RUNNER_UP_MARGIN = 0.05
+
+#: KAMP-894: what one album search must show before the per-track searches
+#: are skipped. Stricter than any score above on purpose. The album search
+#: looks up five editions of often many more, and the one it left out may be
+#: the exact one, so "good enough to write" (the scorer calls lengths 8 s
+#: off agreement) is not "no need to look further".
+#: No single track may be further off than this. The scorer's own "agrees
+#: fully" tolerance, applied to every track: a median hides half the album.
+CONCLUSIVE_LENGTH_S = DURATION_AGREE_S
+#: Within this of a perfect score, so an edition the album search can't see
+#: (another title, say) could not have been more than a close runner-up.
+CONCLUSIVE_EVIDENCE = 1.0 - RUNNER_UP_MARGIN
+#: Mean title agreement. Below it the titles may be another album's, which
+#: is for the per-track searches, and ``album_search_only``, to say.
+CONCLUSIVE_TITLES = 0.95
+#: The fewest files it can judge: fewer have no comparable lengths.
+CONCLUSIVE_MIN_TRACKS = MIN_DURATION_PAIRS
 
 #: Countries that win a tie, best first. Empty: no preference, so the date
 #: decides. A parameter of :func:`rank_releases` for callers that have one.
@@ -320,3 +338,148 @@ def rank_releases(
         )
     )
     return ReleaseRanking(tuple(scored))
+
+
+# ------------------------------------------------ is one search enough? (894)
+
+
+def shortlist_hits(
+    observed: Sequence[ObservedTrack], hits: Sequence[Mapping[str, Any]], limit: int
+) -> tuple[CandidateScore, ...]:
+    """The *limit* search hits that fit the files best, best first.
+
+    A hit has names, a format and track counts, but no titles or lengths, so
+    this is the scorer's order on what is known: the count first, then a
+    physical format, then the earliest date.
+    """
+    return rank_releases(observed, hits).ranked[:limit] if hits else ()
+
+
+def _names_the_album(hit: CandidateScore) -> bool:
+    """Whether *hit*'s names alone leave the evidence bar in reach."""
+    best_case = {**hit.components, "track_count": 1.0, "titles": 1.0, "duration": 1.0}
+    return _evidence(best_case) >= CONCLUSIVE_EVIDENCE
+
+
+def could_be_conclusive(hit: CandidateScore) -> bool:
+    """Whether looking *hit* up could still make it conclusive: the right
+    track count, and names near enough. When no hit could, no lookup is
+    worth making."""
+    return hit.components["track_count"] == 1.0 and _names_the_album(hit)
+
+
+def worth_looking_up(hit: CandidateScore) -> bool:
+    """Whether *hit* could win, or be a close runner-up to a conclusive
+    winner, if its titles and lengths turned out perfect. MusicBrainz pads
+    every search with other albums that share a word; those can't."""
+    best_case = {**hit.components, "titles": 1.0, "duration": 1.0}
+    reach = CONCLUSIVE_EVIDENCE - RUNNER_UP_MARGIN - FORMAT_WEIGHT
+    return _evidence(best_case) >= reach
+
+
+def page_may_be_cut(
+    observed: Sequence[ObservedTrack], hits: Sequence[Mapping[str, Any]], limit: int
+) -> bool:
+    """Whether a search for *limit* hits may have left out an edition.
+
+    MusicBrainz ORs the words, so nearly every search has over a hundred
+    results and a full page says nothing by itself. It was cut inside this
+    album only if the hits it ends on still name it: those sharing the
+    lowest search score, since the order among equals means nothing.
+    """
+    if len(hits) < limit:
+        return False
+    scores = [int(h.get("ext:score", 0)) for h in hits]
+    last = [h for h, score in zip(hits, scores) if score == min(scores)]
+    return any(_names_the_album(c) for c in shortlist_hits(observed, last, len(last)))
+
+
+def fully_described(observed: Sequence[ObservedTrack]) -> bool:
+    """Whether the files say enough for one album search to settle them.
+
+    Every file has a title, a length and a track number of its own, and all
+    of them name one album by one artist. The scorer leaves what a file
+    doesn't say out of its means, so a few well-tagged tracks would
+    otherwise speak for the rest. "Various Artists" names no one: a search
+    by it finds everybody's compilation of that title.
+    """
+    places = {(t.disc_number, t.track_number) for t in observed}
+    albums = {t.album.strip() for t in observed}
+    artists = {(t.album_artist or t.artist).strip() for t in observed}
+    return (
+        len(observed) >= CONCLUSIVE_MIN_TRACKS
+        and all(t.title.strip() and t.duration > 0 and t.track_number for t in observed)
+        and len(places) == len(observed)
+        and len(albums) == len(artists) == 1
+        and "" not in albums | artists
+        and normalize_text(next(iter(artists))) != "various artists"
+    )
+
+
+def _placed_tracks(raw: Mapping[str, Any]) -> dict[tuple[int, int], tuple[str, float]]:
+    """(disc, number) -> (title, length) of every track on the release.
+
+    Numbered as the tagger's ``_parse_release`` does, which decides what each
+    file is given: the printed number, or the position for a vinyl's "A1".
+    """
+    lengths = iter(_release_tracks(raw))
+    placed: dict[tuple[int, int], tuple[str, float]] = {}
+    for i, medium in enumerate(raw.get("medium-list", []), start=1):
+        disc = str(medium.get("position", i))
+        for t in medium.get("track-list", []):
+            number, position = str(t.get("number", "")), str(t.get("position", ""))
+            n = number if number.isdigit() else position
+            track = next(lengths)
+            if disc.isdigit() and n.isdigit():
+                placed[(int(disc), int(n))] = track
+    return placed
+
+
+def _agrees_track_by_track(
+    observed: Sequence[ObservedTrack], raw: Mapping[str, Any]
+) -> bool:
+    """Every file is the release's track at its own number.
+
+    The scorer pairs a title with its best match anywhere, so a resequenced
+    edition scores 1.0, and the files would then be given each other's
+    titles by number. Here another track may not match better than the one
+    at the file's number, and that one's length has to agree.
+    """
+    placed = _placed_tracks(raw)
+    discs = {disc for disc, _ in placed}
+    for t in observed:
+        # As the tagger's matcher: on a one-disc release the disc is moot.
+        disc = next(iter(discs)) if len(discs) == 1 else t.disc_number
+        track = placed.get((disc, t.track_number))
+        if track is None:
+            return False
+        title, length = track
+        here = similarity2(t.title, title)
+        if here < TITLE_PAIR_MIN or any(
+            similarity2(t.title, other) > here for other, _ in placed.values()
+        ):
+            return False
+        if length <= 0 or abs(t.duration - length) > CONCLUSIVE_LENGTH_S:
+            return False
+    return True
+
+
+def is_conclusive(
+    observed: Sequence[ObservedTrack], raw: Mapping[str, Any], score: CandidateScore
+) -> bool:
+    """Whether *raw*, scored *score*, settles the album on its own (KAMP-894).
+
+    True means the per-track searches are skipped, so nothing they would
+    have found is ever seen: every part must agree and none may be unknown.
+    A close runner-up doesn't matter here; the caller's ranking still says
+    so, and the evidence decision flags it.
+    """
+    parts = score.components
+    return (
+        fully_described(observed)
+        and parts["track_count"] == 1.0
+        and parts["duration"] == 1.0
+        and (parts["titles"] or 0.0) >= CONCLUSIVE_TITLES
+        and score.evidence >= CONCLUSIVE_EVIDENCE
+        and _agrees_track_by_track(observed, raw)
+    )

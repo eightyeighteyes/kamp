@@ -119,9 +119,10 @@ def test_a_median_the_scorer_doubts_is_refused_even_when_positions_agree() -> No
     # Same-titled tracks: the scorer pairs each file with the first one, so
     # its lengths disagree although every position does agree.
     titles = ["Untitled"] * len(TITLES)
-    raw = _raw(list(zip(titles, LENGTHS)))
-    files = _files(titles)
-    assert (rank_releases(files, [raw]).best.components["duration"] or 0) < 1.0
+    lengths = [200.0, 204.0, 205.0, 205.0, 206.0, 207.0]
+    raw, files = _raw(list(zip(titles, lengths))), _files(titles, lengths)
+    best = rank_releases(files, [raw]).best
+    assert (best.components["duration"] or 0) < 1.0 and best.evidence >= 0.95
     assert not _conclusive(files, raw)
 
 
@@ -177,7 +178,7 @@ def test_one_different_song_is_refused_though_the_mean_hides_it() -> None:
     titles += [f"Chapter {w}" for w in "red blue green black white grey".split()]
     titles += TITLES
     lengths = [200.0] * len(titles)
-    raw = _raw(list(zip([*titles[:-1], "Zzyzx"], lengths)))
+    raw = _raw(list(zip([*titles[:-1], "Hotel Zzyzx"], lengths)))
     files = _files(titles, lengths)
     assert (rank_releases(files, [raw]).best.components["titles"] or 0) >= 0.95
     assert not _conclusive(files, raw)
@@ -186,10 +187,10 @@ def test_one_different_song_is_refused_though_the_mean_hides_it() -> None:
 def test_titles_that_are_all_a_little_off_are_refused() -> None:
     # Each one pairs, and no other track is nearer, but together they say
     # this is not quite the album.
-    titles = [f"{t} live" for t in TITLES]
+    titles = [f"{t}s" for t in TITLES]
     files = _files(titles)
     best = rank_releases(files, [_raw()]).best
-    assert 0.6 < (best.components["titles"] or 0) < 0.95
+    assert (best.components["titles"] or 0) < 0.95 <= best.evidence
     assert not _conclusive(files, _raw())
 
 
@@ -260,6 +261,20 @@ def test_short_and_various_artists_albums_are_not_searched_by_name() -> None:
     assert not fully_described(_files()[:3]) and fully_described(_files()[:4])
     for name in ("Various Artists", "VARIOUS ARTISTS"):
         assert not fully_described([replace(t, album_artist=name) for t in _files()])
+
+
+def test_an_album_no_file_names_is_not_searched_by_name() -> None:
+    assert not fully_described([replace(t, album="") for t in _files()])
+    nameless = [replace(t, album_artist="", artist="") for t in _files()]
+    assert not fully_described(nameless)
+
+
+def test_a_release_cannot_settle_files_that_say_too_little() -> None:
+    # The caller checks first; the rule doesn't depend on it.
+    files = [replace(t, album_artist="Various Artists") for t in _files()]
+    raw = _raw(artist="Various Artists")
+    assert rank_releases(files, [raw]).best.evidence == 1.0
+    assert not _conclusive(files, raw)
 
 
 def test_discs_keep_repeated_numbers_apart() -> None:

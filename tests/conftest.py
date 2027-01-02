@@ -1,8 +1,8 @@
 """Shared pytest fixtures.
 
-Keep the test suite away from the developer's real macOS keychain, give
-every test a credential store that actually works, and make small real
-audio containers for tag round trips.
+Keep the test suite away from the developer's real state directory and macOS
+keychain, give every test a credential store that actually works, and make
+small real audio containers for tag round trips.
 """
 
 from __future__ import annotations
@@ -19,7 +19,18 @@ import keyring.errors
 import pytest
 from keyring.backend import KeyringBackend
 
+from tests import isolated_home
+
+# At import, not in a fixture: test modules import kamp during collection, and
+# nothing above this line may import it either (KAMP-891).
+_TEST_HOME = isolated_home.activate()
+
 _SYNC_ENV = "KAMP_TEST_SQLITE_SYNCHRONOUS"
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    # Errors ignored: Windows cannot delete a database something still holds.
+    shutil.rmtree(_TEST_HOME, ignore_errors=True)
 
 
 def pytest_configure(config: pytest.Config) -> None:

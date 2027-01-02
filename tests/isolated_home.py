@@ -1,13 +1,15 @@
 """Which directories belong to the developer, so tests can stay out of them.
 
 Importing this module only reads: it records the state and config directories
-as the startup environment resolves them (KAMP-891).
+as the startup environment resolves them. ``activate`` then moves the
+environment to a temporary home (KAMP-891).
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -46,6 +48,30 @@ REAL_DIRS = _real_dirs()
 
 def _normal(path: Path) -> str:
     return os.path.normcase(os.path.realpath(path))
+
+
+def activate() -> Path:
+    """Point every home-derived directory at a new temporary home.
+
+    Environment variables rather than a monkeypatch: spawn workers and
+    subprocesses inherit them, and ``daemon_core`` resolves its pid path when
+    it is imported, before any fixture runs. The caller removes the directory.
+    """
+    home = Path(tempfile.mkdtemp(prefix="kamp-test-home-"))
+    local = home / "AppData" / "Local"
+    roaming = home / "AppData" / "Roaming"
+    local.mkdir(parents=True)
+    roaming.mkdir()
+    os.environ.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        LOCALAPPDATA=str(local),
+        APPDATA=str(roaming),
+    )
+    # Left set, these would lead back out of the temporary home.
+    for variable in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        os.environ.pop(variable, None)
+    return home
 
 
 def is_real(path: Path | str) -> bool:

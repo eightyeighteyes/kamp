@@ -9,9 +9,11 @@ Tests are skipped on non-Linux platforms and where kernel support is absent.
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 import pytest
@@ -257,6 +259,10 @@ class TestLinuxSyncerLandlockWriteAllowed:
 
         The script therefore creates the directory before init() so that
         _apply_landlock can register it as an allowed write path.
+
+        The child gets a home of its own outside /tmp: the session's temporary
+        home is under /tmp on Linux, which this tier allows anyway, so a write
+        there would succeed with no state-dir rule at all (KAMP-891).
         """
         # Build the script manually so the mkdir runs before sandbox init.
         script = (
@@ -278,14 +284,15 @@ class TestLinuxSyncerLandlockWriteAllowed:
             "    except OSError:\n"
             "        pass\n"
         )
-        import subprocess as _sp
-
-        result = _sp.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            assert not os.path.realpath(home).startswith("/tmp/")
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "HOME": home},
+            )
         output = result.stdout + result.stderr
         if (
             "landlock_create_ruleset failed" in output

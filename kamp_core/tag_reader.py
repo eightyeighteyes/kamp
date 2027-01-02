@@ -3,8 +3,9 @@
 The one reader behind the import-time local repair (KAMP-836) and the
 tag-compare harness (KAMP-834), so the harness measures exactly what the
 pipeline decides on. Kamp's scanner reader (``library._read_*_tags``) keeps
-its own shape: it reads "5/12" as 5, has no totals, no raw album artist and
-no compilation flag, which is what album-level reconciliation is about.
+its own shape: it reads "5/12" as 5, a missing disc as 1 and a missing total
+or flag as blank, and has no raw album artist. Album-level reconciliation needs
+to tell missing from blank. Both take the detail fields from ``detail_tags``.
 
 MP3 goes through ``mutagen.id3.ID3`` only, never ``mutagen.File``, which
 parses the audio stream and raises on test files (root CLAUDE.md). A file

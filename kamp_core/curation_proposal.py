@@ -10,9 +10,9 @@ would have written for that release (``album_evidence.track_values`` and
 ``release_level_values``), narrowed to what undo can restore:
 
 - only ``curation_review.UNDOABLE_FIELDS`` (title, artists, album, label,
-  date, MBIDs, numbers): totals, the original date, the release-group MBID
-  and artwork have no ``tracks`` column, so a shown difference, staleness
-  and undo could not be exact for them;
+  date, MBIDs, numbers): artwork has no ``tracks`` column, and the review
+  hashes leave out KAMP-850's fields (totals, the original date, the
+  release-group MBID), so staleness and undo could not be exact for them;
 - never a field whose provenance is ``user`` (``mb_may_overwrite``), which
   is listed as kept instead;
 - only fields whose value differs from the DB's, so an accept of a

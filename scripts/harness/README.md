@@ -391,6 +391,24 @@ run: the branch, the commit before KAMP-894 (must fail A1 alone) and a
 mutant that trusts any album search result (must fail A4 alone). Under a
 minute. `tests/test_harness_example_894.py` pins the trap's two scores.
 
+### 12. KAMP-850 the detail tags, file to library and back (committed, daemon level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp850_tag_fields --tree branch
+.venv/bin/python -m scripts.harness.examples.kamp850_tag_fields --controls
+```
+
+One MP3, FLAC, Ogg and M4A tagged and read back with plain mutagen, never with
+Kamp's own table. H1 a scan lists all thirteen fields, H2 a rescan changes
+nothing and an outside edit lands, H3 a batch edit of every new field reaches
+all four files with source `user`, H5 three refusals beside a good row. H4 is
+**the upgrade recipe for any schema change**: origin/main's daemon builds a
+library (500 more files, and a review saved by `kamp846_seed_child.py`), then
+the tree under test opens the same scratch layout. Six mutants cover the five
+checks; origin/main fails all of them, so it is no control by itself. No
+MusicBrainz, a few minutes in all. `tests/test_harness_example_850.py` pins the
+mutants and the pure checks.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control
@@ -830,7 +848,8 @@ the query, as MusicBrainz's does, so the reference can match `disc-titles`.
   The real baseline lives in the user's cache.
 - Kamp outcomes are read from log text (`child.py` `_OUTCOMES`); a reworded
   log line shows up as `unknown`.
-- `kamp_scan` comes from Kamp's index, which keeps no totals: those columns
+- `kamp_scan` comes from Kamp's index without its totals (`tracks` has them
+  since KAMP-850, but the child doesn't copy them): those columns
   are empty there by design.
 - Not on Windows yet: the child e2e tests skip there.
 - Deferred: recording real responses into the fixture.

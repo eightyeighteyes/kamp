@@ -111,29 +111,22 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
     # the same cost mistake, and E13 and E16 both see it.
     "mutant-tier-two-extra-lookup": (
         "kamp_daemon/tagger.py",
-        '            raw: dict[str, Any] = detail["release"]\n'
         "            return _parse_release(raw), raw\n",
-        '            raw: dict[str, Any] = detail["release"]\n'
         "            _mb_call(\n"
         "                musicbrainzngs.get_release_by_id,\n"
-        "                candidate_mbid,\n"
+        '                candidate["id"],\n'
         "                includes=_RELEASE_INCLUDES,\n"
         "            )\n"
         "            return _parse_release(raw), raw\n",
     ),
-    "mutant-no-tier-two-404-skip": (
-        "kamp_daemon/tagger.py",
-        "        except ReleaseNotFoundError:\n"
-        '            logger.debug("Search result %s not found; skipped", candidate_mbid)\n'
-        "            continue\n",
-        "        except ZeroDivisionError:\n            continue\n",
-    ),
+    # KAMP-894: one function fetches every candidate, so tier 2's own 404
+    # mutant (mutant-no-tier-two-404-skip) is this one now.
     "mutant-hydrate-keeps-404": (
         "kamp_daemon/tagger.py",
-        "        except ReleaseNotFoundError:\n"
-        '            logger.debug("Candidate release %s not found; skipped", mbid)\n'
-        "            continue\n",
-        "        except ZeroDivisionError:\n            continue\n",
+        "    except ReleaseNotFoundError:\n"
+        '        logger.debug("Candidate release %s not found; skipped", mbid)\n'
+        "        return None\n",
+        "    except ZeroDivisionError:\n        return None\n",
     ),
     # KAMP-866 (written before the first run). KAMP-862 dropped its
     # mutant-release-artist: the pipeline writes the decision's values
@@ -274,9 +267,13 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
         "E16-first-lookup-gone",
         "run-checks",
     },
-    "mutant-no-tier-two-404-skip": {"E16-first-lookup-gone", "run-checks"},
-    # M2 raises ReleaseNotFoundError, which only the exact type check sees.
-    "mutant-hydrate-keeps-404": {"M2-rank-by-mbid-gone", "run-checks"},
+    # M2 raises ReleaseNotFoundError, which only the exact type check sees;
+    # E16's ghost is shortlisted by the album-first search (KAMP-894).
+    "mutant-hydrate-keeps-404": {
+        "E16-first-lookup-gone",
+        "M2-rank-by-mbid-gone",
+        "run-checks",
+    },
     # KAMP-866 (written before the first run). The plan named only E18b for
     # the gate mutant; it also gates E17 (files "Various Artists" against a
     # credit) and lets E17b's credits through (track 1's file artist equals

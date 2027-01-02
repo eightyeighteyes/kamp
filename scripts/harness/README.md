@@ -376,6 +376,21 @@ shedding is written, D2 a refused pick over HTTP, D3 the import's spacing.
 before KAMP-895 and six HEAD mutants, one per protection (about 45 minutes).
 `tests/test_harness_example_895.py` pins the mutants and the pure checks.
 
+### 11. KAMP-894 one album search settles a well-tagged album (committed, process level)
+
+```bash
+.venv/bin/python -m scripts.harness.examples.kamp894_album_first
+```
+
+Four albums through the real pipeline in the tag-compare evidence child,
+against the loopback stand-in. A1 well tagged: one search, one lookup, none
+per track. A2 a compilation and A3 a blank album tag: the same requests as
+before. A4 a trap the album search alone gets wrong. Every album must end
+with the release, tags and decision it got before the change. Three trees
+run: the branch, the commit before KAMP-894 (must fail A1 alone) and a
+mutant that trusts any album search result (must fail A4 alone). Under a
+minute. `tests/test_harness_example_894.py` pins the trap's two scores.
+
 ## Windows notes
 
 - Run everything as `.venv\Scripts\python.exe -m ...` if Smart App Control
@@ -849,8 +864,9 @@ reference stage has its own User-Agent and is left out. Output goes to
 `<scratch>/report/requests/`, never into `summary.*` (request counts differ
 between trees by design, and the summary must stay byte-identical):
 
-- `requests.csv`: per album, the tier (1, 2 if the album search ran, 0 if
-  no request), `truncated` (an offline miss stopped it), attempts (every
+- `requests.csv`: per album, the tier (1, 2 if the last-resort album
+  search ran, 3 if looked up by MBID, 4 if the album-first search settled it
+  (KAMP-894), 0 if no request), `truncated` (an offline miss stopped it), attempts (every
   HTTP request) and calls (attempts minus retries of a key that just
   failed), miss attempts, duplicates (a call for a key already answered),
   calls by kind, refused Cover Art Archive requests, seconds, the back-off
@@ -881,6 +897,13 @@ same sequence, so a "subset" cut such as `ranked[:1]` fails. Tier-2
 lookups: the same first lookup and no more of them, except one more per
 tier-2 lookup answered 404 (KAMP-861 skips that search result instead of
 quarantining the album).
+
+KAMP-894 searches for the album before its tracks. Against a baseline that
+doesn't, an album that search settled (tier 4) passes with at most two
+searches and five lookups, each once. Any other album may add that search
+and its shortlist to the baseline's requests. Its recording searches must be
+the same, and every release the baseline looked up must be looked up exactly
+once, by the shortlist or in its old place.
 
 **A change that only adds an include** (KAMP-866 added `artist-credits` to
 every release lookup) changes every lookup's key, so the exact rule reports
@@ -997,7 +1020,7 @@ artists against the served body.
 `python -m scripts.harness.examples.kamp839_evidence --controls` runs the
 controls on the branch, then an offline rerun on the same control cache,
 which must give a byte-identical report and make no stand-in request. Then
-it runs twenty product mutants, each in a worktree of HEAD, and one
+it runs nineteen product mutants, each in a worktree of HEAD, and one
 parent-side mutant (a classifier blind to the 400). Each mutant must fail
 only its own control(s). `origin/main` (KAMP-874 merged, before KAMP-862)
 must fail exactly the controls whose decision the pipeline now makes

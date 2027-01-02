@@ -9,8 +9,16 @@ controls produce.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from musicbrainzngs import mbxml
+
+from kamp_core.release_scoring import fully_described, is_conclusive, rank_releases
+from kamp_daemon.ext.builtin.musicbrainz import observed_tracks
+from kamp_daemon.tagger import read_track_metadata_from_file
 from scripts.harness.examples import kamp861_mb_broker as k861
 from scripts.harness.isolation import REPO_ROOT
+from scripts.harness.tagcompare.evidence import _mbid
 
 
 def test_each_mutant_edit_matches_exactly_once() -> None:
@@ -32,6 +40,20 @@ def test_the_albums_are_distinct_and_in_the_catalogue() -> None:
     albums = [s.album for s in k861.SPECS]
     assert len(set(albums)) == len(albums) == 7
     assert {r["title"] for r in k861.catalogue().releases.values()} == set(albums)
+
+
+def test_an_import_still_asks_about_every_track(tmp_path: Path) -> None:
+    # KAMP-894: an album its first search settles is two requests, over
+    # before a picker can jump the queue or the broker can be killed.
+    for spec in (k861.SPECS[1], k861.SPECS[5]):
+        k861.write_album(spec, tmp_path / spec.album)
+        files = sorted((tmp_path / spec.album).glob("*.mp3"))
+        observed = observed_tracks([read_track_metadata_from_file(f) for f in files])
+        xml = k861.catalogue().release_xml(_mbid(spec.release))
+        raw = mbxml.parse_message(xml)["release"]
+        best = rank_releases(observed, [raw]).best
+        assert best.evidence == 1.0  # the decision is what it was
+        assert fully_described(observed) and not is_conclusive(observed, raw, best)
 
 
 def _line(t: str, msg: str) -> str:

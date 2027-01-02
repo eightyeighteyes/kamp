@@ -10,12 +10,15 @@ each row relies on.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 from kamp_core.album_tags import TrackTags
 from kamp_core.tag_reader import read_track_tags
 from scripts.harness.examples import kamp862_pipeline_decides as k862
 from scripts.harness.isolation import REPO_ROOT
 from scripts.harness.tagcompare.evidence import _mbid
+from scripts.harness.tagcompare.mbcache import CacheRequest
 
 
 def test_each_mutant_edit_matches_exactly_once() -> None:
@@ -62,6 +65,19 @@ def test_the_fixtures_carry_their_damage(tmp_path: Path) -> None:
     assert all(t.title == t.title.lower() for t in tags(k862.H5))
     assert all(" Unlisted " in t.title for t in tags(k862.H6))
     assert {t.artist for t in tags(k862.H8)} == {"Various Artists"}
+
+
+def test_a_search_by_album_name_alone_counts_as_a_search() -> None:
+    # KAMP-894: the rank-by-search mutant's H5 is settled by one release
+    # search, which has to show as a search for H5 to fail.
+    def count(path: str) -> int:
+        server = SimpleNamespace(requests=[CacheRequest(path, "ua")])
+        return k862._searches_for(cast(Any, server), k862.H5)
+
+    name = k862.H5.album.lower().replace(" ", "+")
+    assert count(f"/ws/2/release/?limit=100&query=release%3A%28{name}%29") == 1
+    assert count(f"/ws/2/recording/?limit=3&query=release%3A%28{name}%29") == 1
+    assert count(f"/ws/2/release/{_mbid(k862.H5.release)}?inc={name}") == 0
 
 
 def test_only_h7_and_h7b_lookups_are_forced() -> None:

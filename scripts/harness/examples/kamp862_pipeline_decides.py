@@ -354,7 +354,9 @@ def _searches_for(server: CacheServer, spec: EvidenceControl) -> int:
     return sum(
         1
         for r in server.requests
-        if not r.path.startswith("/ws/2/release/")
+        # A search has no id before its query. KAMP-894: an album may be
+        # searched by name only, which is a release search.
+        if urllib.parse.urlsplit(r.path).path.rstrip("/").count("/") == 3
         and name in urllib.parse.unquote_plus(r.path).lower()
     )
 

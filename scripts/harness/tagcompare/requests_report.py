@@ -29,6 +29,16 @@ tier, because cut A changes tier 2's lookups by design:
 - (KAMP-862) an album the baseline never looked up that now makes only
   release lookups (tier mbid): each key once, at most five.
 
+KAMP-894 asks for the album before its tracks, so against a tree that
+doesn't:
+
+- an album that search settled (tier album) makes no recording search: at
+  most two searches and five lookups, each once;
+- any other album is the baseline's requests plus that search and its
+  shortlist. The recording searches are the same, and every release the
+  baseline looked up is looked up once, by the shortlist or in its old
+  place.
+
 Except (KAMP-861): each tier-2 lookup answered 404 allows one more lookup,
 attempt and call, because tier 2 now skips a search result whose lookup
 404s instead of quarantining the album.
@@ -65,6 +75,7 @@ ITEM_APP = "kamp-tagcompare-item"
 _ITEM_UA = re.compile(re.escape(ITEM_APP) + r"/(\d+)\b")
 
 KINDS = (
+    "album_first_search",
     "recording_search",
     "release_search",
     "release_lookup",
@@ -81,6 +92,14 @@ MISS_STATUS = 400
 #: Tier 1 hydrates at most this many candidates (``tagger._MAX_MB_CANDIDATES``).
 MAX_CANDIDATES = 5
 
+#: The ``limit`` only the album-first search asks for
+#: (``tagger._ALBUM_FIRST_LIMIT``), which tells it from tier 2's.
+ALBUM_FIRST_LIMIT = 100
+
+#: Album-first searches one album may make: the name, and the name without
+#: its edition suffix when the first finds nothing.
+MAX_ALBUM_FIRST_SEARCHES = 2
+
 #: MusicBrainz allows one request per second per client.
 SECONDS_PER_REQUEST = 1.0
 
@@ -90,13 +109,17 @@ OUT_DIR = "requests"
 def classify(path: str) -> str:
     """The kind of a ``/ws/2`` request: search or lookup, recording or release."""
     parts = urlsplit(path)
-    if dict(parse_qsl(parts.query)).get("fmt"):
+    query = dict(parse_qsl(parts.query))
+    if query.get("fmt"):
         return "other"  # beets' JSON requests (KAMP-854), not Kamp's
     segments = parts.path.removeprefix("/ws/2/").split("/")
     entity = segments[0]
     ident = segments[1] if len(segments) > 1 else ""
     if entity not in ("recording", "release"):
         return "other"
+    if entity == "release" and not ident:
+        if query.get("limit") == str(ALBUM_FIRST_LIMIT):
+            return "album_first_search"
     return f"{entity}_{'lookup' if ident else 'search'}"
 
 
@@ -149,10 +172,14 @@ class AlbumRequests:
     @property
     def tier(self) -> int:
         """2 if the album search ran, 1 if only tier 1 did, 0 if no request,
-        and :data:`TIER_MBID` (KAMP-862) if every request was a release
-        lookup: the all-tagged album ranked by its claimed MBIDs."""
-        if any(r.kind == "release_search" for r in self.requests):
+        :data:`TIER_MBID` (KAMP-862) if every request was a release lookup:
+        the all-tagged album ranked by its claimed MBIDs, and
+        :data:`TIER_ALBUM` (KAMP-894) if the album-first search settled it."""
+        kinds = {r.kind for r in self.requests}
+        if "release_search" in kinds:
             return 2
+        if "album_first_search" in kinds and "recording_search" not in kinds:
+            return TIER_ALBUM
         if self.requests and all(r.kind == "release_lookup" for r in self.requests):
             return TIER_MBID
         return 1 if self.requests else 0
@@ -174,17 +201,18 @@ class AlbumRequests:
         return {k: counts.get(k, 0) for k in KINDS}
 
     def lookups(self, tier: int) -> list[str]:
-        """Release-lookup keys (retries collapsed) before (tier 1) or after
-        (tier 2) the first release search."""
-        before: list[str] = []
-        after: list[str] = []
-        searched = False
+        """Release-lookup keys (retries collapsed), by the search they
+        follow: tier 2's (2), the album-first search's, which is its
+        shortlist (0), else tier 1's (1)."""
+        out: dict[int, list[str]] = {0: [], 1: [], 2: []}
+        follows = {"album_first_search": 0, "recording_search": 1, "release_search": 2}
+        current = 1
         for r in self.calls:
-            if r.kind == "release_search":
-                searched = True
-            elif r.kind == "release_lookup":
-                (after if searched else before).append(r.key)
-        return before if tier == 1 else after
+            if r.kind == "release_lookup":
+                out[current].append(r.key)
+            else:
+                current = follows.get(r.kind, current)
+        return out[tier]
 
     def recording_searches(self) -> list[str]:
         return [r.key for r in self.calls if r.kind == "recording_search"]
@@ -219,6 +247,9 @@ class AlbumRequests:
 
 #: KAMP-862: an album looked up by its files' release MBIDs (no search).
 TIER_MBID = 3
+
+#: KAMP-894: an album its first search settled (no recording search).
+TIER_ALBUM = 4
 
 
 def per_album(
@@ -333,6 +364,24 @@ def _lookup_identity(key: str, ignore_query: frozenset[str]) -> str:
     return parts.path + (f"?{urlencode(kept)}" if kept else "")
 
 
+def _settled_problems(album: str, n: AlbumRequests) -> list[str]:
+    """The tier-album rule (KAMP-894)."""
+    searches = n.by_kind(calls=True)["album_first_search"]
+    lookups = len(n.lookups(0))
+    if (
+        searches <= MAX_ALBUM_FIRST_SEARCHES
+        and lookups <= MAX_CANDIDATES
+        and not n.duplicates
+        and not n.truncated
+    ):
+        return []
+    return [
+        f"{album}: settled by {searches} album search(es) and {lookups} lookup(s),"
+        f" {n.duplicates} duplicate(s), {n.miss_attempts} miss(es); expected each"
+        f" once, at most {MAX_ALBUM_FIRST_SEARCHES} and {MAX_CANDIDATES}"
+    ]
+
+
 def compare_with_baseline(
     base: Mapping[str, AlbumRequests],
     new: Mapping[str, AlbumRequests],
@@ -370,9 +419,24 @@ def compare_with_baseline(
                     f" {MAX_CANDIDATES}"
                 )
             continue
+        if n.tier == TIER_ALBUM:
+            if b.tier in (0, TIER_MBID):
+                problems.append(f"{album}: searched for; the baseline never did")
+            problems += _settled_problems(album, n)
+            continue
         note = " (baseline truncated by a miss)" if b.truncated else ""
         # KAMP-861: one more tier-2 lookup per search result that 404s.
         allowed = n.tier_two_404s
+        # KAMP-894: the album-first search and its shortlist come on top, and
+        # a release the shortlist looked up is not looked up again below.
+        short = lookups(n, 0)
+        first = n.by_kind(calls=True)["album_first_search"]
+        if first > MAX_ALBUM_FIRST_SEARCHES or len(short) > MAX_CANDIDATES:
+            problems.append(f"{album}: {first} album search(es), {len(short)} lookups")
+        extra = first + len(short)
+        if b.by_kind()["album_first_search"]:
+            extra = 0  # the baseline pays for it too
+        allowed += extra
         if n.attempts > b.attempts + allowed:
             problems.append(
                 f"{album}: +{n.attempts - b.attempts} request(s)"
@@ -385,13 +449,15 @@ def compare_with_baseline(
             )
         if n.recording_searches() != b.recording_searches():
             problems.append(f"{album}: recording searches changed{note}")
-        if lookups(n, 1) != lookups(b, 1):
+        b1 = [k for k in lookups(b, 1) if k not in short]
+        if lookups(n, 1) != b1:
             problems.append(
                 f"{album}: tier-1 release lookups changed"
-                f" ({len(b.lookups(1))} -> {len(n.lookups(1))}){note}"
+                f" ({len(b1)} -> {len(n.lookups(1))}){note}"
             )
-        b2, n2 = lookups(b, 2), lookups(n, 2)
-        if n2[:1] != b2[:1] or len(n2) > len(b2) + allowed:
+        b2 = [k for k in lookups(b, 2) if k not in short]
+        n2 = lookups(n, 2)
+        if n2[:1] != b2[:1] or len(n2) > len(b2) + n.tier_two_404s:
             problems.append(
                 f"{album}: tier-2 lookups not a prefix-preserving cut"
                 f" ({len(b2)} -> {len(n2)}){note}"

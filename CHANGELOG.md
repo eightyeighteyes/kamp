@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.30.0](https://github.com/eightyeighteyes/kamp/compare/v1.29.2...v1.30.0) (2027-01-02)
+
+
+### Features
+
+* **KAMP-76:** choose the MusicBrainz release by evidence ([#946](https://github.com/eightyeighteyes/kamp/issues/946)) ([db53ee1](https://github.com/eightyeighteyes/kamp/commit/db53ee1c12a9d20af9e71085f375896d169f3f80))
+* **KAMP-838:** re-check tags on albums already in the library ([#941](https://github.com/eightyeighteyes/kamp/issues/941)) ([594a4e2](https://github.com/eightyeighteyes/kamp/commit/594a4e2537b76922d604881457c4c3d3b7b011dc))
+* **KAMP-839:** per-album evidence model: fix, fix-and-flag, or hold ([#948](https://github.com/eightyeighteyes/kamp/issues/948)) ([eb52b29](https://github.com/eightyeighteyes/kamp/commit/eb52b29afb56d301ee0a26fea1a29b3f26cbe10e))
+* **KAMP-840:** record where each tag came from ([#947](https://github.com/eightyeighteyes/kamp/issues/947)) ([805fb43](https://github.com/eightyeighteyes/kamp/commit/805fb438debf97acd17c9013a9b4b2a02346321a))
+* **KAMP-841:** store flagged albums by their tracks, not their names ([#949](https://github.com/eightyeighteyes/kamp/issues/949)) ([20c82dd](https://github.com/eightyeighteyes/kamp/commit/20c82ddaf7bf79ba341dd4bb9c552d3e9f925b88))
+* **KAMP-844:** bulk choice, differences-only and more fields in the MusicBrainz dialog ([#954](https://github.com/eightyeighteyes/kamp/issues/954)) ([947d4d1](https://github.com/eightyeighteyes/kamp/commit/947d4d15532a659cb23cbb678d3f9f61340699dd))
+* **KAMP-845:** Review API: list, accept, pick, dismiss, restore and undo flagged albums ([#973](https://github.com/eightyeighteyes/kamp/issues/973)) ([2aa0fe8](https://github.com/eightyeighteyes/kamp/commit/2aa0fe8d84c23c53896853ae89dfd7ff12c03516))
+* **KAMP-846:** Needs Review view lists what the tagger could not decide, with reasons and differences ([#975](https://github.com/eightyeighteyes/kamp/issues/975)) ([54bf7b1](https://github.com/eightyeighteyes/kamp/commit/54bf7b1f0736e464174a562efcf371bcdb5431b7))
+* **KAMP-847:** Accept, skip, dismiss and undo in Needs Review, with the keyboard doing most of the work ([#976](https://github.com/eightyeighteyes/kamp/issues/976)) ([a15a776](https://github.com/eightyeighteyes/kamp/commit/a15a7766b0c236835329ed89d1d5285cab1feee9))
+* **KAMP-848:** batch tag write with per-row results ([#978](https://github.com/eightyeighteyes/kamp/issues/978)) ([2da3af4](https://github.com/eightyeighteyes/kamp/commit/2da3af4d16c966e70516d4f415481291a5d95df6))
+* **KAMP-849:** advanced edit grid for track and disc numbers ([#979](https://github.com/eightyeighteyes/kamp/issues/979)) ([9dbe058](https://github.com/eightyeighteyes/kamp/commit/9dbe058c483da3ac7742ccf9a8e5b94acbde8be6))
+* **KAMP-850:** store, read and write totals, original date, identifiers, compilation and sort fields ([#988](https://github.com/eightyeighteyes/kamp/issues/988)) ([8e5f9cd](https://github.com/eightyeighteyes/kamp/commit/8e5f9cddba6c0a274e9911bb755c6ced9a35ffe2))
+* **KAMP-851:** edit every tag field in the advanced grid ([#989](https://github.com/eightyeighteyes/kamp/issues/989)) ([7e4f34f](https://github.com/eightyeighteyes/kamp/commit/7e4f34f0e0de811b8c7759310d9757136b7f4a36))
+* **KAMP-852:** a receipt, a remaining count and an accept settle in Needs Review ([#980](https://github.com/eightyeighteyes/kamp/issues/980)) ([e925f6a](https://github.com/eightyeighteyes/kamp/commit/e925f6acb1b683ca07a69c0ce3a46c686aab7c7c))
+* **KAMP-861:** one MusicBrainz broker, tier-2 ranking and a 404 skip ([#960](https://github.com/eightyeighteyes/kamp/issues/960)) ([df3e974](https://github.com/eightyeighteyes/kamp/commit/df3e9748e2d52b0d20b740345eec7481ffd68f77))
+* **KAMP-862:** the import pipeline decides by evidence: fix, flag or hold ([#967](https://github.com/eightyeighteyes/kamp/issues/967)) ([ebf8fee](https://github.com/eightyeighteyes/kamp/commit/ebf8feed37079bb13ce24ef5dcb5e8e07381b7ec))
+* **KAMP-863:** Re-check decides by evidence: MusicBrainz via a spawn worker, outcome and reasons in the preview ([#974](https://github.com/eightyeighteyes/kamp/issues/974)) ([8f3e9ce](https://github.com/eightyeighteyes/kamp/commit/8f3e9cecc23b4054a0d7599820701b12e37ab6f5))
+* **KAMP-867:** Lazerface animated laser-portrait Now Playing background ([#968](https://github.com/eightyeighteyes/kamp/issues/968)) ([a869011](https://github.com/eightyeighteyes/kamp/commit/a8690110a636ca6be9b7a06332a92d8f73796fe5))
+* **KAMP-884:** Re-check modal shows outcome, reasons, user-edit markers and MusicBrainz status ([#977](https://github.com/eightyeighteyes/kamp/issues/977)) ([b75603b](https://github.com/eightyeighteyes/kamp/commit/b75603b8165c02443f420b61bddc75edf66c977f))
+* **KAMP-892:** log each MusicBrainz 503 with the server's reason ([#981](https://github.com/eightyeighteyes/kamp/issues/981)) ([9edbfcf](https://github.com/eightyeighteyes/kamp/commit/9edbfcf5f07f91cd79dc8a0bc56a8a9c71628dc7))
+
+
+### Bug Fixes
+
+* **KAMP-789:** tag writers never create files; upsert_many takes the write lock first ([#934](https://github.com/eightyeighteyes/kamp/issues/934)) ([b10af85](https://github.com/eightyeighteyes/kamp/commit/b10af85e22a37bb73fcf06ac75b128129950ccd7))
+* **KAMP-798:** do not index a blank track when a tag read fails ([#933](https://github.com/eightyeighteyes/kamp/issues/933)) ([45d9e25](https://github.com/eightyeighteyes/kamp/commit/45d9e2578c0245f310f8126642b72f7dc35c2586))
+* **KAMP-836:** repair album tags locally on import, before MusicBrainz ([#937](https://github.com/eightyeighteyes/kamp/issues/937)) ([3c77b78](https://github.com/eightyeighteyes/kamp/commit/3c77b789d78dabd293c78662aa8f26cf750fc317))
+* **KAMP-837:** keep disc numbers, per-disc totals and original date through the live pipeline ([#939](https://github.com/eightyeighteyes/kamp/issues/939)) ([dfbdc00](https://github.com/eightyeighteyes/kamp/commit/dfbdc00a7bdfaccfe2abcc774cd4f27ff0b285db))
+* **KAMP-838:** let Re-check previews run side by side ([#943](https://github.com/eightyeighteyes/kamp/issues/943)) ([e3bfa95](https://github.com/eightyeighteyes/kamp/commit/e3bfa95b7b4eb6f6a03e23b01927e9588cfa8f4a))
+* **KAMP-838:** remove the empty album a tag merge leaves behind ([#940](https://github.com/eightyeighteyes/kamp/issues/940)) ([9b8b274](https://github.com/eightyeighteyes/kamp/commit/9b8b274807e52cae5f7e01d4fdb8f701ff489561))
+* **KAMP-860:** read and write the MP3 recording MBID through one UFID helper ([#959](https://github.com/eightyeighteyes/kamp/issues/959)) ([7d83486](https://github.com/eightyeighteyes/kamp/commit/7d834865f3240d85161080794458b77d8bb8150d))
+* **KAMP-866:** write a track's artist only from its own MusicBrainz credit ([#961](https://github.com/eightyeighteyes/kamp/issues/961)) ([378fa3b](https://github.com/eightyeighteyes/kamp/commit/378fa3bff21f6fcd0467894acebcfc944f12c8e6))
+* **KAMP-868:** a same-path re-import keeps user-edited artist, genre, label, date and recording id ([#962](https://github.com/eightyeighteyes/kamp/issues/962)) ([873da9e](https://github.com/eightyeighteyes/kamp/commit/873da9ede166189528c07ff82656fec094bd74eb))
+* **KAMP-873:** rebuild tracks_with_stats atomically so concurrent opens can't fail ([#971](https://github.com/eightyeighteyes/kamp/issues/971)) ([6a8d35a](https://github.com/eightyeighteyes/kamp/commit/6a8d35a0336f00f8def9451dcd1872386feeb589))
+* **KAMP-875:** accept BrokenPipeError in the broker hang-up test ([#965](https://github.com/eightyeighteyes/kamp/issues/965)) ([7786889](https://github.com/eightyeighteyes/kamp/commit/77868892e465ca73161451c96cc99fe1bb8e2c54))
+* **KAMP-893:** time queued in the MusicBrainz broker is not a failed attempt ([#984](https://github.com/eightyeighteyes/kamp/issues/984)) ([2fb5629](https://github.com/eightyeighteyes/kamp/commit/2fb5629d61572411d30f0123a9c14f0c728e6ef0))
+* **KAMP-896:** don't sleep out a pause that beats the syncer's wake clear ([#982](https://github.com/eightyeighteyes/kamp/issues/982)) ([5aff1cb](https://github.com/eightyeighteyes/kamp/commit/5aff1cb412f15e745e57a27e7fbaea742bdf1155))
+
+
+### Performance Improvements
+
+* **KAMP-894:** search MusicBrainz once per album, and per track only when needed ([#985](https://github.com/eightyeighteyes/kamp/issues/985)) ([d7df8bb](https://github.com/eightyeighteyes/kamp/commit/d7df8bb4c72234878f2c5bf11db5619fe3e8ca69))
+* **KAMP-895:** retry a busy MusicBrainz sooner, within one budget ([#983](https://github.com/eightyeighteyes/kamp/issues/983)) ([9e05d82](https://github.com/eightyeighteyes/kamp/commit/9e05d8223ab0a543a912907acc190103424fd27d))
+
+
+### Documentation
+
+* **KAMP-803:** final sprint 1462 recap ([#945](https://github.com/eightyeighteyes/kamp/issues/945)) ([b4ff4e8](https://github.com/eightyeighteyes/kamp/commit/b4ff4e8b02758faa92699c288d2cd6ee0351e8b8))
+* **KAMP-803:** keep sprint recaps in docs/sprints ([#944](https://github.com/eightyeighteyes/kamp/issues/944)) ([b09fb85](https://github.com/eightyeighteyes/kamp/commit/b09fb8502b0dfd68b55ca35f659a05e473493a64))
+* **KAMP-803:** sprint 1463 recap ([#955](https://github.com/eightyeighteyes/kamp/issues/955)) ([dee29b7](https://github.com/eightyeighteyes/kamp/commit/dee29b76ec39dfa58963a100ee2e2e9982fdd087))
+* **KAMP-829:** Windows CI is slow from SQLite fsync per test, not a few slow tests ([#931](https://github.com/eightyeighteyes/kamp/issues/931)) ([de6bcc7](https://github.com/eightyeighteyes/kamp/commit/de6bcc7fb6c74668725f3239f930ad6131c3b800))
+
 ## [1.29.2](https://github.com/eightyeighteyes/kamp/compare/v1.29.1...v1.29.2) (2026-12-13)
 
 

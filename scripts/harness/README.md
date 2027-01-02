@@ -262,9 +262,11 @@ a sentinel the harness makes just before its phase (`arm-loop`,
 ```
 
 The same daemon, stand-in and guard hooks as example 4. Four albums are
-imported: A is looked up (the stand-in's only release, first with four of
-its five tracks), and B, C and D carry a release MBID the stand-in doesn't
-know, so the lookup is skipped and they hold no recording MBIDs. The user
+imported: A is the stand-in's only release, first with four of its five
+tracks. That drop is held as incomplete (KAMP-862), so its files carry their
+recording MBIDs themselves, and U1 fails if they don't arrive. B, C and D
+carry a release MBID the stand-in doesn't know, so they are held and have no
+recording MBIDs. The user
 then edits through the endpoints that don't rename (`PATCH
 /tracks/{id}/artist`, `PATCH /albums/meta`), C is seeded as a KAMP-523
 download (`pending_ingest`) and D as a name-linked purchase

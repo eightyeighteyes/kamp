@@ -62,11 +62,13 @@ export type Track = {
   display_album_artist: string | null
   album_art_version: number | null
   // Only filled by a read that asked for `versions`, and by a batch edit's
-  // results (KAMP-848/849). Totals live in the files, not in the library.
+  // results (KAMP-848/849).
   file_version?: string | null
+  pending_title?: string | null
+  // Every read has the last scan's totals (KAMP-850); one with a version has the
+  // file's own, which a batch edit checks numbers against.
   track_total?: number | null
   disc_total?: number | null
-  pending_title?: string | null
 }
 
 // The uri a track is reached by: prefer a local file source, else the first

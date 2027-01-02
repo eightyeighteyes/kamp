@@ -189,7 +189,8 @@ class TagBatch:
         if not tags.read_ok:
             row.fail(te.WRITE_REFUSED, "The file's tags can't be read")
             return row
-        row.problem = te.check_totals(row.fields, tags)
+        queued = (self._index.deferred_payload(track.id) or {}).get("fields")
+        row.problem = te.check_totals(row.fields, tags, queued)
         return row
 
     # -------------------------------------------------------- 2. albums
@@ -411,13 +412,16 @@ class TagBatch:
 # ---------------------------------------------------------------- one file
 
 
+_RAW_FIELDS = ("track_number", "disc_number", "track_total", "disc_total")
+
+
 @dataclass(frozen=True)
 class _FileTags:
     """One file's tags, both ways Kamp reads them.
 
     The scanner's form is what the DB stores. It reads a missing disc as 1,
-    so numbers come from the other reader: disc 1 on a file without a disc
-    tag is a real write.
+    so numbers and their totals come from the other reader: disc 1 on a file
+    without a disc tag is a real write.
     """
 
     scanned: "Track | None"
@@ -433,7 +437,7 @@ class _FileTags:
         """Whether the file already has exactly *value*."""
         if self.scanned is None:
             return False
-        source = self.raw if name in ("track_number", "disc_number") else self.scanned
+        source = self.raw if name in _RAW_FIELDS else self.scanned
         return bool(getattr(source, name) == value)
 
     def took(self, name: str, value: Any) -> bool:

@@ -387,12 +387,26 @@ class TrackOut(BaseModel):
     # changed in between is refused. Only filled where it is asked for: the
     # player state serialises tracks on every ping, and this costs a stat each.
     file_version: str | None = None
-    # KAMP-849: filled with the version, for the advanced grid. The totals live
-    # only in the files, and a batch refuses a number past them. A title
+    # KAMP-849: filled with the version, for the advanced grid. A title
     # deferred while the track plays is in no column until the rename lands.
+    pending_title: str | None = None
+    # KAMP-850: what the last scan read. null is an unknown total. With the
+    # version they come from the file as it is now, because a batch refuses a
+    # number past them.
     track_total: int | None = None
     disc_total: int | None = None
-    pending_title: str | None = None
+    compilation: bool = False
+    original_date: str = ""
+    mb_release_group_id: str = ""
+    # "; " between several, here and in the composer, ISRC and catalog number.
+    mb_artist_ids: str = ""
+    composer: str = ""
+    sort_artist: str = ""
+    sort_album_artist: str = ""
+    sort_album: str = ""
+    sort_title: str = ""
+    isrc: str = ""
+    catalog_number: str = ""
 
     @classmethod
     def from_track(
@@ -434,6 +448,19 @@ class TrackOut(BaseModel):
                 album["display_album_artist"] if album is not None else None
             ),
             album_art_version=album["art_version"] if album is not None else None,
+            track_total=t.track_total or None,
+            disc_total=t.disc_total or None,
+            compilation=t.compilation,
+            original_date=t.original_date,
+            mb_release_group_id=t.mb_release_group_id,
+            mb_artist_ids=t.mb_artist_ids,
+            composer=t.composer,
+            sort_artist=t.sort_artist,
+            sort_album_artist=t.sort_album_artist,
+            sort_album=t.sort_album,
+            sort_title=t.sort_title,
+            isrc=t.isrc,
+            catalog_number=t.catalog_number,
         )
 
 
@@ -1358,12 +1385,16 @@ def _tracks_out_with_versions(
     for track, item in zip(tracks, out):
         if track.is_remote:
             continue
-        item.pending_title = (index.deferred_payload(track.id) or {}).get("title")
+        pending = index.deferred_payload(track.id) or {}
+        item.pending_title = pending.get("title")
         # Before the tags: a file changed in between then reads as stale.
         item.file_version = file_version(track.file_path)
         if item.file_version is not None:
             tags = read_track_tags(track.file_path)
-            item.track_total, item.disc_total = tags.track_total, tags.disc_total
+            # A total still queued for a playing file is the one a batch checks.
+            queued = pending.get("fields") or {}
+            item.track_total = queued.get("track_total") or tags.track_total
+            item.disc_total = queued.get("disc_total") or tags.disc_total
     return out
 
 
@@ -2637,8 +2668,8 @@ def create_app(
 
         200 even when every row fails: read ``results``, which are in request
         order. A row whose file changed since the client read its
-        ``file_version`` (``GET /tracks?versions=true``) is refused. Numbers,
-        artist, date, label and genres are written in place. A changed title
+        ``file_version`` (``GET /tracks?versions=true``) is refused. Everything
+        but the title and the album's names is written in place. A changed title
         renames the file; a changed album or album artist needs every local
         track of the album in the batch. 400 for an empty batch, 422 for the
         same track twice.

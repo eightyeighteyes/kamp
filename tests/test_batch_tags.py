@@ -1068,3 +1068,165 @@ def test_mp3_raw_frames_hold_the_pair(lib: Library) -> None:
     write_track_fields(path, {"track_total": 12})
     lib.one(lib.tracks()[0], track_number=7)
     assert str(id3.ID3(str(path))["TRCK"]) == "7/12"
+
+
+# ------------------------------------------------------------ detail fields
+
+UUID_A = "11111111-1111-4111-8111-111111111111"
+UUID_B = "22222222-2222-4222-8222-222222222222"
+DETAILS: dict[str, Any] = {
+    "track_total": 12,
+    "disc_total": 2,
+    "compilation": True,
+    "original_date": "1969-09",
+    "mb_release_id": UUID_B,
+    "mb_recording_id": UUID_A,
+    "mb_release_group_id": UUID_A,
+    "mb_artist_ids": f"{UUID_A}; {UUID_B}",
+    "composer": "One; Two",
+    "sort_artist": "Artist, The",
+    "sort_album_artist": "Artist, The",
+    "sort_album": "Album, The",
+    "sort_title": "Song, The",
+    "isrc": "GBAYE0601690",
+    "catalog_number": "CAT 1",
+}
+
+
+class TestDetailFields:
+    """KAMP-850: the fields a file had and the library didn't."""
+
+    def test_every_format_writes_reads_back_and_records_them(
+        self, lib: Library
+    ) -> None:
+        body = lib.post(*(lib.edit(t, **DETAILS) for t in lib.tracks()))
+
+        assert body["written"] == 4, body
+        for result in body["results"]:
+            tid = result["track_id"]
+            assert set(result["written_fields"]) == set(DETAILS)
+            assert {n: result["track"][n] for n in DETAILS} == DETAILS
+            assert {n: getattr(lib.disk(tid), n) for n in DETAILS} == DETAILS
+            assert lib.users(tid) == set(DETAILS)
+        lib.rescan()
+        for t in lib.tracks():
+            assert {n: t[n] for n in DETAILS} == DETAILS
+            assert lib.users(t["id"]) == set(DETAILS)
+
+    def test_a_save_that_changes_nothing_records_nothing(self, lib: Library) -> None:
+        for track in lib.tracks():
+            write_fields_to_file(lib.track(track["id"]).file_path, DETAILS)
+        lib.rescan()
+        before = [p.read_bytes() for p in lib.files()]
+
+        body = lib.post(*(lib.edit(t, **DETAILS) for t in lib.tracks()))
+
+        assert body["written"] == 4
+        assert [p.read_bytes() for p in lib.files()] == before
+        assert all(lib.users(t["id"]) == set() for t in lib.tracks())
+
+    def test_they_can_be_cleared(self, lib: Library) -> None:
+        kept = {"track_total", "disc_total"}  # a total is changed, never removed
+        blank: dict[str, Any] = {n: "" for n in DETAILS if n not in kept}
+        blank["compilation"] = False
+        lib.post(*(lib.edit(t, **DETAILS) for t in lib.tracks()))
+
+        body = lib.post(*(lib.edit(t, **blank) for t in lib.tracks()))
+
+        assert body["written"] == 4, body
+        lib.rescan()
+        for t in lib.tracks():
+            assert {n: t[n] for n in blank} == blank
+            assert lib.users(t["id"]) == set(DETAILS)
+
+    def test_the_album_row_follows_a_new_release_id(self, lib: Library) -> None:
+        lib.post(*(lib.edit(t, mb_release_id=UUID_B) for t in lib.tracks()))
+        row = lib.index._conn.execute("SELECT mb_release_id FROM albums").fetchone()
+        assert row[0] == UUID_B
+
+    def test_one_bad_value_fails_its_row_only(self, lib: Library) -> None:
+        first, second, third, fourth = lib.tracks()
+        body = lib.post(
+            lib.edit(first, mb_recording_id="nope"),
+            lib.edit(second, track_total=1),
+            lib.edit(third, compilation="yes"),
+            lib.edit(fourth, composer="Fine"),
+        )
+        assert [(r["status"], r["reason"], r["field"]) for r in body["results"]] == [
+            ("failed", "invalid_value", "mb_recording_id"),
+            ("failed", "number_exceeds_total", "track_total"),
+            ("failed", "invalid_value", "compilation"),
+            ("written", None, None),
+        ]
+
+    def test_a_total_needs_a_number_in_the_file(
+        self, lib: Library, make_audio: MakeAudio
+    ) -> None:
+        folder = lib.root / "Artist" / "2024 - Album"
+        path = make_audio(folder / "x.flac")
+        write_fields_to_file(
+            path, {"title": "X", "album": "Album", "album_artist": "Artist"}
+        )
+        lib.scan()
+        track = next(t for t in lib.tracks() if t["title"] == "X")
+        # The library says disc 1, as it does for any file without a disc tag.
+        assert track["disc_number"] == 1
+        result = lib.one(track, disc_total=2)
+        assert (result["reason"], result["field"]) == (
+            "total_needs_number",
+            "disc_total",
+        )
+        assert lib.one(track, disc_number=1, disc_total=2)["status"] == "written"
+        assert read_track_tags(path).disc_total == 2
+
+    def test_a_playing_track_gets_them_when_playback_lets_go(
+        self, lib: Library
+    ) -> None:
+        first = lib.tracks()[0]
+        path = lib.track(first["id"]).file_path
+        before = path.read_bytes()
+        lib.play(first["id"])
+
+        result = lib.one(first, **DETAILS)
+
+        assert result["status"] == "deferred"
+        assert path.read_bytes() == before
+        assert {n: result["track"][n] for n in DETAILS} == DETAILS
+        assert lib.users(first["id"]) == set(DETAILS)
+        lib.drain(first["id"])
+        assert {n: getattr(lib.disk(first["id"]), n) for n in DETAILS} == DETAILS
+        lib.rescan()
+        assert lib.users(first["id"]) == set(DETAILS)
+
+    def test_a_queued_total_is_the_total(self, lib: Library) -> None:
+        first = lib.tracks()[0]
+        lib.one(first, track_total=12)
+        lib.play(first["id"])
+        raised = lib.one(lib.tracks()[0], track_total=20)
+        assert raised["track"]["track_total"] == 20
+        assert lib.tracks()[0]["track_total"] == 20  # the grid checks against it
+
+        assert lib.one(lib.tracks()[0], track_number=15)["status"] == "deferred"
+        # Track 15 sorts last now.
+        (again,) = [t for t in lib.tracks() if t["id"] == first["id"]]
+        past = lib.one(again, track_number=21)
+        assert past["reason"] == "number_exceeds_total"
+        lib.drain(first["id"])
+        tags = read_track_tags(lib.track(first["id"]).file_path)
+        assert (tags.track_number, tags.track_total) == (15, 20)
+
+    def test_a_streaming_track_is_refused(self, lib: Library) -> None:
+        _stream(lib.index)
+        track, *_rest = lib.tracks(album_artist="Band", album="Streamed")
+        result = lib.one(track, composer="X")
+        assert result["reason"] == "streaming_track"
+
+    def test_an_unknown_total_is_null(self, lib: Library) -> None:
+        plain = lib.client.get("/api/v1/tracks", params=KEY).json()
+        assert {(t["track_total"], t["disc_total"]) for t in plain} == {(None, None)}
+        assert {(t["compilation"], t["composer"]) for t in plain} == {(False, "")}
+
+    def test_every_listing_has_the_totals_the_library_knows(self, lib: Library) -> None:
+        lib.one(lib.tracks()[0], track_total=12)
+        plain = lib.client.get("/api/v1/tracks", params=KEY).json()
+        assert plain[0]["track_total"] == 12

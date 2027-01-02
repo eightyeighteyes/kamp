@@ -28,6 +28,7 @@ import mutagen.id3 as id3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from . import detail_tags
 from .album_normalizer import PATCH_FIELDS, PatchValue, TagPatch
 from .album_tags import TrackTags
 from .tag_reader import read_track_tags
@@ -330,6 +331,86 @@ def _write_m4a(path: Path, current: TrackTags, wanted: Mapping[str, Any]) -> Non
         else:
             tags["cpil"] = bool(wanted["compilation"])
     mp4.save()
+
+
+# ---------------------------------------------------------------- details
+
+
+def _open_tags(path: Path) -> Any:
+    """*path*'s tags for a detail read or write, or :class:`TagWriteRefused`.
+
+    Strict for every format (KAMP-850): the deferred drain writes long after
+    the edit was checked, and a lenient ID3 load would put an almost empty
+    tag block over a damaged one.
+    """
+    require_existing_file(path)
+    if path.stat().st_size == 0:
+        raise TagWriteRefused(f"{path}: empty file (a sync placeholder?)")
+    suffix = path.suffix.lower()
+    if suffix == ".mp3":
+        return _load_id3_strict(path)
+    openers: dict[str, Any] = {
+        ".flac": mutagen.flac.FLAC,
+        ".ogg": mutagen.oggvorbis.OggVorbis,
+        ".m4a": mutagen.mp4.MP4,
+    }
+    if suffix not in openers:
+        raise TagWriteRefused(f"{path}: unsupported format")
+    try:
+        audio = openers[suffix](str(path))
+    except Exception as exc:
+        raise TagWriteRefused(f"{path}: {exc}") from exc
+    if audio.tags is None:
+        audio.add_tags()
+    return audio
+
+
+def _details_of(opened: Any) -> detail_tags.FileDetails:
+    if isinstance(opened, id3.ID3):
+        return detail_tags.read_id3(opened)
+    if isinstance(opened, mutagen.mp4.MP4):
+        return detail_tags.read_mp4(opened.tags or {})
+    return detail_tags.read_vorbis(opened.tags or {})
+
+
+def read_file_details(path: Path) -> detail_tags.FileDetails:
+    """*path*'s detail fields (KAMP-850). Raises as :func:`write_detail_fields`."""
+    return _details_of(_open_tags(path))
+
+
+def write_detail_fields(path: Path, fields: Mapping[str, str]) -> tuple[str, ...]:
+    """Write the text detail *fields* to *path*; the names that changed.
+
+    A blank value removes the tag. Like :func:`write_track_fields`, it saves
+    only when a field reads differently from what was asked. Totals and the
+    compilation flag are that function's.
+    """
+    for name, value in fields.items():
+        if name not in detail_tags.TEXT_TAGS:
+            raise ValueError(f"{name!r} is not a text detail field")
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be text, got {value!r}")
+    opened = _open_tags(path)
+    current = _details_of(opened).texts
+    changed = tuple(
+        name
+        for name, value in fields.items()
+        if current[name] != detail_tags.as_written(name, value)
+    )
+    if not changed:
+        return ()
+    for name in changed:
+        if isinstance(opened, id3.ID3):
+            detail_tags.put_id3(opened, name, fields[name])
+        elif isinstance(opened, mutagen.mp4.MP4):
+            detail_tags.put_mp4(opened.tags, name, fields[name])
+        else:
+            detail_tags.put_vorbis(opened.tags, name, fields[name])
+    if isinstance(opened, id3.ID3):
+        opened.save(str(path), v2_version=4)
+    else:
+        opened.save()
+    return changed
 
 
 # ---------------------------------------------------------------- batch

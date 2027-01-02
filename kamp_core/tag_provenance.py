@@ -47,6 +47,24 @@ TAG_FIELDS: tuple[str, ...] = (
     "disc_number",
 )
 
+#: The catalogue details KAMP-850 stores beside them (``detail_tags`` says which
+#: tag each one is).
+DETAIL_FIELDS: tuple[str, ...] = (
+    "track_total",
+    "disc_total",
+    "compilation",
+    "original_date",
+    "mb_release_group_id",
+    "mb_artist_ids",
+    "composer",
+    "sort_artist",
+    "sort_album_artist",
+    "sort_album",
+    "sort_title",
+    "isrc",
+    "catalog_number",
+)
+
 #: (track id -> {field: source}): what a writer asks the index to record.
 TagSourceChanges = Mapping[int, Mapping[str, TagSource]]
 

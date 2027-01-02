@@ -84,16 +84,17 @@ def test_local_repairs_are_recorded_as_heuristic(config: Config, db: Path) -> No
     # Every file carries a release MBID the offline lookup doesn't know, so
     # the album is held (KAMP-862) and only the repair writes: track 3's
     # number, track 2's year, 4 and 5's album, and every file's total
-    # (which is not a recorded field).
+    # (recorded since KAMP-850).
     _damaged_album(_item(config))
     run(_item(config), config, index_path=db)
     got = {t: _not_import(s) for t, s in _scan(config, db).items()}
+    total = {"track_total": "heuristic"}
     assert got == {
-        "Alpha": {},
-        "Bravo": {"release_date": "heuristic"},
-        "Charlie": {"track_number": "heuristic"},
-        "Delta": {"album": "heuristic"},
-        "Echo": {"album": "heuristic"},
+        "Alpha": total,
+        "Bravo": {**total, "release_date": "heuristic"},
+        "Charlie": {**total, "track_number": "heuristic"},
+        "Delta": {**total, "album": "heuristic"},
+        "Echo": {**total, "album": "heuristic"},
     }
     assert _pending(db) == 0  # consumed by the scan
 
@@ -119,6 +120,9 @@ def test_a_musicbrainz_overwrite_is_recorded_as_mb_over_the_repair(
         "mb_release_id": "mb",
         # The writer's UFID is a frame the scanner reads (KAMP-860).
         "mb_recording_id": "mb",
+        "mb_release_group_id": "mb",
+        # The repair's: MusicBrainz counts five tracks too, so it changed nothing.
+        "track_total": "heuristic",
     }
     assert {t: _not_import(s) for t, s in first.items()} == {
         "Alpha": mb,
@@ -261,9 +265,9 @@ def test_a_failed_move_leaves_no_rows_for_the_files_that_stayed(
     assert config.paths.library is not None
     moved = {os.path.normpath(str(p)) for p in config.paths.library.rglob("*.mp3")}
     assert len(moved) == 4
-    # Every file has a total patch, but only these four carry recorded fields
-    # (Charlie's number is the one that stayed, Alpha has none).
+    # Every file has a total patch, so all four have rows; Charlie stayed.
     assert {os.path.basename(u) for u in uris} == {
+        "01 - Alpha.mp3",
         "02 - Bravo.mp3",
         "04 - Delta.mp3",
         "05 - Echo.mp3",

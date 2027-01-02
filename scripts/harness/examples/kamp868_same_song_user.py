@@ -10,9 +10,11 @@ it and netguard's ``mb-connects`` markers prove nothing else was reached.
     python -m scripts.harness.examples.kamp868_same_song_user --tree branch
     python -m scripts.harness.examples.kamp868_same_song_user --controls
 
-Albums: A is looked up (tier 1 finds it in the stand-in); B, C and D carry
-a release MBID that isn't in the catalogue, so the lookup is skipped and
-the files keep no recording MBID.
+Albums: A is in the stand-in. Its first drop has four of the release's five
+tracks, so it is held (``incomplete_tracklist``, KAMP-862) and its files carry
+the recording MBIDs themselves; the later, complete drops carry none and get
+them from the lookup. B, C and D carry a release MBID that isn't in the
+catalogue, so they are held too and keep no recording MBID.
 
 Checks (every one is reported; a check that can't run is a FAIL):
 
@@ -20,7 +22,8 @@ Checks (every one is reported; a check that can't run is a FAIL):
   track 2's artist and every track's genres (two), label and date (the
   bonus included) are kept in the files and the DB with ``user``; track 1's
   title is ``mb`` (an unedited field takes the import's); one track per
-  song, and tracks 1-4 keep their ids.
+  song, and tracks 1-4 keep their ids. It fails too if the first import has
+  no recording MBIDs, because A then no longer tests the match by them.
 - U2 B (no recording MBIDs): track 1's artist edited, B re-dropped: one
   track per song, the artist kept with ``user``.
 - U3a guard (a): C imported as a plain rip, its label edited, then dropped
@@ -126,8 +129,8 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
     "mutant-release-id": [
         (
             "kamp_daemon/replacement.py",
-            '    "mb_recording_id",\n)\n',
-            '    "mb_recording_id",\n    "mb_release_id",\n)\n',
+            '    "mb_recording_id",\n    *DETAIL_FIELDS,\n)\n',
+            '    "mb_recording_id",\n    "mb_release_id",\n    *DETAIL_FIELDS,\n)\n',
         ),
         (
             "kamp_daemon/replacement.py",
@@ -179,7 +182,12 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
 #: - no overlay: the import's values land (U1, U6b) and B's artist is lost
 #:   though the ignore rule still prevents the duplicate (U2).
 #: - no ignore: B's edited artist differs from the drop's, so " (2)" (U2).
-#:   A carries recording MBIDs from the lookup, so U1 and U6 hold.
+#:   A's library files and its re-drops carry the same recording MBIDs,
+#:   which decide before the artist is compared, so U1 and U6 hold. Until
+#:   KAMP-862 the lookup wrote them on A's first drop. That drop is
+#:   incomplete, so it is now held and nothing is written: A lost them and
+#:   failed here too. The first drop now carries them itself, and U1
+#:   checks that it does.
 #: - no siblings: the bonus track gets the import's genre, label, date (U1).
 #:   Corrected after the first controls run: U6b fails too, because it
 #:   checks all five tracks and the bonus never got the set. The written
@@ -218,8 +226,8 @@ SALE_D = "868004"
 #: A is in the stand-in catalogue: five tracks; the first drop has four.
 SPEC_A = EvidenceControl("K868A", 86, "Keep Check Alpha", "auto_fix", tracks=5)
 RELEASE_Y = _mbid(SPEC_A.release)
-#: B, C and D: release MBIDs the stand-in doesn't know (the lookup is
-#: skipped because the files carry one).
+#: B, C and D: release MBIDs the stand-in doesn't know, so the lookup by
+#: MBID finds nothing and the album is held.
 TAGGED_RELEASES = {
     "Keep Check Bravo": 868002,
     "Keep Check Charlie": 868003,
@@ -231,8 +239,17 @@ def catalogue() -> Catalogue:
     return Catalogue.of([_release_obj(SPEC_A, SPEC_A.release)])
 
 
-def write_lookup_album(dest: Path, tracks: int) -> None:
-    """Album A's first *tracks* files: untagged by MBID, titled as the release."""
+def recording_id(i: int) -> str:
+    """The recording MBID the catalogue gives track *i* of A."""
+    return _mbid(SPEC_A.release * 100 + i)
+
+
+def write_lookup_album(dest: Path, tracks: int, *, recordings: bool = False) -> None:
+    """Album A's first *tracks* files, titled as the release, no release MBID.
+
+    *recordings* gives them their recording MBIDs, as a library file written
+    from an earlier match has.
+    """
     for i in range(1, tracks + 1):
         path = dest / f"{i:02d} - {SPEC_A.title(i)}.mp3"
         write_silent_mp3(path, _LENGTHS_MS[i - 1])
@@ -247,6 +264,7 @@ def write_lookup_album(dest: Path, tracks: int) -> None:
                 track_number=i,
                 track_total=SPEC_A.tracks,
                 date="2010-06-01",
+                recording_mbid=recording_id(i) if recordings else "",
             ),
         )
 
@@ -254,7 +272,7 @@ def write_lookup_album(dest: Path, tracks: int) -> None:
 def write_tagged_album(
     dest: Path, album: str, *, tracks: int = 2, label: str = "Rip Label"
 ) -> None:
-    """A rip whose release MBID isn't in the catalogue: no lookup, and no
+    """A rip whose release MBID isn't in the catalogue: no match, and no
     recording MBIDs, so the same-song check compares names and lengths."""
     for i in range(1, tracks + 1):
         path = dest / f"{i:02d} - {album} Song {i}.mp3"
@@ -302,8 +320,12 @@ def check_u1(
     tracks: Sequence[Track],
     files: Mapping[str, Mapping[str, Any]],
     ids_before: Mapping[str, int],
+    recordings_before: Mapping[str, str],
 ) -> Outcome:
-    """A after its re-drop; *files* is {title: the scanner's read of the file}."""
+    """A after its re-drop; *files* is {title: the scanner's read of the file}.
+
+    *ids_before* and *recordings_before* are the first import's, by title.
+    """
     problems: list[str] = []
     by = _by_title(tracks)
     titles = [SPEC_A.title(i) for i in range(1, SPEC_A.tracks + 1)]
@@ -338,6 +360,9 @@ def check_u1(
     # takes the import's value and source.
     if len(ids_before) != 4:
         problems.append(f"first import had {len(ids_before)} tracks, not 4")
+    for i in range(1, 5):
+        if recordings_before.get(SPEC_A.title(i), "") != recording_id(i):
+            problems.append(f"first import: {SPEC_A.title(i)} has no recording id")
     return Outcome(U1, "FAIL" if problems else "PASS", "; ".join(problems[:6]) or "ok")
 
 
@@ -608,7 +633,7 @@ class TreeRun:
 
             # Phase 1: the first imports.
             staged = [self._stage(SPEC_A.album)]
-            write_lookup_album(staged[0], 4)
+            write_lookup_album(staged[0], 4, recordings=True)
             for album in ("Keep Check Bravo", "Keep Check Charlie", "Keep Check Delta"):
                 staged.append(self._stage(album))
                 write_tagged_album(
@@ -618,6 +643,7 @@ class TreeRun:
             self._await(daemon, staged)
             a1 = self.tracks(daemon, SPEC_A.album)
             ids_a = {str(t["title"]): int(t["id"]) for t in a1}
+            recordings_a = {str(t["title"]): t["mb_recording_id"] for t in a1}
 
             # Phase 2: the user's edits, through the real endpoints.
             for t in a1:
@@ -671,7 +697,7 @@ class TreeRun:
             self._await(daemon, staged)
             files = self._files(lib)
             a2 = self.tracks(daemon, SPEC_A.album)
-            r[U1] = check_u1(a2, files, ids_a)
+            r[U1] = check_u1(a2, files, ids_a, recordings_a)
             r[U2] = check_u2(
                 self.tracks(daemon, "Keep Check Bravo"), "Keep Check Bravo Song 1"
             )

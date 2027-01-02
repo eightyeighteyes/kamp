@@ -9,8 +9,10 @@ produce. A check that cannot run is a FAIL, never a skip.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+from kamp_core.tag_reader import read_track_tags
 from scripts.harness.examples import kamp868_same_song_user as k868
 from scripts.harness.isolation import REPO_ROOT
 
@@ -78,10 +80,13 @@ def _files(**over: Any) -> dict[str, dict[str, Any]]:
 
 
 IDS = {A.title(i): i for i in range(1, 5)}
+RECORDINGS = {A.title(i): k868.recording_id(i) for i in range(1, 5)}
 
 
 def test_u1_passes_the_kept_shape() -> None:
-    assert k868.check_u1([_track(i) for i in range(1, 6)], _files(), IDS).passed
+    assert k868.check_u1(
+        [_track(i) for i in range(1, 6)], _files(), IDS, RECORDINGS
+    ).passed
 
 
 def test_u1_fails_mains_shape_the_import_replaced_the_edits() -> None:
@@ -89,24 +94,52 @@ def test_u1_fails_mains_shape_the_import_replaced_the_edits() -> None:
         _track(i, label="Import", sources={"label": "mb", "title": "mb"})
         for i in range(1, 6)
     ]
-    assert not k868.check_u1(tracks, _files(), IDS).passed
+    assert not k868.check_u1(tracks, _files(), IDS, RECORDINGS).passed
 
 
 def test_u1_fails_a_duplicate_a_new_id_or_a_bonus_without_the_set() -> None:
     dup = [_track(i) for i in range(1, 6)] + [_track(1, tid=99)]
-    assert not k868.check_u1(dup, _files(), IDS).passed
+    assert not k868.check_u1(dup, _files(), IDS, RECORDINGS).passed
     moved = [_track(i, tid=i + 10) for i in range(1, 6)]
-    assert not k868.check_u1(moved, _files(), IDS).passed
+    assert not k868.check_u1(moved, _files(), IDS, RECORDINGS).passed
     bonus = [_track(i) for i in range(1, 5)] + [
         _track(5, label="Import", sources={"title": "mb"})
     ]
-    assert not k868.check_u1(bonus, _files(), IDS).passed
+    assert not k868.check_u1(bonus, _files(), IDS, RECORDINGS).passed
 
 
 def test_u1_fails_a_record_the_file_does_not_hold() -> None:
     # The read-back mutant's shape: the DB claims two genres, the file one.
     one = _files(**{A.title(1): {"genres": ["Edited Jazz"]}})
-    assert not k868.check_u1([_track(i) for i in range(1, 6)], one, IDS).passed
+    assert not k868.check_u1(
+        [_track(i) for i in range(1, 6)], one, IDS, RECORDINGS
+    ).passed
+
+
+def test_u1_fails_when_the_first_import_lost_its_recording_ids() -> None:
+    # KAMP-862 began holding the incomplete first drop, so A stopped getting
+    # recording ids and nothing said so until a control failed.
+    kept = [_track(i) for i in range(1, 6)]
+    for lost in ({}, {**RECORDINGS, A.title(2): ""}):
+        outcome = k868.check_u1(kept, _files(), IDS, lost)
+        assert not outcome.passed and "recording id" in outcome.detail
+
+
+def test_only_the_first_drop_of_the_lookup_album_carries_its_recording_ids(
+    tmp_path: Path,
+) -> None:
+    def ids(root: Path) -> list[str]:
+        return [read_track_tags(p).recording_mbid for p in sorted(root.iterdir())]
+
+    for name in ("first", "again"):
+        (tmp_path / name).mkdir()
+    k868.write_lookup_album(tmp_path / "first", 4, recordings=True)
+    k868.write_lookup_album(tmp_path / "again", 5)
+    assert ids(tmp_path / "first") == list(RECORDINGS.values())
+    assert ids(tmp_path / "again") == [""] * 5  # the lookup must write them
+    media = k868.catalogue().releases[k868.RELEASE_Y]["media"]
+    served = [t["recording_id"] for m in media for t in m["tracks"]]
+    assert served == [k868.recording_id(i) for i in range(1, 6)]
 
 
 def test_u2_needs_one_track_with_the_user_artist() -> None:

@@ -104,6 +104,7 @@ Read the README's Evidence section (E13-E21) and worked example 6 (`kamp862_pipe
 - **Attribute a host-only request record by batching.** `requests.<pid>` has no album, so the holds go in a batch of their own and the CAA count is taken around it, with batch A (a written album) as the positive control.
 - **Arm a cross-cutting mutant with a sentinel.** A watcher loop or a re-staling scan disturbs every later check. The harness touches `arm-loop`/`arm-rescan` just before the phase, the mutant acts only once it exists, and each fails exactly one check.
 - **`kamp test-notify` puts a real notification on the user's screen.** The harness runs the same pipeline items through `run_in_subprocess` with a recording callback in a guarded child instead.
+- **A control's setup can stop holding while every real check stays green.** KAMP-868's album A had its recording MBIDs written by the lookup. KAMP-862 holds its incomplete first drop, so it lost them, and the next controls run (KAMP-850) was the first to show it. Give the fixture the state itself, and have the check fail when that state is missing. To date such a drift, run the one mutant on the suspect commit and on its parent.
 
 ## Holding the daemon's answer, not only the request — KAMP-884
 Read the README's KAMP-884 worked example (`kamp884_recheck_modal`).

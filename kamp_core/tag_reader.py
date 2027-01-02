@@ -3,8 +3,9 @@
 The one reader behind the import-time local repair (KAMP-836) and the
 tag-compare harness (KAMP-834), so the harness measures exactly what the
 pipeline decides on. Kamp's scanner reader (``library._read_*_tags``) keeps
-its own shape: it reads "5/12" as 5, has no totals, no raw album artist and
-no compilation flag, which is what album-level reconciliation is about.
+its own shape: it reads "5/12" as 5, a missing disc as 1 and a missing total
+or flag as blank, and has no raw album artist. Album-level reconciliation needs
+to tell missing from blank. Both take the detail fields from ``detail_tags``.
 
 MP3 goes through ``mutagen.id3.ID3`` only, never ``mutagen.File``, which
 parses the audio stream and raises on test files (root CLAUDE.md). A file
@@ -16,7 +17,6 @@ it is not "untagged", and writing a tag into it would destroy the download.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -26,25 +26,24 @@ import mutagen.mp3
 import mutagen.mp4
 import mutagen.oggvorbis
 
+from . import detail_tags
 from .album_tags import TrackTags
+from .detail_tags import num_pair
 from .mp3_recording_mbid import read_recording_mbid
 
 #: The suffixes Kamp ingests and this reader understands.
 AUDIO_SUFFIXES = (".mp3", ".flac", ".ogg", ".m4a")
 
-_NUM = re.compile(r"^\s*(\d+)\s*(?:/\s*(\d+))?")
 
-
-def num_pair(value: str) -> tuple[int | None, int | None]:
-    """``"5/12"`` -> (5, 12); ``"5"`` -> (5, None); junk -> (None, None)."""
-    m = _NUM.match(value or "")
-    if not m:
-        return None, None
-    return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
-
-
-def _int(value: str) -> int | None:
-    return num_pair(value)[0]
+def _details(details: detail_tags.FileDetails) -> dict[str, Any]:
+    """The TrackTags fields ``detail_tags`` reads, for every format (KAMP-850)."""
+    return {
+        "track_total": details.track_total,
+        "disc_total": details.disc_total,
+        "compilation": details.compilation,
+        "original_date": details.texts["original_date"],
+        "release_group_mbid": details.texts["mb_release_group_id"],
+    }
 
 
 def _first_str(values: Any) -> str:
@@ -98,8 +97,6 @@ def _read_mp3(path: Path, id_tag: str) -> dict[str, Any]:
         frame = tags.get(key)
         return str(frame.text[0]) if frame is not None and frame.text else ""
 
-    track, track_total = num_pair(text("TRCK"))
-    disc, disc_total = num_pair(text("TPOS"))
     recording = read_recording_mbid(tags)
     try:
         duration: float | None = float(mutagen.mp3.MP3(str(path)).info.length)
@@ -110,20 +107,16 @@ def _read_mp3(path: Path, id_tag: str) -> dict[str, Any]:
         "album_artist": text("TPE2"),
         "artist": text("TPE1"),
         "title": text("TIT2"),
-        "track_number": track,
-        "track_total": track_total,
-        "disc_number": disc,
-        "disc_total": disc_total,
+        "track_number": num_pair(text("TRCK"))[0],
+        "disc_number": num_pair(text("TPOS"))[0],
         "date": text("TDRC"),
-        "original_date": text("TDOR") or text("TXXX:originaldate"),
         "release_mbid": text("TXXX:MusicBrainz Album Id")
         or text("TXXX:MusicBrainz Release Id"),
-        "release_group_mbid": text("TXXX:MusicBrainz Release Group Id"),
         "recording_mbid": recording,
         "duration": duration or None,
-        "compilation": (text("TCMP") == "1") if text("TCMP") else None,
         "sale_item_id": text("TXXX:KAMP_SALE_ITEM_ID"),
         "harness_id": text(f"TXXX:{id_tag}") if id_tag else "",
+        **_details(detail_tags.read_id3(tags)),
     }
 
 
@@ -142,28 +135,21 @@ def _read_vorbis(path: Path, id_tag: str) -> dict[str, Any]:
                 return value
         return ""
 
-    track, track_total = num_pair(get("tracknumber"))
-    disc, disc_total = num_pair(get("discnumber"))
     length = getattr(audio.info, "length", 0) or None
-    comp = get("compilation")
     return {
         "album": get("album"),
         "album_artist": get("albumartist", "album artist"),
         "artist": get("artist"),
         "title": get("title"),
-        "track_number": track,
-        "track_total": track_total or _int(get("tracktotal", "totaltracks")),
-        "disc_number": disc,
-        "disc_total": disc_total or _int(get("disctotal", "totaldiscs")),
+        "track_number": num_pair(get("tracknumber"))[0],
+        "disc_number": num_pair(get("discnumber"))[0],
         "date": get("date"),
-        "original_date": get("originaldate", "originalyear"),
         "release_mbid": get("musicbrainz_albumid"),
-        "release_group_mbid": get("musicbrainz_releasegroupid"),
         "recording_mbid": get("musicbrainz_trackid", "musicbrainz_recordingid"),
         "duration": float(length) if length else None,
-        "compilation": (comp == "1") if comp else None,
         "sale_item_id": get("kamp_sale_item_id"),
         "harness_id": get(id_tag) if id_tag else "",
+        **_details(detail_tags.read_vorbis(tags)),
     }
 
 
@@ -187,16 +173,12 @@ def _read_m4a(path: Path, id_tag: str) -> dict[str, Any]:
         "artist": text("\xa9ART"),
         "title": text("\xa9nam"),
         "track_number": trkn[0][0] or None,
-        "track_total": trkn[0][1] or None,
         "disc_number": disk[0][0] or None,
-        "disc_total": disk[0][1] or None,
         "date": text("\xa9day"),
-        "original_date": free("ORIGINALDATE"),
         "release_mbid": free("MusicBrainz Album Id"),
-        "release_group_mbid": free("MusicBrainz Release Group Id"),
         "recording_mbid": free("MusicBrainz Track Id"),
         "duration": float(length) if length else None,
-        "compilation": bool(tags.get("cpil")) if "cpil" in tags else None,
         "sale_item_id": free("KAMP_SALE_ITEM_ID"),
         "harness_id": free(id_tag) if id_tag else "",
+        **_details(detail_tags.read_mp4(tags)),
     }

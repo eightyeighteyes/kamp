@@ -6,6 +6,8 @@ import pytest
 
 from kamp_core.album_normalizer import PATCH_FIELDS
 from kamp_core.tag_provenance import (
+    CORE_TAG_FIELDS,
+    DETAIL_FIELDS,
     RECHECK_FIELDS,
     TAG_FIELDS,
     TAG_SOURCES,
@@ -34,6 +36,7 @@ class TestRecheckWritten:
         }
         assert recheck_written(result) == {
             ("01.mp3", "release_date"),
+            ("01.mp3", "track_total"),
             ("02.mp3", "album"),
         }
 
@@ -109,7 +112,8 @@ class TestParseSource:
 
 class TestFieldMapping:
     def test_tag_fields_cover_the_ticket_set(self) -> None:
-        assert set(TAG_FIELDS) == {
+        assert TAG_FIELDS == CORE_TAG_FIELDS + DETAIL_FIELDS
+        assert set(CORE_TAG_FIELDS) == {
             "title",
             "artist",
             "album_artist",
@@ -131,9 +135,9 @@ class TestFieldMapping:
             ("date", "release_date"),
             ("track_number", "track_number"),
             ("disc_number", "disc_number"),
-            ("track_total", None),
-            ("disc_total", None),
-            ("compilation", None),
+            ("track_total", "track_total"),
+            ("disc_total", "disc_total"),
+            ("compilation", "compilation"),
             ("not_a_field", None),
         ],
     )
@@ -221,5 +225,6 @@ class TestRecheckPlanFields:
         }
         assert recheck_plan_fields(data) == [
             ("01.mp3", "album"),
+            ("01.mp3", "track_total"),
             ("01.mp3", "release_date"),
         ]

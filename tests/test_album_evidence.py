@@ -22,7 +22,11 @@ from kamp_core.album_normalizer import BANDCAMP_PROVENANCE, PATCH_FIELDS, apply_
 from kamp_core.album_tags import COMPARED_FIELDS, TrackTags
 from kamp_core.recheck import REASONS as RECHECK_REASONS
 from kamp_core.release_scoring import ObservedTrack, ReleaseRanking, rank_releases
-from kamp_core.tag_provenance import TAG_FIELDS, from_patch_field
+from kamp_core.tag_provenance import (
+    CORE_TAG_FIELDS,
+    TAG_FIELDS,
+    from_patch_field,
+)
 from kamp_daemon.tagger import _RELEASE_INCLUDES
 from scripts.harness.isolation import REPO_ROOT
 from scripts.harness.tagcompare.standin import Catalogue
@@ -230,7 +234,7 @@ def test_every_known_field_has_a_class() -> None:
     classified = ae.LOCAL_REPAIRABLE | ae.MB_OVERWRITE | ae.NEVER_TOUCHED
     assert set(COMPARED_FIELDS) <= classified
     assert set(PATCH_FIELDS) <= classified
-    for name in TAG_FIELDS:
+    for name in CORE_TAG_FIELDS:
         assert ae.EVIDENCE_FIELD[name] in classified, name
     assert "genre" in ae.NEVER_TOUCHED and "label" in ae.MB_OVERWRITE
     for name, classes in ae.FIELD_CLASSES.items():
@@ -240,7 +244,9 @@ def test_every_known_field_has_a_class() -> None:
 
 def test_provenance_names_map_both_ways() -> None:
     # 840 stores release_date and mb_*_id; the classes say date and *_mbid.
-    assert set(ae.EVIDENCE_FIELD) == set(TAG_FIELDS)
+    # The detail fields no decision writes (composer, sort names ...) have no
+    # evidence name.
+    assert set(CORE_TAG_FIELDS) <= set(ae.EVIDENCE_FIELD) <= set(TAG_FIELDS)
     assert {v: k for k, v in ae.EVIDENCE_FIELD.items()} == ae.PROVENANCE_FIELD
     assert ae.PROVENANCE_FIELD["date"] == "release_date"
     assert ae.PROVENANCE_FIELD["release_mbid"] == "mb_release_id"
@@ -249,17 +255,31 @@ def test_provenance_names_map_both_ways() -> None:
         assert ae.PROVENANCE_FIELD.get(name) == from_patch_field(name), name
 
 
-def test_fields_without_provenance_can_never_be_protected() -> None:
-    assert ae.UNPROTECTABLE == frozenset(
-        {
-            "track_total",
-            "disc_total",
-            "compilation",
-            "original_date",
-            "release_group_mbid",
-        }
-    )
-    assert not ae.UNPROTECTABLE & set(ae.PROVENANCE_FIELD)
+def test_every_field_musicbrainz_may_write_can_be_protected() -> None:
+    """KAMP-850: these five had no column, so a user's value could not hold."""
+    assert ae.UNPROTECTABLE == frozenset()
+
+
+@pytest.mark.parametrize(
+    "name,column",
+    [
+        ("track_total", "track_total"),
+        ("disc_total", "disc_total"),
+        ("compilation", "compilation"),
+        ("original_date", "original_date"),
+        ("release_group_mbid", "mb_release_group_id"),
+    ],
+)
+def test_a_users_detail_value_is_kept_from_musicbrainz(name: str, column: str) -> None:
+    album = _album()
+    rel = album[0].rel_path
+    free = ae.decide(_evidence(album, _raw(1)))
+    kept = ae.decide(_evidence(album, _raw(1), provenance={rel: {column: "user"}}))
+    other = album[1].rel_path
+
+    assert (rel, name) in free.mb_values
+    assert (rel, name) not in kept.mb_values
+    assert (other, name) in kept.mb_values  # only the track the user edited
 
 
 # ------------------------------------------------------------ the release's values

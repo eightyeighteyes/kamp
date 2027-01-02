@@ -24,7 +24,7 @@ from kamp_core.library import (
     read_indexable_track,
     write_title_to_file,
 )
-from kamp_core.tag_provenance import TAG_FIELDS
+from kamp_core.tag_provenance import CORE_TAG_FIELDS
 from kamp_core.tag_writer import write_track_fields
 
 MakeAudio = Callable[[Path], Path]
@@ -81,7 +81,7 @@ def test_the_first_scan_marks_every_field_import(
     ).fetchall()
     # Dense: a real row for every field, not just the "missing = import" read.
     assert sorted((r[0], r[1]) for r in rows) == sorted(
-        (f, "import") for f in TAG_FIELDS
+        (f, "import") for f in CORE_TAG_FIELDS
     )
 
 

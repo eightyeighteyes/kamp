@@ -185,7 +185,7 @@ class TestSchema:
     ) -> None:
         index = LibraryIndex(tmp_path / "library.db")
         try:
-            assert version(index) == _SCHEMA_VERSION == 69
+            assert version(index) == _SCHEMA_VERSION
             assert CURATION_TABLES <= tables(index)
             indexes = {
                 r[0]

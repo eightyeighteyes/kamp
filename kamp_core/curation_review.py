@@ -37,7 +37,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .tag_provenance import TAG_FIELDS
+from .tag_provenance import CORE_TAG_FIELDS
 
 # ---------------------------------------------------------------- statuses
 
@@ -78,14 +78,16 @@ def parse_status(raw: str | None) -> str:
 # ---------------------------------------------------------------- fields
 
 #: The ``tracks`` columns whose values make up a track's tag state: 840's
-#: provenance fields minus ``genre``, which no fix touches (KAMP-839
+#: core fields minus ``genre``, which no fix touches (KAMP-839
 #: NEVER_TOUCHED) and the genre vocabulary rewrites without provenance.
-REVIEW_HASH_FIELDS: tuple[str, ...] = tuple(f for f in TAG_FIELDS if f != "genre")
+#: KAMP-850's detail fields stay out: hashes already stored in a library cover
+#: exactly these, and one more field would mark every open review stale.
+REVIEW_HASH_FIELDS: tuple[str, ...] = tuple(f for f in CORE_TAG_FIELDS if f != "genre")
 
-#: The fields a recorded change may name, so undo can restore them. Totals,
-#: the compilation flag, the original date and the release-group MBID are
-#: not ``tracks`` columns, so nothing could compare them (KAMP-842/857 may
-#: extend this).
+#: The fields a recorded change may name, so undo can restore them. Undo
+#: compares through the hash fields, so the detail fields (totals, the
+#: compilation flag, the original date, the release-group MBID and the rest)
+#: can't be undone, though they are ``tracks`` columns since KAMP-850.
 UNDOABLE_FIELDS: tuple[str, ...] = REVIEW_HASH_FIELDS
 
 

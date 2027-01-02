@@ -11,9 +11,11 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from . import detail_tags
 from .album_tags import TrackTags
 
 # Why a row was not written. The API's ``reason`` values: add, never rename.
@@ -24,6 +26,7 @@ STALE_FILE = "stale_file"
 INVALID_VALUE = "invalid_value"
 UNKNOWN_FIELD = "unknown_field"
 NUMBER_EXCEEDS_TOTAL = "number_exceeds_total"
+TOTAL_NEEDS_NUMBER = "total_needs_number"
 WRITE_REFUSED = "write_refused"
 WRITE_FAILED = "write_failed"
 TARGET_EXISTS = "target_exists"
@@ -34,6 +37,7 @@ ALBUM_INCOMPLETE = "album_incomplete"
 MAX_NUMBER = 65535
 
 _DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", re.ASCII)
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,31 @@ def _number(value: object) -> int:
     return value
 
 
+def _flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _Invalid("must be true or false")
+    return value
+
+
+def _mbid(value: object) -> str:
+    text = _text(value)
+    if text and not _UUID.fullmatch(text):
+        raise _Invalid("must be a MusicBrainz ID (a UUID) or empty")
+    return text
+
+
+def _mbids(value: object) -> str:
+    ids = [_mbid(part) for part in _text(value).split(";")]
+    return detail_tags.SEPARATOR.join(i for i in ids if i)
+
+
+def _detail(name: str, value: object) -> str:
+    """Free text, in the form the file reads back, or the edit would look lost."""
+    _text(value)
+    # The untrimmed value: a trailing "; " is an empty last entry, not text.
+    return detail_tags.as_written(name, str(value))
+
+
 _RULES: dict[str, Callable[[object], Any]] = {
     "title": _name,
     "artist": _text,
@@ -123,6 +152,39 @@ _RULES: dict[str, Callable[[object], Any]] = {
     "genres": _genres,
     "track_number": _number,
     "disc_number": _number,
+    "mb_release_id": _mbid,
+    "mb_recording_id": _mbid,
+    # KAMP-850. A total can be changed but not removed: no writer takes the
+    # "/12" off a number.
+    "track_total": _number,
+    "disc_total": _number,
+    "compilation": _flag,
+    "original_date": _date,
+    "mb_release_group_id": _mbid,
+    "mb_artist_ids": _mbids,
+    **{
+        # An ISRC is free text on purpose: files carry odd ones, and refusing
+        # one would block the rest of its row.
+        name: partial(_detail, name)
+        for name in (
+            "composer",
+            "sort_artist",
+            "sort_album_artist",
+            "sort_album",
+            "sort_title",
+            "isrc",
+            "catalog_number",
+        )
+    },
+}
+
+#: The names a message can't make from the field's own.
+_LABELS = {
+    "mb_release_id": "MusicBrainz release ID",
+    "mb_recording_id": "MusicBrainz recording ID",
+    "mb_release_group_id": "MusicBrainz release group ID",
+    "mb_artist_ids": "MusicBrainz artist ID",
+    "isrc": "ISRC",
 }
 
 #: Every field a batch may write.
@@ -147,22 +209,52 @@ def check_fields(raw: Mapping[str, object]) -> tuple[dict[str, Any], Problem | N
         try:
             out[name] = rule(value)
         except _Invalid as exc:
-            label = name.replace("_", " ").capitalize()
+            label = _LABELS.get(name) or name.replace("_", " ").capitalize()
             return {}, Problem(INVALID_VALUE, f"{label} {exc}", name)
     return out, None
 
 
-def check_totals(fields: Mapping[str, Any], tags: TrackTags) -> Problem | None:
-    """A number past the total its own file states ("13/12"), if any."""
-    for name, total, what in (
-        ("track_number", tags.track_total, "tracks"),
-        ("disc_number", tags.disc_total, "discs"),
-    ):
-        number = fields.get(name)
-        if number is not None and total and number > total:
+#: (number, total, what it counts), as they pair up in a tag.
+_PAIRS = (
+    ("track_number", "track_total", "tracks"),
+    ("disc_number", "disc_total", "discs"),
+)
+
+
+def check_totals(
+    fields: Mapping[str, Any],
+    tags: TrackTags,
+    queued: Mapping[str, Any] | None = None,
+) -> Problem | None:
+    """Why *fields* would leave the file a bad number or total, if they would.
+
+    The pair is judged as it will be: what is asked for, then what is *queued*
+    for the file (a playing track's last edit, KAMP-850), then what *tags* hold.
+    A pair the edit doesn't touch is not its problem. A total alone is refused,
+    because every format stores it as part of a number.
+    """
+
+    def after(name: str) -> int | None:
+        for known in (fields, queued or {}):
+            if known.get(name) is not None:
+                return int(known[name])
+        value: int | None = getattr(tags, name)
+        return value
+
+    for number_name, total_name, what in _PAIRS:
+        if number_name not in fields and total_name not in fields:
+            continue
+        number, total = after(number_name), after(total_name)
+        if total_name in fields and not number:
+            return Problem(
+                TOTAL_NEEDS_NUMBER,
+                f"A total needs a number beside it: set the {what[:-1]} number too",
+                total_name,
+            )
+        if number and total and number > total:
             return Problem(
                 NUMBER_EXCEEDS_TOTAL,
                 f"{number} is past the file's {total} {what}",
-                name,
+                number_name if number_name in fields else total_name,
             )
     return None

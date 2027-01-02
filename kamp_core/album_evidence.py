@@ -212,14 +212,20 @@ PROVENANCE_FIELD: Mapping[str, str] = {
     "recording_mbid": "mb_recording_id",
     "track_number": "track_number",
     "disc_number": "disc_number",
+    "track_total": "track_total",
+    "disc_total": "disc_total",
+    "compilation": "compilation",
+    "original_date": "original_date",
+    "release_group_mbid": "mb_release_group_id",
 }
 
 #: The inverse: provenance field -> evidence field.
 EVIDENCE_FIELD: Mapping[str, str] = {v: k for k, v in PROVENANCE_FIELD.items()}
 
-#: Fields that have no provenance (they are not ``tracks`` columns), so a
-#: user edit to one can never be told from any other value: MusicBrainz and
-#: the normaliser may always write them.
+#: Fields that have no provenance, so a user edit to one could never be told
+#: from any other value and MusicBrainz would overwrite it. None since KAMP-850
+#: gave the totals, the compilation flag, the original date and the
+#: release-group MBID a column: a new writable field must get one too.
 UNPROTECTABLE: frozenset[str] = (LOCAL_REPAIRABLE | MB_OVERWRITE) - set(
     PROVENANCE_FIELD
 )

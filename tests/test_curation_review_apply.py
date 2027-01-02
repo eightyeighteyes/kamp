@@ -491,7 +491,7 @@ class TestV69Migration:
         make_v68(db)
         index = LibraryIndex(db)
         try:
-            assert version(index) == _SCHEMA_VERSION == 69
+            assert version(index) == _SCHEMA_VERSION
             assert index.list_reviews() == []
             assert len(backups(tmp_path)) == 1
         finally:
@@ -514,7 +514,7 @@ class TestV69Migration:
                 index.close()
         index = LibraryIndex(db)
         try:
-            assert version(index) == 69
+            assert version(index) == _SCHEMA_VERSION
             assert index.review_counts()[cr.OPEN] == 0
         finally:
             index.close()
@@ -527,7 +527,7 @@ class TestV69Migration:
         try:
             assert version(index) == 68
             assert index.review_counts()[cr.OPEN] == 0
-            assert version(index) == 69
+            assert version(index) == _SCHEMA_VERSION
         finally:
             index.close()
 

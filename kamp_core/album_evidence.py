@@ -486,8 +486,17 @@ MatchTier = Literal["ranked", "none"]
 
 #: ``ReleaseChoice.source``: which lookup path chose (KAMP-861); ``""``
 #: when the caller didn't say.
-MatchSource = Literal["", "recordings", "album_search", "mbid"]
-MATCH_SOURCES: tuple[MatchSource, ...] = ("", "recordings", "album_search", "mbid")
+#: ``album`` (KAMP-894) is one album search settled by every title and
+#: length, so it decides like ``recordings``; ``album_search`` is the name
+#: alone, when no track was found.
+MatchSource = Literal["", "recordings", "album", "album_search", "mbid"]
+MATCH_SOURCES: tuple[MatchSource, ...] = (
+    "",
+    "recordings",
+    "album",
+    "album_search",
+    "mbid",
+)
 
 #: How the lookup ended when it found nothing: ``none`` (it ran, or there
 #: was none), ``failed`` (MusicBrainz could not be reached), ``refused``

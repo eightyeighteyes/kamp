@@ -133,10 +133,15 @@ def catalogue() -> Catalogue:
 
 
 def write_album(spec: EvidenceControl, dest: Path) -> None:
-    """Untagged by MBID, titled as the release: tier 1 finds it."""
+    """Untagged by MBID, titled as the release: tier 1 finds it.
+
+    Track 1 is 4 s long: the release is still a full match, but not one the
+    album search alone settles (KAMP-894). Every check here needs imports
+    that take a request per track; settled ones are over in two.
+    """
     for i in range(1, spec.tracks + 1):
         path = dest / f"{i:02d} - {spec.title(i)}.mp3"
-        write_silent_mp3(path, _LENGTHS_MS[i - 1])
+        write_silent_mp3(path, _LENGTHS_MS[i - 1] + (4000 if i == 1 else 0))
         write_mp3_tags(
             path,
             TrackTags(

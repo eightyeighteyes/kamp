@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 #: takes seconds. A child still running after this is stuck (a hung network
 #: share), and is killed so the API request returns.
 TIMEOUT_SECONDS = 120.0
-#: A preview that asks MusicBrainz waits for it. An album search is about 17
+#: A preview that asks MusicBrainz waits for it. An album search is up to about 17
 #: requests at 1/s (KAMP-856), and a CLI preview is BATCH, queued behind
 #: imports. The broker bounds each call once it starts, not the time queued
 #: (KAMP-893), so a preview behind a large import can reach this timeout

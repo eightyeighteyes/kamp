@@ -720,13 +720,14 @@ def test_the_table_covers_every_outcome_and_reason() -> None:
 
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_only_an_album_search_source_changes_a_ranked_decision(name: str) -> None:
-    # KAMP-862: "recordings" and "mbid" decide exactly as an unnamed source;
+    # KAMP-862: "recordings" and "mbid" (and KAMP-894's "album") decide
+    # exactly as an unnamed source;
     # "album_search" adds its flag and nothing else.
     evidence, _, _ = CASES[name]
     if evidence.match.tier != "ranked":
         return
     plain = ae.decide(replace(evidence, match=replace(evidence.match, source="")))
-    for source in ("recordings", "mbid"):
+    for source in ("recordings", "album", "mbid"):
         varied = replace(evidence, match=replace(evidence.match, source=source))
         assert ae.decide(varied) == plain, source
     searched = ae.decide(

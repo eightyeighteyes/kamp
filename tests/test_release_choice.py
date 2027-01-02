@@ -96,6 +96,9 @@ class FakeMusicBrainz:
         self.catalogue = Catalogue.of(releases, ghosts)
         self.calls: list[tuple[str, str]] = []
         self.search_override: Callable[[str], dict[str, Any]] | None = None
+        #: KAMP-894: the album-first search finds nothing unless a test says
+        #: otherwise, so the tests of the per-track path still reach it.
+        self.album_first: Callable[[str], list[dict[str, Any]]] = lambda _a: []
         #: A merged MBID answers as its target, as MusicBrainz redirects.
         self.aliases: dict[str, str] = {}
         #: Ids answered as _mb_call answers a 400 (LookupRefusedError, no
@@ -113,6 +116,9 @@ class FakeMusicBrainz:
         if fn is musicbrainzngs.search_releases:
             # Tier 2 (KAMP-861): the stand-in's exact-title release search.
             album, artist = str(kwargs["release"]), str(kwargs["artist"])
+            if kwargs["limit"] == tagger._ALBUM_FIRST_LIMIT:
+                self.calls.append(("album_first", album))
+                return {"release-list": self.album_first(album)}
             self.calls.append(("search_releases", album))
             query = f"release:({album.lower()}) artist:({artist.lower()})"
             return mbxml.parse_message(self.catalogue.search_releases_xml(query))

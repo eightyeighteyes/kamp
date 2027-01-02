@@ -2,7 +2,7 @@
 
 Apply writes exactly what the preview showed, from the preview's own
 lookup, so it never asks MusicBrainz a second time (an album search is
-about 17 requests at 1/s, and a second search could choose another
+up to about 17 requests at 1/s, and a second search could choose another
 release). The client names an entry by the preview's opaque token and
 never sends the lookup back (KAMP-554: a client can only name what the
 server holds). A miss is ``preview_expired``, never a silent re-plan.

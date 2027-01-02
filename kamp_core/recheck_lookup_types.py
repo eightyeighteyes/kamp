@@ -2,8 +2,8 @@
 
 Pure and picklable: the preview child builds a :class:`RecheckLookup`, the
 server keeps it in its preview cache, and the apply child re-plans from it,
-so applying a preview never asks MusicBrainz again (an album search is about
-17 requests at 1/s, KAMP-856, and a second search could pick another
+so applying a preview never asks MusicBrainz again (an album search is up to
+about 17 requests at 1/s, KAMP-856, and a second search could pick another
 release than the one the user was shown).
 
 Holds the release's parsed values, never the musicbrainzngs dict, so a

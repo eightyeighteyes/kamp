@@ -20,8 +20,9 @@ repair: no lookup, no outcome, no review rows, and fast.
   library scan at the end.
 
 ``--all`` without ``--apply`` still looks every album up (the CLI is
-explicit about it), so it prints an estimate first: about 17 requests per
-searched album at 1 request/s (KAMP-856). The old "preview everything, then
+explicit about it), so it prints an estimate first: up to about 17 requests
+per searched album at 1 request/s (KAMP-856), two to six for a well-tagged
+one (KAMP-894). The old "preview everything, then
 apply" step is gone with the lookup: ``--apply`` applies each album right
 after its own preview. ``--local-only`` keeps both the speed and that step.
 
@@ -64,7 +65,9 @@ DEFAULT_DAEMON_URL = "http://127.0.0.1:47483"
 PREVIEW_PATH = "/api/v1/albums/recheck/preview"
 APPLY_PATH = "/api/v1/albums/recheck/apply"
 JOURNAL_DIR = "recheck-journal"
-#: KAMP-856's measure: about 17 requests per searched album, at 1/s.
+#: KAMP-856's measure: about 17 requests per searched album, at 1/s. An
+#: upper estimate since KAMP-894, which settles well-tagged albums in two
+#: to six; how many of a library's are can't be known before looking.
 SECONDS_PER_ALBUM = 17.0
 #: A CLI preview is a BATCH lookup in the daemon: past the worker's own
 #: child timeout (recheck_worker.PLAN_TIMEOUT_SECONDS) plus a margin.
@@ -120,7 +123,7 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Re-check every album in the library. Each album is looked up on"
-            " MusicBrainz (about 17 s an album), even without --apply."
+            " MusicBrainz (up to about 17 s an album), even without --apply."
         ),
     )
     parser.add_argument(

@@ -15,6 +15,7 @@ from typing import Any, Iterator
 import pytest
 
 from kamp_core.album_tags import TrackTags
+from kamp_daemon import tagger
 from scripts.harness.tagcompare import requests_report as rr
 from scripts.harness.tagcompare.guard import ProductionPaths
 from scripts.harness.tagcompare.mbcache import CacheRequest, MusicBrainzCache
@@ -29,6 +30,7 @@ UA = "kamp-tagcompare-test/0 ( harness-test )"
 
 SEARCH = "/ws/2/recording/?query=recording%3A%28x%29&limit=3"
 RELEASE_SEARCH = "/ws/2/release/?query=release%3A%28y%29&limit=5"
+ALBUM_FIRST = "/ws/2/release/?limit=100&query=release%3A%28y%29"
 
 
 def _lookup(n: int) -> str:
@@ -38,6 +40,8 @@ def _lookup(n: int) -> str:
 def test_every_request_kind_is_classified() -> None:
     assert rr.classify(SEARCH) == "recording_search"
     assert rr.classify(RELEASE_SEARCH) == "release_search"
+    assert rr.classify(ALBUM_FIRST) == "album_first_search"
+    assert rr.ALBUM_FIRST_LIMIT == tagger._ALBUM_FIRST_LIMIT
     assert rr.classify(_lookup(1)) == "release_lookup"
     assert rr.classify("/ws/2/recording/abc?inc=releases") == "recording_lookup"
     assert rr.classify("/ws/2/artist/abc") == "other"
@@ -213,6 +217,80 @@ def test_a_changed_recording_search_fails() -> None:
     other = "/ws/2/recording/?query=recording%3A%28z%29&limit=3"
     problems = _compare(TIER1, [(other, 200), *TIER1[1:]])
     assert any("recording searches changed" in p for p in problems)
+
+
+# ------------------------------------------ KAMP-894: the album asked first
+
+
+def _short(*ns: int, status: int = 200) -> list[tuple[str, int]]:
+    return [(ALBUM_FIRST, 200), *((_lookup(n), status) for n in ns)]
+
+
+def test_an_album_settled_by_its_first_search_is_its_own_tier() -> None:
+    settled = _album(*_short(1, 2, 7))
+    assert settled.tier == rr.TIER_ALBUM
+    assert settled.lookups(0) == [_lookup(1), _lookup(2), _lookup(7)]
+    # Another release than the baseline's is allowed: what was chosen is for
+    # the tag comparison to judge, not the request count.
+    assert _compare(TIER1, _short(1, 2, 7)) == []
+    assert _compare(TIER2, _short(4)) == []
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        _short(1, 1),
+        _short(1, 2, 3, 4, 5, 6),
+        [(ALBUM_FIRST, 200)] * 2 + _short(1),
+        [(ALBUM_FIRST, 400)],
+    ],
+    ids=["twice", "six", "searches", "miss"],
+)
+def test_a_settled_album_that_asks_too_much_or_missed_fails(
+    new: list[tuple[str, int]],
+) -> None:
+    assert any("settled by" in p for p in _compare(TIER1, new))
+
+
+def test_an_all_tagged_album_must_not_be_searched_for() -> None:
+    assert _compare([(_lookup(1), 200)], _short(1))
+    assert rr.compare_with_baseline({}, {"x": _album(*_short(1))})
+
+
+def test_a_fallback_is_the_baseline_plus_the_search_and_its_shortlist() -> None:
+    # 2 came with the shortlist, so tier 1 looks up only 1 and 3.
+    new = [*_short(2, 8), TIER1[0], (_lookup(1), 200), (_lookup(3), 200)]
+    assert _album(*new).tier == 1
+    assert _compare(TIER1, new) == []
+    # The search alone, when no hit fits.
+    assert _compare(TIER1, [*_short(), *TIER1]) == []
+    # Both trees ask for the album first.
+    assert _compare(new, new) == []
+
+
+def test_a_fallback_that_repeats_or_drops_a_lookup_fails() -> None:
+    again = [*_short(2, 8), *TIER1]
+    assert any("tier-1 release lookups changed" in p for p in _compare(TIER1, again))
+    dropped = [*_short(2, 8), TIER1[0], (_lookup(1), 200)]
+    assert any("tier-1 release lookups changed" in p for p in _compare(TIER1, dropped))
+
+
+def test_a_fallback_must_ask_about_the_same_tracks() -> None:
+    other = "/ws/2/recording/?query=recording%3A%28z%29&limit=3"
+    problems = _compare(TIER1, [*_short(), (other, 200), *TIER1[1:]])
+    assert any("recording searches changed" in p for p in problems)
+
+
+def test_a_fallback_may_not_search_or_look_up_without_limit() -> None:
+    assert _compare(TIER1, [*_short(10, 11, 12, 13, 14, 15), *TIER1])
+    assert _compare(TIER1, [(ALBUM_FIRST, 200)] * 2 + [*_short(), *TIER1])
+
+
+def test_a_last_resort_lookup_the_shortlist_already_made_is_not_repeated() -> None:
+    base = [(SEARCH, 200), (RELEASE_SEARCH, 200), (_lookup(4), 200)]
+    reused = [*_short(4), (SEARCH, 200), (RELEASE_SEARCH, 200)]
+    assert _compare(base, reused) == []
+    assert _compare(base, [*reused, (_lookup(4), 200)])
 
 
 # ------------------------------------------ KAMP-866: an inc-only difference

@@ -29,6 +29,7 @@ import {
   settleSave,
   stage,
   startSave,
+  totalsWarning,
   undo,
   valueAt
 } from './advancedEdit.ts'
@@ -703,4 +704,51 @@ test('outside the cells, Escape exits, and a button keeps the keys that press or
     assert.equal(gridKeyAction(key(k), false), null, k)
   }
   assert.equal(gridKeyAction(key('q'), true), null)
+})
+
+// ---------------------------------------------------------------- warnings
+
+test('a number past its total is warned of, edited or already in the file', () => {
+  const d = openDraft([
+    track(1, { disc_total: 1 }),
+    track(9, { track_total: 5, disc_number: 2, disc_total: 1 })
+  ])
+  assert.deepEqual(totalsWarning(d)[9], {
+    track_total: 'Track number 9 is past the total of 5.',
+    disc_total: 'Disc number 2 is past the total of 1.'
+  })
+  assert.equal(totalsWarning(d)[1], undefined)
+  assert.equal(
+    totalsWarning(set1(d, 9, 'track_total', '12'))[9]?.track_total,
+    undefined,
+    'a staged total counts'
+  )
+})
+
+test('track totals that differ within a disc are warned of, blank beside a value too', () => {
+  const two = (a: number | null, b: number | null, disc = 1): Draft =>
+    openDraft([track(1, { track_total: a }), track(2, { track_total: b, disc_number: disc })])
+  const differ = { track_total: 'Track totals differ on disc 1.' }
+  assert.deepEqual(totalsWarning(two(10, 12))[1], differ)
+  assert.deepEqual(totalsWarning(two(10, null))[2], differ)
+  assert.deepEqual(totalsWarning(two(10, 10)), {})
+  assert.deepEqual(totalsWarning(two(null, null)), {})
+  // Each disc has its own.
+  assert.deepEqual(totalsWarning(two(10, 12, 2)), {})
+})
+
+test('disc totals are compared across the album', () => {
+  const d = openDraft([track(1, { disc_total: 2 }), track(2, { disc_number: 2 })])
+  const differ = { disc_total: 'Disc totals differ across the album.' }
+  assert.deepEqual(totalsWarning(d), { 1: differ, 2: differ })
+})
+
+test('a row with no file is neither warned nor counted', () => {
+  const d = openDraft([track(1, { track_total: 5, disc_total: 1 }), streamed(2)])
+  assert.deepEqual(totalsWarning(d), {})
+})
+
+test('a warning never blocks Save', () => {
+  const d = set1(openDraft([track(1, { track_total: 5 }), track(2)]), 1, 'title', 'New')
+  assert.equal(saveBlock(d), null)
 })

@@ -510,6 +510,49 @@ export function saveBlock(draft: Draft): string | null {
   return bad ? 'Fix the marked cells first.' : null
 }
 
+// ---------------------------------------------------------------- warnings
+
+export type TotalsWarning = Partial<Record<TotalField, string>>
+
+/**
+ * What looks wrong about the totals as they would be, by row: a number past its
+ * total, or totals that disagree (track totals within a disc, disc totals
+ * across the album). It never blocks Save: a file may already be like this.
+ */
+export function totalsWarning(draft: Draft): Record<number, TotalsWarning> {
+  const rows = editable(draft)
+  const out: Record<number, TotalsWarning> = {}
+  const warn = (id: number, total: TotalField, text: string): void => {
+    const held = out[id]?.[total]
+    out[id] = { ...out[id], [total]: held ? `${held} ${text}` : text }
+  }
+  for (const pair of PAIRS) {
+    for (const row of rows) {
+      const number = valueAt(draft, row, pair.number)
+      const total = valueAt(draft, row, pair.total)
+      if (isWhole(number) && isWhole(total) && Number(number) > Number(total)) {
+        const name = FIELD[pair.number].name
+        warn(row.id, pair.total, `${name} number ${number} is past the total of ${total}.`)
+      }
+    }
+    const groups = new Map<string, GridRow[]>()
+    for (const row of rows) {
+      const disc = pair.what === 'track' ? valueAt(draft, row, 'disc_number') : ''
+      groups.set(disc, [...(groups.get(disc) ?? []), row])
+    }
+    for (const [disc, group] of groups) {
+      // A blank beside a value is a difference too.
+      if (new Set(group.map((r) => valueAt(draft, r, pair.total))).size < 2) continue
+      const text =
+        pair.what === 'disc'
+          ? 'Disc totals differ across the album.'
+          : `Track totals differ on disc ${disc || '–'}.`
+      for (const row of group) warn(row.id, pair.total, text)
+    }
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- save
 
 /** A staged value as the batch takes it. */

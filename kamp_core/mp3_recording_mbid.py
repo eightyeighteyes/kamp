@@ -43,8 +43,12 @@ def read_recording_mbid(tags: id3.ID3) -> str:
 
 
 def set_recording_mbid(tags: id3.ID3, mbid: str) -> None:
-    """Store *mbid* as Picard's UFID and remove the legacy frames."""
+    """Store *mbid* as Picard's UFID and remove the legacy frames.
+
+    "" removes the id from all of them.
+    """
     for key in _LEGACY_KEYS:
         tags.delall(key)
     tags.delall(_UFID_KEY)
-    tags.add(id3.UFID(owner=UFID_OWNER, data=mbid.encode("utf-8")))
+    if mbid:
+        tags.add(id3.UFID(owner=UFID_OWNER, data=mbid.encode("utf-8")))

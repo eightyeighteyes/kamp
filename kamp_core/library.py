@@ -75,7 +75,7 @@ from .album_normalizer import PatchValue
 from .mp3_recording_mbid import read_recording_mbid, set_recording_mbid
 from .tag_writer import load_id3_for_write as _load_id3_for_write
 from .tag_writer import require_existing_file as _require_existing_file
-from .tag_writer import write_track_fields
+from .tag_writer import write_detail_fields, write_track_fields
 
 logger = logging.getLogger(__name__)
 
@@ -1735,6 +1735,9 @@ _EDIT_COLUMNS = frozenset(
         "genres",
         "track_number",
         "disc_number",
+        "mb_release_id",
+        "mb_recording_id",
+        *DETAIL_FIELDS,
     }
 )
 #: The magic-playlist criteria each of them can change.
@@ -15965,10 +15968,14 @@ def write_meta_tags_to_file(
             tags["TPUB"] = id3.TPUB(encoding=3, text=label)
         if release_date is not None:
             tags["TDRC"] = id3.TDRC(encoding=3, text=release_date)
-        if mb_release_id is not None:
+        if mb_release_id:
             tags["TXXX:MusicBrainz Album Id"] = id3.TXXX(
                 encoding=3, desc="MusicBrainz Album Id", text=mb_release_id
             )
+        elif mb_release_id is not None:
+            # Both spellings: the reader falls back to the second (KAMP-850).
+            tags.delall("TXXX:MusicBrainz Album Id")
+            tags.delall("TXXX:MusicBrainz Release Id")
         tags.save(str(path))
     elif suffix == ".m4a":
         audio = mutagen.mp4.MP4(str(path))
@@ -15985,10 +15992,13 @@ def write_meta_tags_to_file(
             ]
         if release_date is not None:
             audio.tags["\xa9day"] = [release_date]  # type: ignore[index]
-        if mb_release_id is not None:
+        if mb_release_id:
             audio.tags["----:com.apple.iTunes:MusicBrainz Album Id"] = [  # type: ignore[index]
                 mutagen.mp4.MP4FreeForm(mb_release_id.encode())
             ]
+        elif mb_release_id is not None:
+            for name in ("MusicBrainz Album Id", "MusicBrainz Release Id"):
+                audio.tags.pop(f"----:com.apple.iTunes:{name}", None)  # type: ignore[union-attr]
         audio.save()
     elif suffix in (".flac", ".ogg"):
         audio = (
@@ -16009,8 +16019,10 @@ def write_meta_tags_to_file(
             audio.tags["LABEL"] = [label]  # type: ignore[index]
         if release_date is not None:
             audio.tags["DATE"] = [release_date]  # type: ignore[index]
-        if mb_release_id is not None:
+        if mb_release_id:
             audio.tags["MUSICBRAINZ_ALBUMID"] = [mb_release_id]  # type: ignore[index]
+        elif mb_release_id is not None and "MUSICBRAINZ_ALBUMID" in audio.tags:  # type: ignore[operator]
+            del audio.tags["MUSICBRAINZ_ALBUMID"]  # type: ignore[union-attr]
         audio.save()
     else:
         raise ValueError(f"Unsupported format for meta tag write: {path.suffix}")
@@ -16019,7 +16031,7 @@ def write_meta_tags_to_file(
 def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
     """Write a MusicBrainz recording ID to an audio file without moving it.
 
-    Tag-only operation — no file rename occurs.
+    "" removes it, older spellings included. Tag-only: no file rename occurs.
     """
     _require_existing_file(path)
     suffix = path.suffix.lower()
@@ -16031,41 +16043,31 @@ def write_track_mbid_to_file(path: Path, *, mb_recording_id: str) -> None:
         audio = mutagen.mp4.MP4(str(path))
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["----:com.apple.iTunes:MusicBrainz Track Id"] = [  # type: ignore[index]
-            mutagen.mp4.MP4FreeForm(mb_recording_id.encode())
-        ]
+        key = "----:com.apple.iTunes:MusicBrainz Track Id"
+        if mb_recording_id:
+            audio.tags[key] = [  # type: ignore[index]
+                mutagen.mp4.MP4FreeForm(mb_recording_id.encode())
+            ]
+        else:
+            audio.tags.pop(key, None)  # type: ignore[union-attr]
         audio.save()
-    elif suffix == ".flac":
-        audio = mutagen.flac.FLAC(str(path))
+    elif suffix in (".flac", ".ogg"):
+        audio = (
+            mutagen.flac.FLAC(str(path))
+            if suffix == ".flac"
+            else mutagen.oggvorbis.OggVorbis(str(path))
+        )
         if audio.tags is None:
             audio.add_tags()
-        audio.tags["MUSICBRAINZ_TRACKID"] = [mb_recording_id]  # type: ignore[index]
-        audio.save()
-    elif suffix == ".ogg":
-        audio = mutagen.oggvorbis.OggVorbis(str(path))
-        if audio.tags is None:
-            audio.add_tags()
-        audio.tags["MUSICBRAINZ_TRACKID"] = [mb_recording_id]  # type: ignore[index]
+        if mb_recording_id:
+            audio.tags["MUSICBRAINZ_TRACKID"] = [mb_recording_id]  # type: ignore[index]
+        else:
+            for key in ("MUSICBRAINZ_TRACKID", "MUSICBRAINZ_RECORDINGID"):
+                if key in audio.tags:  # type: ignore[operator]
+                    del audio.tags[key]  # type: ignore[union-attr]
         audio.save()
     else:
         raise ValueError(f"Unsupported format for MBID tag write: {path.suffix}")
-
-
-def write_number_tags_to_file(
-    path: Path, *, track_number: int | None = None, disc_number: int | None = None
-) -> None:
-    """Write a track and/or disc number without touching other tags (KAMP-848).
-
-    The import repair's writer does the work, because it is the one that keeps
-    the totals ("3/12" stays "/12"). Its strict ID3 load comes with it: a
-    damaged header raises ``TagWriteRefused`` instead of being started over.
-    """
-    fields: dict[str, PatchValue] = {}
-    if track_number is not None:
-        fields["track_number"] = track_number
-    if disc_number is not None:
-        fields["disc_number"] = disc_number
-    write_track_fields(path, fields)
 
 
 #: The ``tracks`` columns (plus the ``genres`` list) write_fields_to_file takes.
@@ -16081,8 +16083,18 @@ FILE_FIELDS: tuple[str, ...] = (
     "mb_recording_id",
     "track_number",
     "disc_number",
+    *DETAIL_FIELDS,
 )
 _META_FIELDS = ("genres", "label", "release_date", "mb_release_id")
+#: The ones the import repair's writer takes. It keeps a pair whole ("3/12"
+#: renumbered to 4 stays "/12"), so a number and its total go in one call.
+_PAIR_FIELDS = (
+    "track_number",
+    "track_total",
+    "disc_number",
+    "disc_total",
+    "compilation",
+)
 
 
 def write_fields_to_file(path: Path, fields: Mapping[str, Any]) -> None:
@@ -16092,20 +16104,29 @@ def write_fields_to_file(path: Path, fields: Mapping[str, Any]) -> None:
     endpoints, the batch and the deferred-op drain all call it. None means
     "leave alone", as it does for the writers below. Tags only, never a rename.
 
-    Numbers go first: theirs is the only strict ID3 load, so a damaged header
-    is refused before another writer starts a fresh tag block over it.
+    Numbers and the detail fields go first: theirs are the strict ID3 loads, so
+    a damaged header raises ``TagWriteRefused`` before another writer starts a
+    fresh tag block over it.
     """
     unknown = sorted(fields.keys() - set(FILE_FIELDS))
     if unknown:
         raise ValueError(f"cannot write {unknown}; writable: {FILE_FIELDS}")
     given = {name: value for name, value in fields.items() if value is not None}
 
-    if "track_number" in given or "disc_number" in given:
-        write_number_tags_to_file(
-            path,
-            track_number=given.get("track_number"),
-            disc_number=given.get("disc_number"),
-        )
+    pairs: dict[str, PatchValue] = {n: given[n] for n in _PAIR_FIELDS if n in given}
+    if pairs:
+        result = write_track_fields(path, pairs)
+        if result.unsatisfiable:
+            # The batch refuses this; a queued edit can still meet a file that
+            # lost its number since.
+            logger.warning(
+                "Not written to %s, there is no number to attach it to: %s",
+                path,
+                ", ".join(result.unsatisfiable),
+            )
+    details = {n: given[n] for n in detail_tags.TEXT_TAGS if n in given}
+    if details:
+        write_detail_fields(path, details)
     if "album" in given or "album_artist" in given:
         write_album_tags_to_file(
             path,

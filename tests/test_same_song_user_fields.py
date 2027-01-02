@@ -41,6 +41,7 @@ from kamp_core.library import (
     LibraryScanner,
     read_indexable_track,
     write_album_tags_to_file,
+    write_fields_to_file,
     write_meta_tags_to_file,
     write_title_to_file,
     write_track_mbid_to_file,
@@ -277,6 +278,95 @@ def test_every_protected_field_is_kept_in_the_file_and_the_db(
     assert sorted(on_disk.genres) == ["Jazz", "Rock"]
     assert (on_disk.label, on_disk.release_date) == ("My Label", "1999")
     assert _on_disk(config, "Bravo").mb_recording_id == "my-recording"
+
+
+DETAILS: dict[str, Any] = {
+    "track_total": 9,
+    "disc_total": 2,
+    "compilation": 1,
+    "original_date": "1969-09",
+    "mb_release_group_id": "11111111-1111-4111-8111-111111111111",
+    "mb_artist_ids": "22222222-2222-4222-8222-222222222222",
+    "composer": "One; Two",
+    "sort_artist": "Mine",
+    "sort_album_artist": "Mine",
+    "sort_album": "Mine",
+    "sort_title": "Mine",
+    "isrc": "",
+    "catalog_number": "MY 1",
+}
+
+
+def _user_edit(index: LibraryIndex, config: Config, db: Path, title: str) -> int:
+    """Give *title* every detail field in DETAILS, as the user's edit."""
+    path = _on_disk(config, title).file_path
+    values = {**DETAILS, "compilation": True, "disc_number": 1}
+    write_fields_to_file(path, values)
+    track_id = _id(db, title)
+    edits = {n: v for n, v in values.items() if n in DETAILS}
+    index.apply_tag_edits(
+        {track_id: edits}, tag_sources={track_id: {n: "user" for n in DETAILS}}
+    )
+    return track_id
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_the_users_detail_fields_are_kept(
+    fmt: str,
+    config: Config,
+    db: Path,
+    index: LibraryIndex,
+    make_audio: Callable[[Path], Path],
+) -> None:
+    """KAMP-850, with a cleared ISRC that the re-dropped file carries again."""
+
+    def drop() -> Path:
+        item = _drop(config, make_audio, fmt, n=1)
+        for path in item.iterdir():
+            write_fields_to_file(
+                path, {"disc_number": 1, "isrc": "IMPORT", "composer": "Import"}
+            )
+        return item
+
+    run(drop(), config, index_path=db)
+    _scan(config, db)
+    track_id = _user_edit(index, config, db, "Alpha")
+
+    run(drop(), config, index_path=db)
+    _scan_twice(config, db)
+
+    alpha = _tracks(db)["Alpha"]
+    assert alpha["id"] == track_id
+    assert {n: alpha[n] for n in DETAILS} == DETAILS
+    assert {alpha["sources"][n] for n in DETAILS} == {"user"}
+
+
+def test_album_wide_details_reach_a_bonus_track_and_totals_do_not(
+    config: Config,
+    db: Path,
+    index: LibraryIndex,
+    make_audio: Callable[[Path], Path],
+) -> None:
+    """A bonus track makes the album longer, so the old total would be wrong."""
+    run(_drop(config, make_audio, n=1), config, index_path=db)
+    _scan(config, db)
+    _user_edit(index, config, db, "Alpha")
+
+    run(_drop(config, make_audio, n=2), config, index_path=db)
+    _scan_twice(config, db)
+
+    bonus = _tracks(db)["Bravo"]
+    shared = {n for n in DETAILS if bonus["sources"][n] == "user"}
+    assert shared == {
+        "compilation",
+        "original_date",
+        "mb_release_group_id",
+        "sort_album",
+        "sort_album_artist",
+        "catalog_number",
+    }
+    assert {n: bonus[n] for n in shared} == {n: DETAILS[n] for n in shared}
+    assert bonus["track_total"] != DETAILS["track_total"]
 
 
 @pytest.mark.parametrize("fmt", FORMATS)

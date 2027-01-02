@@ -3659,7 +3659,7 @@ class LibraryIndex:
         is accepted: nothing tells this build that the other one ran.
         """
         conn = self._conn
-        conn.commit()
+        self._commit_leaked_transaction()
         if self._missing_detail_columns():
             if not self._backed_up_this_open and not self._backup_db(
                 "KAMP-850 v70 detail columns"
@@ -3928,6 +3928,13 @@ class LibraryIndex:
             self._conn.rollback()
             raise
 
+    def _commit_leaked_transaction(self) -> None:
+        if self._conn.in_transaction:
+            logger.warning(
+                "KAMP-873: a migration step left a transaction open; committing it"
+            )
+            self._conn.commit()
+
     def _rebuild_view_on_open(self) -> None:
         """Rebuild the view during an open, committing a leaked transaction.
 
@@ -3936,12 +3943,7 @@ class LibraryIndex:
         inside ``__init__`` and leave the user's DB unopenable, so the open
         keeps the old semantics with a warning (KAMP-873).
         """
-        if self._conn.in_transaction:
-            logger.warning(
-                "KAMP-873: a migration step left a transaction open; committing"
-                " it before rebuilding tracks_with_stats"
-            )
-            self._conn.commit()
+        self._commit_leaked_transaction()
         self._create_tracks_with_stats_view()
 
     def _create_tracks_with_stats_view_locked(self) -> None:

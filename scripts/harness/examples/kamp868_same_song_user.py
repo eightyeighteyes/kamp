@@ -126,8 +126,8 @@ MUTANTS: dict[str, list[tuple[str, str, str]]] = {
     "mutant-release-id": [
         (
             "kamp_daemon/replacement.py",
-            '    "mb_recording_id",\n)\n',
-            '    "mb_recording_id",\n    "mb_release_id",\n)\n',
+            '    "mb_recording_id",\n    *DETAIL_FIELDS,\n)\n',
+            '    "mb_recording_id",\n    "mb_release_id",\n    *DETAIL_FIELDS,\n)\n',
         ),
         (
             "kamp_daemon/replacement.py",

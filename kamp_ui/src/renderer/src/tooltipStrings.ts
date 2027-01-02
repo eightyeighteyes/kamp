@@ -22,7 +22,9 @@ export const TOOLTIPS = {
   LIBRARY_PLAY_NEXT: 'Play next',
 
   // Advanced edit (KAMP-849)
-  ADVANCED_OPEN: 'Edit disc, track, title and artist for every track, then save them together',
+  ADVANCED_OPEN: 'Edit the tags of every track in a grid, then save them together',
+  ADVANCED_COLUMNS: 'Show or hide these columns',
+  ADVANCED_UNLOCK: 'Edit this ID (F2)',
   ADVANCED_QUICK_BLOCKED: 'Finish or discard advanced edits',
   ADVANCED_SET_ALL: 'Put this value on every track (Enter)',
   ADVANCED_AUTO_NUMBER: 'Number the tracks in the order of the rows',

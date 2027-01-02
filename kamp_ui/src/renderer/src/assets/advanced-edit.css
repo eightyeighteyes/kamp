@@ -17,8 +17,11 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  /* A cell the focus moves to must not stop under the sticky header or column. */
-  scroll-padding: 60px 8px 8px min(30%, 260px);
+  /* The row headings' width; the padding below is that plus the cell's own. */
+  --adv-head: clamp(150px, 22vw, 260px);
+  /* A cell the focus moves to must not stop under the sticky header or column.
+     The tallest header holds a name, Set for all and Auto-number. */
+  scroll-padding: 96px 8px 8px calc(var(--adv-head) + 17px);
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
@@ -55,9 +58,6 @@
   position: sticky;
   left: 0;
   z-index: 1;
-  width: 30%;
-  min-width: 150px;
-  max-width: 260px;
   background: var(--surface);
   border-right: 1px solid var(--border);
   font-weight: 400;
@@ -66,6 +66,11 @@
 .adv-grid thead .adv-head {
   z-index: 3;
   vertical-align: bottom;
+}
+
+/* A width on the box: an auto table layout ignores a cell's min and max. */
+.adv-head__box {
+  width: var(--adv-head);
 }
 
 .adv-head__line {
@@ -93,18 +98,39 @@
   opacity: 0.8;
 }
 
-.adv-column--disc_number,
-.adv-column--track_number {
-  width: 110px;
+/* Minimum widths, on the box for the same reason; the grid scrolls sideways. */
+.adv-column__box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 180px;
 }
 
-.adv-column__name {
-  margin-bottom: 4px;
+.adv-column--number .adv-column__box,
+.adv-column--total .adv-column__box,
+.adv-column--flag .adv-column__box {
+  min-width: 132px;
+}
+
+.adv-column--date .adv-column__box {
+  min-width: 156px;
+}
+
+.adv-column--title .adv-column__box {
+  min-width: 220px;
+}
+
+/* A whole UUID, with its pencil and copy buttons. */
+.adv-column--mbid .adv-column__box,
+.adv-column--mbids .adv-column__box {
+  min-width: 330px;
 }
 
 /* One value for the whole column ------------------------------------------- */
 
 .adv-all {
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -140,9 +166,10 @@
 /* Cells -------------------------------------------------------------------- */
 
 .adv-cell__box {
-  position: relative;
   display: flex;
   align-items: center;
+  gap: 2px;
+  min-height: 24px;
 }
 
 .adv-cell-input:hover:not([readonly]),
@@ -165,10 +192,6 @@
   border-radius: 3px;
 }
 
-.adv-cell--changed .adv-cell-input {
-  padding-right: 26px;
-}
-
 .adv-cell--changed .adv-cell-input:focus {
   background: transparent;
 }
@@ -189,11 +212,28 @@
   opacity: 0.6;
 }
 
-.adv-cell__reset {
-  position: absolute;
-  right: 3px;
+.adv-cell__tool {
+  flex-shrink: 0;
   display: inline-flex;
   padding: 3px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.adv-cell__warn {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--mb-warning);
+}
+
+.adv-check {
+  display: inline-flex;
+  padding: 4px 6px;
   border: none;
   border-radius: 3px;
   background: none;
@@ -206,7 +246,7 @@
   transform: scaleX(-1);
 }
 
-.adv-cell__reset:hover {
+.adv-cell__tool:hover {
   background: rgba(255, 255, 255, 0.12);
 }
 
@@ -214,6 +254,25 @@
   padding: 2px 6px 0;
   font-size: 12px;
   color: var(--error);
+}
+
+/* Column toggles ----------------------------------------------------------- */
+
+.adv-groups {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.adv-groups .adv-btn[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-dim);
 }
 
 /* Auto-number strip and the bar -------------------------------------------- */

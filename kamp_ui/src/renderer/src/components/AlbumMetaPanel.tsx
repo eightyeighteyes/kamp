@@ -3,9 +3,9 @@ import { useStore } from '../store'
 import { getGenres } from '../api/client'
 import type { Track } from '../api/client'
 import { useTooltip } from '../hooks/useTooltip'
-import { TOOLTIPS } from '../tooltipStrings'
 import { TagIcon, ChevronIcon } from './TransportIcons'
 import { GenreChipsInput } from './GenreChipsInput'
+import { CopyButton } from './CopyButton'
 
 interface AlbumMetaPanelProps {
   tracks: Track[]
@@ -91,7 +91,6 @@ function MetaField({
   onChange,
   onBlur
 }: MetaFieldProps): React.JSX.Element {
-  const tooltip = useTooltip()
   const isMixed = value === '(mixed)'
   const showInput = editMode && !readOnly && !isMixed
 
@@ -112,14 +111,7 @@ function MetaField({
           </span>
         )}
         {readOnly && value && (
-          <button
-            className="meta-field-copy-btn"
-            {...tooltip(TOOLTIPS.META_COPY)}
-            aria-label={`Copy ${label}`}
-            onClick={() => void navigator.clipboard.writeText(value)}
-          >
-            ⧉
-          </button>
+          <CopyButton value={value} label={label} className="meta-field-copy-btn" />
         )}
       </dd>
     </div>

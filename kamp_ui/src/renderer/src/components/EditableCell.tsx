@@ -1,8 +1,7 @@
 import React, { useId, useRef, useState } from 'react'
 import { useTooltip } from '../hooks/useTooltip'
-import { cellKeyAction } from '../../../shared/advancedEdit'
 import type { GridField } from '../../../shared/advancedEdit'
-import { ringStep } from '../../../shared/cellRing'
+import { handleCellKey } from './cellKeys'
 import { RetryIcon } from './TransportIcons'
 
 type Props = {
@@ -24,14 +23,6 @@ type Props = {
   onLeave: () => void
   onUndo: () => void
   onRedo: () => void
-}
-
-/** The cells of *from*'s own grid, in its column only when *field* is given. */
-const cellsAround = (from: HTMLInputElement, field?: GridField): HTMLInputElement[] => {
-  const column = field ? `[data-field="${field}"]` : ''
-  return [
-    ...(from.closest('table')?.querySelectorAll<HTMLInputElement>(`.adv-cell-input${column}`) ?? [])
-  ]
 }
 
 /**
@@ -66,31 +57,20 @@ export function EditableCell({
     onCommit(typed)
   }
 
-  const go = (to: HTMLInputElement | null): boolean => {
-    if (!to) return false
-    to.focus() // The blur stages this cell.
-    to.select()
-    return true
-  }
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
-    const action = cellKeyAction(e.nativeEvent, { typing, changed: changed && !readOnly })
-    if (action === null) return
-    const from = e.currentTarget
-    if (action === 'next' || action === 'prev') {
-      // At either end Tab is the browser's: it goes on to the buttons.
-      if (!go(ringStep(cellsAround(from), from, action === 'next' ? 1 : -1))) return
-    } else if (action === 'down' || action === 'up') {
-      if (!go(ringStep(cellsAround(from, field), from, action === 'down' ? 1 : -1))) commit()
-    } else if (action === 'revert') {
-      setTyped(null)
-      if (changed) onRevert()
-    } else if (action === 'undo') onUndo()
-    else if (action === 'redo') onRedo()
-    else onLeave()
-    e.preventDefault()
-    e.stopPropagation()
-  }
+  const onKeyDown = (e: React.KeyboardEvent<HTMLElement>): void =>
+    handleCellKey(e, {
+      field,
+      typing,
+      changed: changed && !readOnly,
+      commit,
+      revert: () => {
+        setTyped(null)
+        if (changed) onRevert()
+      },
+      onLeave,
+      onUndo,
+      onRedo
+    })
 
   return (
     <td
@@ -104,6 +84,7 @@ export function EditableCell({
           ref={inputRef}
           className="adv-cell-input"
           data-field={field}
+          data-cell=""
           value={preview ?? typed ?? value}
           readOnly={readOnly}
           aria-label={label}

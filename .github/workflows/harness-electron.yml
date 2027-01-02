@@ -1,47 +1,33 @@
 name: Harness (Electron)
 
-# KAMP-817: the Electron/CDP harness end to end, with its positive control.
-# Runs the KAMP-795 driver against real Electron and a harness daemon on
-# 47483: the branch must pass every check, and a placeNewPanel mutant must
-# fail only the legacy-layout check with Playlists last. A runner has no
-# Kamp of its own, so 47483 is free here, which it is not on a dev machine
-# with Kamp running.
+# One smoke harness (KAMP-897). It runs the KAMP-795 playlists driver against
+# real Electron and a harness daemon on 47483: the branch must pass every
+# check, and a placeNewPanel mutant must fail only the legacy-layout check
+# (the positive control). A runner has no Kamp of its own, so 47483 is free
+# here, which it is not on a dev machine with Kamp running.
 #
-# KAMP-844 adds the MusicBrainz dialog driver: MusicBrainz is stubbed with CDP
-# Fetch inside the driver (no network), each tree gets its own library, and
-# three mutants (applyAll a no-op, the key stop removed, numbers left out of
-# Apply) must each fail only their own checks.
+# Unit tests carry regression. A harness tests new functionality, so a new
+# one is not added to this workflow's pull_request run: dispatch it by module
+# name instead, one per run:
+#   gh workflow run harness-electron.yml --ref <branch> -f harness=<module>
+# The module is under scripts/harness/examples and takes --controls and
+# --scratch.
 #
-# KAMP-846 adds the Needs Review driver: synthetic reviews in the scratch
-# library, a run with none of them, and two mutants (no refresh on
-# library.changed, keys stopped) that must each fail only their own checks.
-#
-# KAMP-847 adds the review actions driver: real tag writes to synthetic
-# files, and seven mutants that must each fail only their own checks.
-#
-# KAMP-849 adds the advanced edit driver: real tag writes to synthetic
-# files, and fifteen mutants that must each fail only their own checks.
-#
-# KAMP-884 adds the Re-check dialog driver: the daemon asks a loopback
-# MusicBrainz stand-in, and twelve mutants must each fail only their own
-# checks.
-#
-# Not a required check. The paths filter covers the harness and the drivers,
-# not kamp_ui/src, so a renderer change that breaks a run is only caught
-# by workflow_dispatch or the next harness change.
+# Not a required check.
 
 on:
   pull_request:
     paths:
       - "scripts/harness/**"
       - "scripts/drive_playlists_view.mjs"
-      - "scripts/drive_mb_dialog.mjs"
-      - "scripts/drive_needs_review.mjs"
-      - "scripts/drive_review_actions.mjs"
-      - "scripts/drive_recheck_modal.mjs"
-      - "scripts/drive_advanced_edit.mjs"
+      - "kamp_ui/**"
       - ".github/workflows/harness-electron.yml"
   workflow_dispatch:
+    inputs:
+      harness:
+        description: "Module under scripts/harness/examples to run"
+        type: string
+        default: kamp795_playlists
 
 permissions:
   contents: read
@@ -50,12 +36,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  playlists-control:
+  smoke:
     runs-on: ubuntu-latest
-    # Forty-six renderer builds now (KAMP-795: two trees, KAMP-844: four,
-    # KAMP-846: three, its empty-store run reuses the branch's build,
-    # KAMP-847: eight, KAMP-849: sixteen, KAMP-884: thirteen).
-    timeout-minutes: 320
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -92,41 +75,19 @@ jobs:
       - name: Allow Chromium's sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: KAMP-795 driver, branch and mutant
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp795_playlists
-          --controls --scratch "$RUNNER_TEMP/kamp-795"
-
-      # Runs even if the step above failed, so one PR run shows both.
-      - name: KAMP-844 driver, branch and three mutants
-        if: success() || failure()
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp844_mb_dialog
-          --controls --scratch "$RUNNER_TEMP/kamp-844"
-
-      - name: KAMP-846 driver, branch, no reviews and two mutants
-        if: success() || failure()
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp846_needs_review
-          --controls --scratch "$RUNNER_TEMP/kamp-846"
-
-      - name: KAMP-847 driver, branch and seven mutants
-        if: success() || failure()
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp847_review_actions
-          --controls --scratch "$RUNNER_TEMP/kamp-847"
-
-      - name: KAMP-849 driver, branch and fifteen mutants
-        if: success() || failure()
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp849_advanced_edit
-          --controls --scratch "$RUNNER_TEMP/kamp-849"
-
-      - name: KAMP-884 driver, branch and twelve mutants
-        if: success() || failure()
-        run: >
-          xvfb-run -a poetry run python -m scripts.harness.examples.kamp884_recheck_modal
-          --controls --scratch "$RUNNER_TEMP/kamp-884"
+      # The dispatch input reaches the shell through env, never through
+      # ${{ }} in the script, and must be a plain module name. A
+      # pull_request run has no inputs, so it gets the smoke.
+      - name: Run the harness with its controls
+        env:
+          HARNESS: ${{ inputs.harness || 'kamp795_playlists' }}
+        run: |
+          if [[ ! "$HARNESS" =~ ^[A-Za-z0-9_]+$ ]]; then
+            echo "harness must be a module name under scripts/harness/examples" >&2
+            exit 1
+          fi
+          xvfb-run -a poetry run python -m "scripts.harness.examples.$HARNESS" \
+            --controls --scratch "$RUNNER_TEMP/harness"
 
       - name: Upload harness logs
         if: always()
@@ -135,39 +96,9 @@ jobs:
           name: harness-electron-logs
           if-no-files-found: warn
           path: |
-            ${{ runner.temp }}/kamp-795/**/harness-logs/**
-            ${{ runner.temp }}/kamp-795/**/results.jsonl
-            ${{ runner.temp }}/kamp-795/**/handoff.json
-            ${{ runner.temp }}/kamp-795/**/electron.pid
-            ${{ runner.temp }}/kamp-795/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-795/results.json
-            ${{ runner.temp }}/kamp-844/**/harness-logs/**
-            ${{ runner.temp }}/kamp-844/**/results.jsonl
-            ${{ runner.temp }}/kamp-844/**/handoff.json
-            ${{ runner.temp }}/kamp-844/**/electron.pid
-            ${{ runner.temp }}/kamp-844/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-844/results.json
-            ${{ runner.temp }}/kamp-846/**/harness-logs/**
-            ${{ runner.temp }}/kamp-846/**/results.jsonl
-            ${{ runner.temp }}/kamp-846/**/handoff.json
-            ${{ runner.temp }}/kamp-846/**/electron.pid
-            ${{ runner.temp }}/kamp-846/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-846/results.json
-            ${{ runner.temp }}/kamp-847/**/harness-logs/**
-            ${{ runner.temp }}/kamp-847/**/results.jsonl
-            ${{ runner.temp }}/kamp-847/**/handoff.json
-            ${{ runner.temp }}/kamp-847/**/electron.pid
-            ${{ runner.temp }}/kamp-847/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-847/results.json
-            ${{ runner.temp }}/kamp-849/**/harness-logs/**
-            ${{ runner.temp }}/kamp-849/**/results.jsonl
-            ${{ runner.temp }}/kamp-849/**/handoff.json
-            ${{ runner.temp }}/kamp-849/**/electron.pid
-            ${{ runner.temp }}/kamp-849/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-849/results.json
-            ${{ runner.temp }}/kamp-884/**/harness-logs/**
-            ${{ runner.temp }}/kamp-884/**/results.jsonl
-            ${{ runner.temp }}/kamp-884/**/handoff.json
-            ${{ runner.temp }}/kamp-884/**/electron.pid
-            ${{ runner.temp }}/kamp-884/**/logs/daemon.log
-            ${{ runner.temp }}/kamp-884/results.json
+            ${{ runner.temp }}/harness/**/harness-logs/**
+            ${{ runner.temp }}/harness/**/results.jsonl
+            ${{ runner.temp }}/harness/**/handoff.json
+            ${{ runner.temp }}/harness/**/electron.pid
+            ${{ runner.temp }}/harness/**/logs/daemon.log
+            ${{ runner.temp }}/harness/results.json

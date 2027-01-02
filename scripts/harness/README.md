@@ -415,8 +415,27 @@ The renderer, preload, CSP and Electron main are hard-wired to 47483, so a
 renderer harness needs a harness daemon **on 47483**. It therefore cannot run
 next to your own Kamp, and it doesn't try: if anything listens on 47483 it
 refuses at once (exit 3, a TCP connect only, nothing built or started). Run
-it where 47483 is free: CI (`harness-electron.yml`), or with Kamp closed.
-Never quit someone's Kamp to make room for it.
+it where 47483 is free: CI (dispatch `harness-electron.yml`), or with Kamp
+closed. Never quit someone's Kamp to make room for it.
+
+### What CI runs (KAMP-897)
+
+Unit tests carry regression; a harness tests new functionality. On pull
+requests that touch `kamp_ui/**`, the harness, the playlists driver or the
+workflow, `harness-electron.yml` runs **one smoke**, the KAMP-795 playlists
+example with its mutant. It is not a required check.
+
+Don't add a ticket's harness to that run. Commit it under `examples/` with
+`--controls` and `--scratch`, then run it by dispatch, one harness per run, or
+locally with Kamp closed:
+
+```bash
+gh workflow run harness-electron.yml --ref <branch> -f harness=<module>
+```
+
+The other renderer examples below (KAMP-844, 846, 847, 849 and 884) are kept
+as references. Nothing in CI runs or tests them, so their mutant edits and
+selectors may no longer match the renderer.
 
 A driver is a Node script on `electron.mjs` (scratchpad is fine). Run it
 through the Python runner, from the repo root:
@@ -513,8 +532,7 @@ decides; the dialog's `stopPropagation` removed must fail only the window
 key-spy check, which is last because a leaked `?` opens an overlay; numbers
 left out of Apply's batch must fail only the Apply check. Every
 bulk check starts from a state set by per-row clicks, so a failed check
-can't change what the next one sees. `tests/test_harness_example_844.py`
-pins the names, mutants and expectations.
+can't change what the next one sees.
 
 ### Worked example: KAMP-846 Needs Review, with seeded database rows
 
@@ -612,7 +630,7 @@ what Apply does, and the album page following a rename. Twelve mutants.
 
 `scripts/drive_advanced_edit.mjs` records 16 checks on staging, undo, numbering,
 validation, saving and leaving. Fifteen mutants: every check has one that fails
-it, which `tests/test_harness_example_849.py` pins.
+it.
 
 - **Each check starts from `app.reload()`.** About two seconds each, and nothing
   a broken check leaves staged can reach the next. Only Retry goes on from Save.
@@ -653,7 +671,7 @@ real credential, and the harness refuses.
 ### Limits
 
 - **Not next to a running Kamp, by design.** On a dev machine where Kamp is
-  open, the end-to-end run is a CI or user item. Lifting this needs a
+  open, the end-to-end run is a CI dispatch or user item. Lifting this needs a
   product-side port override (CSP, client.ts, preload, sandbox shim, main).
 - **CDP key events never reach main's `before-input-event`**, so Ctrl+Tab and
   other keys handled in main can't be driven. Check those by hand.
@@ -1322,8 +1340,9 @@ Not applied: those files are the user's global config, outside this repo.
 > with `python -m scripts.harness electron -- node <driver.mjs>`. That starts
 > an `IsolatedDaemon` on 47483 and Electron on a scratch `--user-data-dir`,
 > and refuses if anything else holds 47483, including your own Kamp. Never
-> ask to quit it: if 47483 is busy, the end-to-end run is a user item (or
-> Linux CI via `harness-electron.yml`). Assert on DOM, localStorage and
+> ask to quit it: if 47483 is busy, the end-to-end run is a user item (or a
+> dispatch of `harness-electron.yml` with the module name; never add the
+> harness to its pull-request run). Assert on DOM, localStorage and
 > network, never appearance. For the positive control run the same driver
 > against a `mutant` UI tree, as `examples/kamp795_playlists.py` does, and
 > pass the full list of check names to `check_controls`. Keys handled in

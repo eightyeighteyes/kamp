@@ -28,7 +28,7 @@ const BATCH = '/api/v1/tracks/batch-tags'
 /** A rescan, its 300 ms of quiet and a reload. */
 const RELOAD = 20000
 
-// Check names: each appears exactly once (tests/test_harness_example_849.py).
+// Check names: each is written exactly once.
 const MODES =
   'Advanced puts the grid in place of the rows, and Quick edit is off only while edits are pending'
 const STAGE =

@@ -33,7 +33,7 @@ import {
 const [PYTHON, MUSIC] = process.argv.slice(2)
 const DIALOG = '[data-confirm]'
 
-// Check names: each appears exactly once (tests/test_harness_example_847.py).
+// Check names: each is written exactly once.
 const ENTER =
   'Enter sends one accept, the next album has the focus while it is out, and the tags land on disk'
 const UNDO =

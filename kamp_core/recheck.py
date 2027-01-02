@@ -75,7 +75,7 @@ REVIEW_OUTCOMES = frozenset({"fix_and_flag", "hold"})
 #: The MusicBrainz fields Re-check writes: exactly the ones undo restores
 #: (``curation_review.UNDOABLE_FIELDS``), by their evidence names. Unlike an
 #: import it writes no original date, release-group MBID, totals or
-#: compilation flag (none is a ``tracks`` column), so a Re-check's every
+#: compilation flag (undo can't restore those), so a Re-check's every
 #: MusicBrainz write can be undone through the Review API.
 MB_FIELDS: tuple[str, ...] = tuple(
     name for name, column in ae.PROVENANCE_FIELD.items() if column in cr.UNDOABLE_FIELDS

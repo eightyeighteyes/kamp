@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from kamp_core import curation_review as cr
-from kamp_core.tag_provenance import TAG_FIELDS
+from kamp_core.tag_provenance import CORE_TAG_FIELDS, DETAIL_FIELDS
 
 
 def _values(**kw: Any) -> dict[str, Any]:
@@ -57,8 +57,16 @@ class TestHash:
             _values(genre="Jazz")
         )
 
-    def test_hash_fields_are_the_tag_fields_minus_genre(self) -> None:
-        assert set(cr.REVIEW_HASH_FIELDS) == set(TAG_FIELDS) - {"genre"}
+    def test_hash_fields_are_the_core_fields_minus_genre(self) -> None:
+        assert set(cr.REVIEW_HASH_FIELDS) == set(CORE_TAG_FIELDS) - {"genre"}
+
+    def test_a_stored_hash_still_matches(self) -> None:
+        """Computed by the build before KAMP-850. Libraries hold hashes like
+        it, and a different answer would mark every open review stale."""
+        stored = "7b3bbef474cc4a40d7dbe08fe23bc0529adbd0b098d7b560f9577a496cbdd4ac"
+        assert cr.track_state_hash(_values()) == stored
+        details = {name: "x" for name in DETAIL_FIELDS}
+        assert cr.track_state_hash(_values(**details)) == stored
 
     def test_a_number_and_its_text_hash_differently(self) -> None:
         # "1" and 1 are different DB values: the hash keeps the type.

@@ -23,6 +23,7 @@ from kamp_core.library import (
     write_title_to_file,
 )
 from kamp_core.recheck import (
+    MB_FIELDS,
     LibraryTrackRow,
     RecheckUnit,
     apply_unit,
@@ -448,6 +449,22 @@ def test_changes_to_fields_the_user_edited_are_marked(
     first = next(f for f in data["files"] if f["path"] == "01 - Alpha.ogg")
     marked = {c["field"]: c.get("user", False) for c in first["changes"]}
     assert marked["title"] is True and marked["release_mbid"] is False
+
+
+def test_recheck_writes_only_what_undo_restores() -> None:
+    """KAMP-850 gave totals and dates provenance; that must not add a write."""
+    assert MB_FIELDS == (
+        "title",
+        "artist",
+        "album_artist",
+        "album",
+        "label",
+        "date",
+        "release_mbid",
+        "recording_mbid",
+        "track_number",
+        "disc_number",
+    )
 
 
 # ---------------------------------------------------------------- imports

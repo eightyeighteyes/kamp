@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from kamp_core.library import _SCHEMA_VERSION, LibraryIndex, Track
-from kamp_core.tag_provenance import TAG_FIELDS
+from kamp_core.tag_provenance import CORE_TAG_FIELDS
 
 
 def _track(path: str | Path, **kw: Any) -> Track:
@@ -93,7 +93,7 @@ class TestSchema:
         try:
             index.upsert_many([_track(tmp_path / "a.mp3")])
             tid = index.get_track_by_path(tmp_path / "a.mp3").id  # type: ignore[union-attr]
-            assert index.tag_sources(tid) == {f: "import" for f in TAG_FIELDS}
+            assert index.tag_sources(tid) == {f: "import" for f in CORE_TAG_FIELDS}
         finally:
             index.close()
 
@@ -106,10 +106,10 @@ class TestSchema:
             tid = index.get_track_by_path(tmp_path / "a.mp3").id  # type: ignore[union-attr]
             index._conn.execute("DELETE FROM track_tag_sources")
             index._conn.commit()
-            assert index.tag_sources(tid) == {f: "import" for f in TAG_FIELDS}
+            assert index.tag_sources(tid) == {f: "import" for f in CORE_TAG_FIELDS}
             assert index.tag_sources_for([tid, 999]) == {
-                tid: {f: "import" for f in TAG_FIELDS},
-                999: {f: "import" for f in TAG_FIELDS},
+                tid: {f: "import" for f in CORE_TAG_FIELDS},
+                999: {f: "import" for f in CORE_TAG_FIELDS},
             }
         finally:
             index.close()
@@ -146,7 +146,7 @@ class TestV67Migration:
         try:
             assert _version(index) == _SCHEMA_VERSION
             assert _rows(index) == sorted(
-                (tid, f, "import") for tid in ids for f in TAG_FIELDS
+                (tid, f, "import") for tid in ids for f in CORE_TAG_FIELDS
             )
         finally:
             index.close()
@@ -159,7 +159,7 @@ class TestV67Migration:
         before = _rows_count(db)
         LibraryIndex(db).close()
         assert len(_backups(tmp_path)) == 1
-        assert _rows_count(db) == before == len(TAG_FIELDS)
+        assert _rows_count(db) == before == len(CORE_TAG_FIELDS)
 
     def test_an_empty_v66_library_needs_no_backup(self, tmp_path: Path) -> None:
         db = tmp_path / "library.db"
@@ -189,7 +189,7 @@ class TestV67Migration:
         index = LibraryIndex(db)
         try:
             assert _version(index) == _SCHEMA_VERSION
-            assert len(_rows(index)) == len(TAG_FIELDS)
+            assert len(_rows(index)) == len(CORE_TAG_FIELDS)
         finally:
             index.close()
 
@@ -219,7 +219,7 @@ class TestV67Migration:
         index = LibraryIndex(db)
         try:
             assert _version(index) == _SCHEMA_VERSION
-            assert len(_rows(index)) == 2 * len(TAG_FIELDS)
+            assert len(_rows(index)) == 2 * len(CORE_TAG_FIELDS)
         finally:
             index.close()
 

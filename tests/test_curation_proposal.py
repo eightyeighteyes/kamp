@@ -11,7 +11,7 @@ import pytest
 from kamp_core import album_evidence as ae
 from kamp_core import curation_proposal as cp
 from kamp_core import curation_review as cr
-from kamp_core.tag_provenance import TAG_FIELDS
+from kamp_core.tag_provenance import CORE_TAG_FIELDS
 
 MBID = "11111111-1111-1111-1111-111111111111"
 
@@ -56,7 +56,7 @@ def release(
 
 
 def member(tid: int, number: int, **values: Any) -> cp.MemberTrack:
-    base: dict[str, Any] = {f: "" for f in TAG_FIELDS}
+    base: dict[str, Any] = {f: "" for f in CORE_TAG_FIELDS}
     base.update(
         title=f"Song {number}",
         artist="Artist",

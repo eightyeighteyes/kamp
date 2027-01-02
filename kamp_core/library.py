@@ -53,7 +53,7 @@ from .deferred_ops import merge_payloads, op_type_for, without_written
 from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
-    TAG_FIELDS,
+    CORE_TAG_FIELDS,
     TagSource,
     TagSourceChanges,
     mb_may_overwrite,
@@ -4047,7 +4047,7 @@ class LibraryIndex:
             return False
         try:
             self._conn.execute("BEGIN IMMEDIATE")
-            for name in TAG_FIELDS:
+            for name in CORE_TAG_FIELDS:
                 self._insert_import_sources(name)
             self._conn.execute("UPDATE schema_version SET version = 67")
             self._conn.commit()
@@ -4077,7 +4077,7 @@ class LibraryIndex:
         """:meth:`tag_sources` for many tracks, every field filled in."""
         ids = list(dict.fromkeys(track_ids))
         out: dict[int, dict[str, TagSource]] = {
-            tid: {f: "import" for f in TAG_FIELDS} for tid in ids
+            tid: {f: "import" for f in CORE_TAG_FIELDS} for tid in ids
         }
         for chunk in _chunks(ids):
             ph = ",".join("?" * len(chunk))
@@ -4105,7 +4105,7 @@ class LibraryIndex:
             (tid, name, source, tid)
             for tid, fields in changes.items()
             for name, source in fields.items()
-            if name in TAG_FIELDS
+            if name in CORE_TAG_FIELDS
         ]
         if not params:
             return
@@ -4147,7 +4147,7 @@ class LibraryIndex:
         params = [
             (_pending_uri_key(path), name, source, now)
             for path, name, source in entries
-            if name in TAG_FIELDS
+            if name in CORE_TAG_FIELDS
         ]
         if params:
             self._conn.executemany(
@@ -4210,15 +4210,15 @@ class LibraryIndex:
         return out
 
     def _tag_values(self, track_ids: "Sequence[int]") -> dict[int, tuple[Any, ...]]:
-        """The TAG_FIELDS columns of *track_ids*, in TAG_FIELDS order."""
+        """The CORE_TAG_FIELDS columns of *track_ids*, in CORE_TAG_FIELDS order."""
         out: dict[int, tuple[Any, ...]] = {}
-        cols = ", ".join(TAG_FIELDS)
+        cols = ", ".join(CORE_TAG_FIELDS)
         for chunk in _chunks(list(track_ids)):
             ph = ",".join("?" * len(chunk))
             for r in self._conn.execute(
                 f"SELECT id, {cols} FROM tracks WHERE id IN ({ph})", chunk
             ):
-                out[r["id"]] = tuple(r[f] for f in TAG_FIELDS)
+                out[r["id"]] = tuple(r[f] for f in CORE_TAG_FIELDS)
         return out
 
     def _record_scanned_tag_sources(
@@ -4229,11 +4229,11 @@ class LibraryIndex:
     ) -> dict[int, list[str]]:
         """The scanner's provenance step, inside ``_upsert_many``'s transaction.
 
-        Returns the existing tracks whose TAG_FIELDS changed in this upsert
+        Returns the existing tracks whose CORE_TAG_FIELDS changed in this upsert
         (track id -> field names), for the review store's stale check.
 
         *new_ids* maps each new track's uri to its id; *before* holds the
-        existing tracks' TAG_FIELDS values from before this upsert wrote
+        existing tracks' CORE_TAG_FIELDS values from before this upsert wrote
         them, and *uris_of* the uris this upsert re-read for each. The
         comparison is DB to DB (before and after this upsert), so reader
         differences between formats can't show up as changes. A field that
@@ -4251,10 +4251,10 @@ class LibraryIndex:
         new_values = self._tag_values(list(new_ids.values()))
         for uri, tid in new_ids.items():
             mine = pending.get(_pending_uri_key(uri), {})
-            values = dict(zip(TAG_FIELDS, new_values.get(tid, ())))
+            values = dict(zip(CORE_TAG_FIELDS, new_values.get(tid, ())))
             changes[tid] = {
                 f: (mine.get(f, "import") if values.get(f) else "import")
-                for f in TAG_FIELDS
+                for f in CORE_TAG_FIELDS
             }
         if changes:
             # A new track has no row yet, so there is nothing to protect.
@@ -4265,7 +4265,7 @@ class LibraryIndex:
             new = after.get(tid)
             if new is None:
                 continue
-            names = [f for f, a, b in zip(TAG_FIELDS, old, new) if a != b]
+            names = [f for f, a, b in zip(CORE_TAG_FIELDS, old, new) if a != b]
             if names:
                 changed[tid] = names
         if not changed:
@@ -4438,7 +4438,7 @@ class LibraryIndex:
     def _current_track_hashes(self, track_ids: "Iterable[int]") -> dict[int, str]:
         values = self._tag_values(list(dict.fromkeys(track_ids)))
         return {
-            tid: cr.track_state_hash(dict(zip(TAG_FIELDS, row)))
+            tid: cr.track_state_hash(dict(zip(CORE_TAG_FIELDS, row)))
             for tid, row in values.items()
         }
 
@@ -4900,7 +4900,7 @@ class LibraryIndex:
         for tid in ids:
             if tid not in values:  # pragma: no cover - gone since the ids were read
                 continue
-            row = dict(zip(TAG_FIELDS, values[tid]))
+            row = dict(zip(CORE_TAG_FIELDS, values[tid]))
             tracks[tid] = MemberTrack(
                 track_id=tid,
                 values=row,
@@ -5158,10 +5158,10 @@ class LibraryIndex:
         }
         merged = self._carry_forward(wanted, replaced, set(ids))
         per_track = {
-            tid: cr.track_state_hash(dict(zip(TAG_FIELDS, v)))
+            tid: cr.track_state_hash(dict(zip(CORE_TAG_FIELDS, v)))
             for tid, v in values.items()
         }
-        first = dict(zip(TAG_FIELDS, values[ids[0]]))
+        first = dict(zip(CORE_TAG_FIELDS, values[ids[0]]))
         now = _time.time()
         album_ids = set(self._album_ids_of(ids).values())
         album_size = (
@@ -5867,7 +5867,8 @@ class LibraryIndex:
             return cr.claim_refusal(row["write_claim"])
         tids = list(dict.fromkeys(c.track_id for c in todo))
         values = {
-            tid: dict(zip(TAG_FIELDS, v)) for tid, v in self._tag_values(tids).items()
+            tid: dict(zip(CORE_TAG_FIELDS, v))
+            for tid, v in self._tag_values(tids).items()
         }
         files = {tid: (uri, mtime) for tid, uri, mtime in self._file_sources(tids)}
         missing: dict[int, str] = {}
@@ -6223,7 +6224,8 @@ class LibraryIndex:
         if not self._take_write_claim(review_id, cr.CLAIM_ACCEPT):
             return cr.claim_refusal(row["write_claim"])
         values = {
-            tid: dict(zip(TAG_FIELDS, v)) for tid, v in self._tag_values(tids).items()
+            tid: dict(zip(CORE_TAG_FIELDS, v))
+            for tid, v in self._tag_values(tids).items()
         }
         files = {tid: (uri, mtime) for tid, uri, mtime in self._file_sources(tids)}
         missing: dict[int, str] = {}
@@ -6329,7 +6331,7 @@ class LibraryIndex:
             }
             landed = [r for r in results if r.written and r.track_id in plans]
             values = {
-                tid: dict(zip(TAG_FIELDS, v))
+                tid: dict(zip(CORE_TAG_FIELDS, v))
                 for tid, v in self._tag_values([r.track_id for r in landed]).items()
             }
             earlier = self._accept_of(review_id)
@@ -6803,7 +6805,7 @@ class LibraryIndex:
         UPDATE that merges the values.
         """
         display = [c for c in DISPLAY_FIELDS if c in track_cols]
-        cols = list(TAG_FIELDS) + display
+        cols = list(CORE_TAG_FIELDS) + display
         rows = {
             r["id"]: r
             for r in self._conn.execute(
@@ -6832,7 +6834,7 @@ class LibraryIndex:
         }
         taken |= {
             name
-            for name in TAG_FIELDS
+            for name in CORE_TAG_FIELDS
             if (survivor_id, name) not in stored and s[name] == lo[name]
         }
         out: dict[str, TagSource] = {}

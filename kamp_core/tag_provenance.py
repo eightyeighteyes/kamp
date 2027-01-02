@@ -31,9 +31,11 @@ TagSource = Literal["import", "heuristic", "mb", "user"]
 #: Every source, weakest first.
 TAG_SOURCES: tuple[TagSource, ...] = ("import", "heuristic", "mb", "user")
 
-#: The tag fields provenance is kept for: the identity and catalogue
-#: columns of ``tracks`` that a tag write or an edit can change.
-TAG_FIELDS: tuple[str, ...] = (
+#: KAMP-840's fields: the identity and catalogue columns a review compares
+#: and undo restores. Review hashes stored in a library are computed over these
+#: in this order (``curation_review``), so a field added here would read every
+#: open review as changed. New fields go in DETAIL_FIELDS.
+CORE_TAG_FIELDS: tuple[str, ...] = (
     "title",
     "artist",
     "album_artist",
@@ -65,17 +67,23 @@ DETAIL_FIELDS: tuple[str, ...] = (
     "catalog_number",
 )
 
+#: Every tag field provenance is kept for: the columns of ``tracks`` that a tag
+#: write or an edit can change.
+TAG_FIELDS: tuple[str, ...] = CORE_TAG_FIELDS + DETAIL_FIELDS
+
 #: (track id -> {field: source}): what a writer asks the index to record.
 TagSourceChanges = Mapping[int, Mapping[str, TagSource]]
 
-# Normaliser patch fields that are not tag fields here. The totals and the
-# compilation flag are not columns of `tracks`, so there is nothing to label.
+# Normaliser patch field -> the tag field it writes.
 _PATCH_TO_TAG: dict[str, str] = {
     "album": "album",
     "album_artist": "album_artist",
     "date": "release_date",
     "track_number": "track_number",
     "disc_number": "disc_number",
+    "track_total": "track_total",
+    "disc_total": "disc_total",
+    "compilation": "compilation",
 }
 
 #: Display overrides (KAMP-467/582) and the field each one overrides. A
@@ -198,7 +206,7 @@ def _recheck_tag_field(name: str) -> str | None:
 
     Both use the evidence's names (KAMP-863), which KAMP-839's
     ``PROVENANCE_FIELD`` maps; read at call time, because album_evidence
-    imports this module. Totals and the compilation flag map to None.
+    imports this module.
     """
     from .album_evidence import PROVENANCE_FIELD  # noqa: PLC0415
 

@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 # child's spies on decide/build_album_evidence fire (KAMP-862).
 from kamp_core import album_evidence
 from kamp_core.album_normalizer import copy_key, effective_release_date
-from kamp_core.tag_provenance import CORE_TAG_FIELDS, TagSource, from_patch_field
+from kamp_core.tag_provenance import TAG_FIELDS, TagSource, from_patch_field
 from kamp_core.tag_reader import read_album_tags
 from kamp_core.tag_writer import apply_patches_to_files
 
@@ -870,7 +870,7 @@ def _write_decision(
         _note(
             sources,
             path,
-            {name: "mb" for name in _changed_fields(before, after, CORE_TAG_FIELDS)},
+            {name: "mb" for name in _changed_fields(before, after, TAG_FIELDS)},
         )
 
 

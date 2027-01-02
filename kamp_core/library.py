@@ -49,12 +49,15 @@ import mutagen.mp4
 import mutagen.oggvorbis
 
 from . import curation_review as cr
+from . import detail_tags
 from .deferred_ops import merge_payloads, op_type_for, without_written
 from .proxy_hosts import strict_https_host
 from .tag_provenance import (
     DISPLAY_FIELDS,
     CORE_TAG_FIELDS,
     DETAIL_BLANKS,
+    DETAIL_FIELDS,
+    TAG_FIELDS,
     TagSource,
     TagSourceChanges,
     mb_may_overwrite,
@@ -4164,7 +4167,7 @@ class LibraryIndex:
         """:meth:`tag_sources` for many tracks, every field filled in."""
         ids = list(dict.fromkeys(track_ids))
         out: dict[int, dict[str, TagSource]] = {
-            tid: {f: "import" for f in CORE_TAG_FIELDS} for tid in ids
+            tid: {f: "import" for f in TAG_FIELDS} for tid in ids
         }
         for chunk in _chunks(ids):
             ph = ",".join("?" * len(chunk))
@@ -4192,7 +4195,7 @@ class LibraryIndex:
             (tid, name, source, tid)
             for tid, fields in changes.items()
             for name, source in fields.items()
-            if name in CORE_TAG_FIELDS
+            if name in TAG_FIELDS
         ]
         if not params:
             return
@@ -4234,7 +4237,7 @@ class LibraryIndex:
         params = [
             (_pending_uri_key(path), name, source, now)
             for path, name, source in entries
-            if name in CORE_TAG_FIELDS
+            if name in TAG_FIELDS
         ]
         if params:
             self._conn.executemany(
@@ -4296,16 +4299,26 @@ class LibraryIndex:
             )
         return out
 
-    def _tag_values(self, track_ids: "Sequence[int]") -> dict[int, tuple[Any, ...]]:
-        """The CORE_TAG_FIELDS columns of *track_ids*, in CORE_TAG_FIELDS order."""
+    def _tag_values(
+        self,
+        track_ids: "Sequence[int]",
+        fields: "Sequence[str]" = CORE_TAG_FIELDS,
+    ) -> dict[int, tuple[Any, ...]]:
+        """The *fields* columns of *track_ids*, in that order.
+
+        A detail column nothing has read yet (NULL) is given as blank, so a
+        first read that finds nothing is not a change.
+        """
         out: dict[int, tuple[Any, ...]] = {}
-        cols = ", ".join(CORE_TAG_FIELDS)
+        cols = ", ".join(fields)
         for chunk in _chunks(list(track_ids)):
             ph = ",".join("?" * len(chunk))
             for r in self._conn.execute(
                 f"SELECT id, {cols} FROM tracks WHERE id IN ({ph})", chunk
             ):
-                out[r["id"]] = tuple(r[f] for f in CORE_TAG_FIELDS)
+                out[r["id"]] = tuple(
+                    r[f] if r[f] is not None else DETAIL_BLANKS.get(f) for f in fields
+                )
         return out
 
     def _record_scanned_tag_sources(
@@ -4316,11 +4329,11 @@ class LibraryIndex:
     ) -> dict[int, list[str]]:
         """The scanner's provenance step, inside ``_upsert_many``'s transaction.
 
-        Returns the existing tracks whose CORE_TAG_FIELDS changed in this upsert
+        Returns the existing tracks whose TAG_FIELDS changed in this upsert
         (track id -> field names), for the review store's stale check.
 
         *new_ids* maps each new track's uri to its id; *before* holds the
-        existing tracks' CORE_TAG_FIELDS values from before this upsert wrote
+        existing tracks' TAG_FIELDS values from before this upsert wrote
         them, and *uris_of* the uris this upsert re-read for each. The
         comparison is DB to DB (before and after this upsert), so reader
         differences between formats can't show up as changes. A field that
@@ -4335,24 +4348,31 @@ class LibraryIndex:
         # value: a blank one is not anything the writer put there. (The MP3
         # writer stores the recording id in a frame the scanner doesn't read,
         # so "mb" would otherwise sit on an empty mb_recording_id.)
-        new_values = self._tag_values(list(new_ids.values()))
+        new_values = self._tag_values(list(new_ids.values()), TAG_FIELDS)
         for uri, tid in new_ids.items():
             mine = pending.get(_pending_uri_key(uri), {})
-            values = dict(zip(CORE_TAG_FIELDS, new_values.get(tid, ())))
-            changes[tid] = {
+            values = dict(zip(TAG_FIELDS, new_values.get(tid, ())))
+            sources: dict[str, TagSource] = {
                 f: (mine.get(f, "import") if values.get(f) else "import")
-                for f in CORE_TAG_FIELDS
+                for f in TAG_FIELDS
+            }
+            # A missing row reads as import. The detail fields (KAMP-850) rely
+            # on that: 13 more rows a track would triple the table for nothing.
+            changes[tid] = {
+                f: source
+                for f, source in sources.items()
+                if source != "import" or f in CORE_TAG_FIELDS
             }
         if changes:
             # A new track has no row yet, so there is nothing to protect.
             self._record_tag_sources(changes)
-        after = self._tag_values(list(before))
+        after = self._tag_values(list(before), TAG_FIELDS)
         changed: dict[int, list[str]] = {}
         for tid, old in before.items():
             new = after.get(tid)
             if new is None:
                 continue
-            names = [f for f, a, b in zip(CORE_TAG_FIELDS, old, new) if a != b]
+            names = [f for f, a, b in zip(TAG_FIELDS, old, new) if a != b]
             if names:
                 changed[tid] = names
         if not changed:
@@ -4364,6 +4384,8 @@ class LibraryIndex:
             for uri in uris_of.get(tid, []):
                 written.update(pending.get(_pending_uri_key(uri), {}))
             for name in names:
+                # An outside edit must overwrite a detail field's mb or
+                # heuristic row with import: no row is not the same as one left.
                 source = scanned_source(current[tid][name], written.get(name))
                 if source is not None and source != current[tid][name]:
                     updates.setdefault(tid, {})[name] = source
@@ -6858,6 +6880,19 @@ class LibraryIndex:
                 survivor_id,
             ),
         )
+        # KAMP-850: a stream row knows no details, so the first download onto one
+        # brings the file's. Blank is NULL, "" or 0. Guarded like display_artist.
+        details = [n for n in DETAIL_FIELDS if n in track_cols]
+        if details:
+            fills = ", ".join(
+                f"{n} = COALESCE(NULLIF({n}, {DETAIL_BLANKS[n]!r}),"
+                f" (SELECT {n} FROM tracks WHERE id = :loser))"
+                for n in details
+            )
+            c.execute(
+                f"UPDATE tracks SET {fills} WHERE id = :survivor",
+                {"survivor": survivor_id, "loser": loser_id},
+            )
         if provenance:
             self._record_tag_sources({survivor_id: provenance})
         # Re-parent the loser's sources onto the survivor.
@@ -6884,7 +6919,8 @@ class LibraryIndex:
 
         The source follows the value that is kept. The merge keeps the
         survivor's names, dates and numbers, and fills only a blank mb id,
-        genre or label, or a NULL display override, from the loser. Those
+        genre, label or detail field, or a NULL display override, from the
+        loser. Those
         filled fields take the loser's source; every other field keeps the
         survivor's. One exception: a survivor with no row for a field whose
         value equals the loser's (the KAMP-812 heal copies the owned row's
@@ -6893,7 +6929,9 @@ class LibraryIndex:
         UPDATE that merges the values.
         """
         display = [c for c in DISPLAY_FIELDS if c in track_cols]
-        cols = list(CORE_TAG_FIELDS) + display
+        # The heals in _migrate merge before the detail columns exist.
+        details = [n for n in DETAIL_FIELDS if n in track_cols]
+        cols = [*CORE_TAG_FIELDS, *details, *display]
         rows = {
             r["id"]: r
             for r in self._conn.execute(
@@ -6920,9 +6958,10 @@ class LibraryIndex:
         taken |= {
             DISPLAY_FIELDS[c] for c in display if s[c] is None and lo[c] is not None
         }
+        taken |= {n for n in details if not s[n] and lo[n]}
         taken |= {
             name
-            for name in CORE_TAG_FIELDS
+            for name in (*CORE_TAG_FIELDS, *details)
             if (survivor_id, name) not in stored and s[name] == lo[name]
         }
         out: dict[str, TagSource] = {}
@@ -8548,6 +8587,10 @@ class LibraryIndex:
         self._record_tag_sources({tid: {"release_date": "import"} for tid in changed})
         # KAMP-841: Kamp's own backfill, not an outside change (review F3).
         self._rebaseline_review_tracks(changed)
+        # The album row shows its tracks' date, so it must follow them.
+        self._refresh_album_aggregates(
+            sorted(set(self._album_ids_of(changed).values()))
+        )
         self._conn.commit()
 
     def local_tracks_for_sale_item_id(self, sale_item_id: str) -> "list[Track]":
@@ -11115,9 +11158,10 @@ class LibraryIndex:
                     "INSERT INTO tracks"
                     " (title, artist, album_artist, album, release_date,"
                     "  track_number, disc_number, mb_release_id, mb_recording_id,"
-                    "  date_added, genre, label)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    _track_to_params(t),
+                    f"  date_added, genre, label, {', '.join(DETAIL_FIELDS)})"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+                    f"{', ?' * len(DETAIL_FIELDS)})",
+                    (*_track_to_params(t), *_detail_params(t)),
                 )
                 id_map[uri] = cur.lastrowid  # type: ignore[assignment]
                 new_ids[uri] = id_map[uri]
@@ -11133,7 +11177,7 @@ class LibraryIndex:
         for uri, tid in id_map.items():
             if uri not in new_ids:
                 uris_of.setdefault(tid, []).append(uri)
-        tags_before = self._tag_values(list(uris_of))
+        tags_before = self._tag_values(list(uris_of), TAG_FIELDS)
         # Identity/catalog fields, positional for both UPDATE batches (id last).
         _upd = lambda tid, t: (
             t.title,
@@ -11155,12 +11199,18 @@ class LibraryIndex:
             self._conn.executemany(
                 "UPDATE tracks SET title=?, artist=?, album_artist=?, album=?,"
                 " release_date=?, track_number=?, disc_number=?, mb_release_id=?,"
-                " mb_recording_id=?, genre=?, label=? WHERE id=?",
-                [_upd(tid, t) for tid, t in existing_local],
+                " mb_recording_id=?, genre=?, label=?,"
+                f" {', '.join(f'{n}=?' for n in DETAIL_FIELDS)} WHERE id=?",
+                [
+                    (*_upd(tid, t)[:-1], *_detail_params(t), tid)
+                    for tid, t in existing_local
+                ],
             )
         if existing_stream:
             # Streaming re-sync: preserve user-edited release_date/genre/label when the
             # incoming Bandcamp value is empty (Bandcamp never sends these fields).
+            # The detail columns are left out (KAMP-737's rule): a stream knows none
+            # of them, and the row may hold what its downloaded file says.
             self._conn.executemany(
                 "UPDATE tracks SET title=?, artist=?, album_artist=?, album=?,"
                 " release_date=COALESCE(NULLIF(?,''), release_date),"
@@ -11462,6 +11512,32 @@ class LibraryIndex:
             """,
             album_ids,
         )
+
+    def tracks_without_details(self) -> list[tuple[int, Path]]:
+        """(track id, file) for file tracks with a detail column never read."""
+        never_read = " OR ".join(f"t.{name} IS NULL" for name in DETAIL_FIELDS)
+        return [
+            (r["id"], Path(r["uri"]))
+            for r in self._conn.execute(
+                "SELECT t.id, s.uri FROM tracks t"
+                " JOIN track_sources s ON s.track_id = t.id AND s.kind = 'file'"
+                f" WHERE {never_read} ORDER BY s.is_available DESC, s.id"
+            )
+        ]
+
+    def fill_missing_details(self, tracks: "Mapping[int, Track]") -> None:
+        """Write each track's detail fields where the column is still NULL.
+
+        Only there: a value set since (an edit, a scan in another process) is
+        newer than what was read. No provenance is recorded, because a file's
+        own value is import and a missing row says so.
+        """
+        fills = ", ".join(f"{name} = COALESCE({name}, ?)" for name in DETAIL_FIELDS)
+        self._conn.executemany(
+            f"UPDATE tracks SET {fills} WHERE id = ?",
+            [(*_detail_params(t), tid) for tid, t in tracks.items()],
+        )
+        self._conn.commit()
 
     def _album_ids_of(self, track_ids: list[int]) -> dict[int, int]:
         """Map each of *track_ids* that is linked to an album to its album id."""
@@ -15367,6 +15443,12 @@ def _track_to_params(
     )
 
 
+def _detail_params(t: Track) -> tuple[int | str, ...]:
+    """*t*'s detail columns (KAMP-850), in DETAIL_FIELDS order."""
+    values = (getattr(t, name) for name in DETAIL_FIELDS)
+    return tuple(int(v) if isinstance(v, bool) else v for v in values)
+
+
 def _row_to_deferred_op(row: sqlite3.Row) -> DeferredOp:
     return DeferredOp(
         id=row["id"],
@@ -15529,6 +15611,21 @@ def _parse_num(value: str) -> int:
         return 0
 
 
+def _read_details(
+    read: "Callable[[Any], detail_tags.FileDetails]", tags: Any, path: Path
+) -> dict[str, Any]:
+    """The Track attributes of *tags*' detail fields (KAMP-850).
+
+    An odd tag among them costs the details, never the track: one file that
+    fails to read must not take the song out of the library.
+    """
+    try:
+        return read(tags).columns()
+    except Exception:
+        logger.warning("Could not read the detail tags of %s", path, exc_info=True)
+        return {}
+
+
 def _read_mp3_tags(path: Path) -> Track:
     # KAMP-798: a failed read means "unknown", never "empty". OSError (a locked
     # or momentarily unavailable file, e.g. cloud-synced) propagates so the
@@ -15584,6 +15681,7 @@ def _read_mp3_tags(path: Path) -> Track:
         label=_str("TPUB"),
         duration=duration,
         sale_item_id=_str("TXXX:KAMP_SALE_ITEM_ID"),
+        **_read_details(detail_tags.read_id3, tags, path),
     )
 
 
@@ -15639,6 +15737,7 @@ def _read_m4a_tags(path: Path) -> Track:
         label=_s("----:com.apple.iTunes:LABEL"),
         duration=duration,
         sale_item_id=_s("----:com.apple.iTunes:KAMP_SALE_ITEM_ID"),
+        **_read_details(detail_tags.read_mp4, tags, path),
     )
 
 
@@ -15697,6 +15796,7 @@ def _read_vorbis_tags(path: Path, *, is_flac: bool) -> Track:
         label=_s("LABEL") or _s("ORGANIZATION"),
         duration=duration,
         sale_item_id=_s("KAMP_SALE_ITEM_ID"),
+        **_read_details(detail_tags.read_vorbis, tags, path),
     )
 
 
@@ -16071,6 +16171,11 @@ def read_indexable_track(path: Path) -> Track | None:
 # ---------------------------------------------------------------------------
 
 
+#: Files per transaction of the detail backfill. The files are read outside it,
+#: so a large library never holds the write lock for the whole pass.
+_DETAIL_BACKFILL_BATCH = 200
+
+
 class LibraryScanner:
     """Walk a library directory and keep the LibraryIndex in sync."""
 
@@ -16207,6 +16312,8 @@ class LibraryScanner:
 
         unchanged = len(on_disk & in_index) - len(to_update)
 
+        self._backfill_details(on_disk)
+
         # KAMP-862: an imported album's review waits for the scan that
         # indexes its tracks. Every scan tries, and the gate decides.
         self._index.apply_pending_reviews()
@@ -16217,4 +16324,38 @@ class LibraryScanner:
             unchanged=unchanged,
             updated=updated,
             new_tracks=newly_added,
+        )
+
+    def _backfill_details(self, on_disk: "Collection[Path]") -> None:
+        """Read the detail fields of tracks no build has read them for (KAMP-850).
+
+        An upgraded library has them NULL, and its files' mtimes have not moved,
+        so the scan above never re-reads them. Clearing the stored mtimes would
+        re-read everything into every column, over an edit still waiting for
+        its file and into the open reviews. This fills NULLs only. One SELECT
+        when there is nothing to do. A file that can't be read now stays NULL
+        and is tried by the next scan.
+        """
+        todo = [
+            (tid, path)
+            for tid, path in self._index.tracks_without_details()
+            if path in on_disk
+        ]
+        if not todo:
+            return
+        started = _time.monotonic()
+        filled = 0
+        for start in range(0, len(todo), _DETAIL_BACKFILL_BATCH):
+            read = (
+                (tid, read_indexable_track(path))
+                for tid, path in todo[start : start + _DETAIL_BACKFILL_BATCH]
+            )
+            batch = {tid: track for tid, track in read if track is not None}
+            self._index.fill_missing_details(batch)
+            filled += len(batch)
+        logger.info(
+            "KAMP-850: read the detail tags of %d of %d tracks in %.1fs",
+            filled,
+            len(todo),
+            _time.monotonic() - started,
         )

@@ -297,7 +297,9 @@ EXPECTED_FAILURES: dict[str, set[str]] = {
     "mutant-junk-is-trusted": {STORAGE},
     "mutant-read-not-caught": {STORAGE},
     "mutant-write-not-caught": {STORAGE},
-    "mutant-no-scroll-padding": {LAYOUT},
+    # Without the padding a cell scrolled into view also stops under the
+    # header, so VALIDATE's click on one lands on the column heading.
+    "mutant-no-scroll-padding": {LAYOUT, VALIDATE},
 }
 
 
@@ -334,7 +336,7 @@ REASONS = {
     ("mutant-undo-does-nothing", AUTO): '"applied":true,"oneStep":false',
     ("mutant-set-all-first-row", SET_ALL): '"waits":true,"all":false',
     ("mutant-numbers-by-text", AUTO): '"order":true,"preview":false',
-    ("mutant-nothing-is-invalid", VALIDATE): '"why":true,"off":false,"quiet":false',
+    ("mutant-nothing-is-invalid", VALIDATE): '"off":false,"quiet":false',
     (
         "mutant-failed-is-written",
         SAVE_FAILS,
@@ -367,6 +369,7 @@ REASONS = {
     ("mutant-read-not-caught", STORAGE): '"junk":true,"opened":false',
     ("mutant-write-not-caught", STORAGE): '"read":true,"toggled":false',
     ("mutant-no-scroll-padding", LAYOUT): '"padded":false',
+    ("mutant-no-scroll-padding", VALIDATE): "would hit TH.adv-column",
 }
 
 

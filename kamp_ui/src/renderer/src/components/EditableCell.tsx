@@ -1,9 +1,12 @@
 import React, { useId, useRef, useState } from 'react'
 import { useTooltip } from '../hooks/useTooltip'
-import { cellKeyAction } from '../../../shared/advancedEdit'
+import { TOOLTIPS } from '../tooltipStrings'
+import { FIELD } from '../../../shared/advancedEdit'
 import type { GridField } from '../../../shared/advancedEdit'
-import { ringStep } from '../../../shared/cellRing'
-import { RetryIcon } from './TransportIcons'
+import { handleCellKey } from './cellKeys'
+import { CellReset, CellWarning } from './cellParts'
+import { CopyButton } from './CopyButton'
+import { PencilIcon } from './TransportIcons'
 
 type Props = {
   field: GridField
@@ -18,20 +21,16 @@ type Props = {
   /** A value Auto-number would stage, shown in its place. */
   preview?: string
   readOnly: boolean
+  /** A MusicBrainz ID: read-only until asked for, and it can be copied. */
+  lockable?: boolean
+  /** Why the value looks wrong, without stopping a save. */
+  warning?: string
   onCommit: (text: string) => void
   onRevert: () => void
   /** Escape in a cell that has nothing to put back. */
   onLeave: () => void
   onUndo: () => void
   onRedo: () => void
-}
-
-/** The cells of *from*'s own grid, in its column only when *field* is given. */
-const cellsAround = (from: HTMLInputElement, field?: GridField): HTMLInputElement[] => {
-  const column = field ? `[data-field="${field}"]` : ''
-  return [
-    ...(from.closest('table')?.querySelectorAll<HTMLInputElement>(`.adv-cell-input${column}`) ?? [])
-  ]
 }
 
 /**
@@ -47,6 +46,8 @@ export function EditableCell({
   problem,
   preview,
   readOnly,
+  lockable = false,
+  warning,
   onCommit,
   onRevert,
   onLeave,
@@ -59,6 +60,15 @@ export function EditableCell({
   const problemId = useId()
   const tooltip = useTooltip()
   const typing = typed !== null && typed !== value
+  // A changed cell is one that was unlocked, whoever changed it (Set for all).
+  const [unlocked, setUnlocked] = useState(false)
+  const sealed = lockable && !unlocked && !changed
+  const { kind } = FIELD[field]
+
+  const unlock = (): void => {
+    setUnlocked(true)
+    inputRef.current?.focus()
+  }
 
   const commit = (): void => {
     if (typed === null) return
@@ -66,30 +76,26 @@ export function EditableCell({
     onCommit(typed)
   }
 
-  const go = (to: HTMLInputElement | null): boolean => {
-    if (!to) return false
-    to.focus() // The blur stages this cell.
-    to.select()
-    return true
-  }
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
-    const action = cellKeyAction(e.nativeEvent, { typing, changed: changed && !readOnly })
-    if (action === null) return
-    const from = e.currentTarget
-    if (action === 'next' || action === 'prev') {
-      // At either end Tab is the browser's: it goes on to the buttons.
-      if (!go(ringStep(cellsAround(from), from, action === 'next' ? 1 : -1))) return
-    } else if (action === 'down' || action === 'up') {
-      if (!go(ringStep(cellsAround(from, field), from, action === 'down' ? 1 : -1))) commit()
-    } else if (action === 'revert') {
-      setTyped(null)
-      if (changed) onRevert()
-    } else if (action === 'undo') onUndo()
-    else if (action === 'redo') onRedo()
-    else onLeave()
-    e.preventDefault()
-    e.stopPropagation()
+  const onKeyDown = (e: React.KeyboardEvent<HTMLElement>): void => {
+    if (e.key === 'F2' && sealed && !readOnly) {
+      unlock()
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
+    handleCellKey(e, {
+      field,
+      typing,
+      changed: changed && !readOnly,
+      commit,
+      revert: () => {
+        setTyped(null)
+        if (changed) onRevert()
+      },
+      onLeave,
+      onUndo,
+      onRedo
+    })
   }
 
   return (
@@ -104,30 +110,43 @@ export function EditableCell({
           ref={inputRef}
           className="adv-cell-input"
           data-field={field}
+          data-cell=""
           value={preview ?? typed ?? value}
-          readOnly={readOnly}
+          readOnly={readOnly || sealed}
           aria-label={label}
           aria-invalid={problem !== null}
           aria-describedby={problem !== null ? problemId : undefined}
-          inputMode={field === 'track_number' || field === 'disc_number' ? 'numeric' : undefined}
+          inputMode={kind === 'number' || kind === 'total' ? 'numeric' : undefined}
           onChange={(e) => setTyped(e.target.value)}
           onBlur={commit}
           onKeyDown={onKeyDown}
         />
-        {changed && !readOnly && (
-          // Not a Tab stop: Escape in the cell does the same.
+        {warning !== undefined && <CellWarning text={warning} />}
+        {/* No tool is a Tab stop: F2 unlocks, and Escape puts back. */}
+        {sealed && !readOnly && (
           <button
             type="button"
             tabIndex={-1}
-            className="adv-cell__reset"
-            aria-label={`Put back ${original || 'empty'}`}
+            className="adv-cell__tool"
+            data-unlock={field}
+            aria-label={`Edit ${label}`}
+            {...tooltip(TOOLTIPS.ADVANCED_UNLOCK)}
+            onClick={unlock}
+          >
+            <PencilIcon size={12} />
+          </button>
+        )}
+        {lockable && value !== '' && (
+          <CopyButton value={value} label={label} className="adv-cell__tool" tabIndex={-1} />
+        )}
+        {changed && !readOnly && (
+          <CellReset
+            original={original}
             onClick={() => {
               onRevert()
               inputRef.current?.focus()
             }}
-          >
-            <RetryIcon size={12} />
-          </button>
+          />
         )}
       </div>
       {problem !== null && (

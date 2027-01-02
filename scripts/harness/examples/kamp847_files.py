@@ -4,7 +4,8 @@
     python -m scripts.harness.examples.kamp847_files title <file> <new title>
 
 ``tags`` prints one JSON object per track file, in name order: the tags Kamp's
-own scanner reads, a hash of the bytes, and the mtime. ``title`` edits one file
+own scanner reads, the detail fields a batch edit writes (KAMP-851), a hash of
+the bytes, and the mtime. ``title`` edits one file
 the way another tagger would, behind Kamp's back.
 """
 
@@ -19,6 +20,7 @@ from typing import Any
 
 def read(path: Path) -> dict[str, Any]:
     from kamp_core.library import _read_tags
+    from kamp_core.tag_reader import read_track_tags
 
     track = _read_tags(path)
     if track is None:
@@ -34,6 +36,18 @@ def read(path: Path) -> dict[str, Any]:
             "recording": track.mb_recording_id,
             "number": track.track_number,
             "disc": track.disc_number,
+        },
+        # Apart from "tags", which other drivers compare whole.
+        "details": {
+            # The tag itself: the scanner reads a missing disc as 1.
+            "disc_tag": read_track_tags(path).disc_number,
+            "disc_total": track.disc_total,
+            "track_total": track.track_total,
+            "original_date": track.original_date,
+            "compilation": track.compilation,
+            "release_group": track.mb_release_group_id,
+            "artist_ids": track.mb_artist_ids,
+            "composer": track.composer,
         },
         # As text: a 64-bit mtime does not survive a JavaScript number.
         "mtime": str(path.stat().st_mtime_ns),

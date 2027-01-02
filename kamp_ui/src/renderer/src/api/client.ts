@@ -69,6 +69,19 @@ export type Track = {
   // file's own, which a batch edit checks numbers against.
   track_total?: number | null
   disc_total?: number | null
+  // KAMP-850's other detail fields. "; " between several artist ids,
+  // composers, ISRCs or catalog numbers.
+  compilation: boolean
+  original_date: string
+  mb_release_group_id: string
+  mb_artist_ids: string
+  composer: string
+  sort_artist: string
+  sort_album_artist: string
+  sort_album: string
+  sort_title: string
+  isrc: string
+  catalog_number: string
 }
 
 // The uri a track is reached by: prefer a local file source, else the first

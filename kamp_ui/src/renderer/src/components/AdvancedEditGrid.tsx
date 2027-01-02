@@ -3,7 +3,7 @@ import { useStore } from '../store'
 import { useTooltip } from '../hooks/useTooltip'
 import { TOOLTIPS } from '../tooltipStrings'
 import {
-  GRID_FIELDS,
+  FIELD,
   applyNumbering,
   cancelNumbering,
   cellKeyAction,
@@ -11,8 +11,10 @@ import {
   columnValue,
   discardEdits,
   gridKeyAction,
+  hiddenProblems,
   isChanged,
   isDirty,
+  isMbid,
   numberingPreview,
   openNumbering,
   problemAt,
@@ -22,18 +24,24 @@ import {
   saveBlock,
   setForAll,
   setNumberingPerDisc,
+  totalsWarning,
   undo,
   valueAt
 } from '../../../shared/advancedEdit'
 import type { Draft, GridField, GridRow } from '../../../shared/advancedEdit'
+import {
+  COLUMN_GROUPS,
+  changesInGroup,
+  loadGroups,
+  saveGroups,
+  toggleGroup,
+  visibleFields
+} from '../../../shared/advancedColumns'
+import type { ColumnGroup } from '../../../shared/advancedColumns'
+import { CheckCell, Checkbox } from './CheckCell'
+import { CopyButton } from './CopyButton'
 import { EditableCell } from './EditableCell'
-
-const HEADINGS: Record<GridField, string> = {
-  disc_number: 'Disc',
-  track_number: 'Track',
-  title: 'Title',
-  artist: 'Artist'
-}
+import { PencilIcon } from './TransportIcons'
 
 type Change = (fn: (draft: Draft) => Draft) => void
 
@@ -58,15 +66,29 @@ function SetForAll({
   const inputRef = useRef<HTMLInputElement>(null)
   const tooltip = useTooltip()
   const { value, mixed } = columnValue(draft, field)
-  const name = HEADINGS[field].toLowerCase()
+  const { name, kind } = FIELD[field]
+  const flag = kind === 'flag'
+  const [unlocked, setUnlocked] = useState(false)
+  const sealed = isMbid(field) && !unlocked
 
+  const unlock = (): void => {
+    setUnlocked(true)
+    inputRef.current?.focus()
+  }
   const apply = (): void => {
     if (typed === null || readOnly) return
     setTyped(null)
     change((d) => setForAll(d, field, typed))
+    // A checkbox has no input to go back to.
     inputRef.current?.focus()
   }
   const onKeyDown = (e: React.KeyboardEvent): void => {
+    if (e.key === 'F2' && sealed && !readOnly) {
+      unlock()
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
     const typing = typed !== null && typed !== value
     const action = cellKeyAction(e.nativeEvent, { typing, changed: false })
     // Tab goes on to the button, and from there into the rows.
@@ -82,23 +104,59 @@ function SetForAll({
 
   return (
     <div className="adv-all">
-      <input
-        ref={inputRef}
-        className={`adv-all__input${mixed ? ' adv-all__input--mixed' : ''}`}
-        data-all={field}
-        value={typed ?? value}
-        placeholder={mixed ? '(mixed)' : ''}
-        readOnly={readOnly}
-        aria-label={`${HEADINGS[field]} for every track${mixed ? ', mixed values' : ''}`}
-        onChange={(e) => setTyped(e.target.value)}
-        onKeyDown={onKeyDown}
-      />
+      {flag ? (
+        // Only Set for all stages it, as with a typed value.
+        <Checkbox
+          checked={mixed && typed === null ? 'mixed' : (typed ?? value) === '1'}
+          className="adv-check"
+          data-all={field}
+          aria-label={`${name} for every track`}
+          aria-readonly={readOnly}
+          onClick={() => {
+            if (readOnly) return
+            const on = !(mixed && typed === null) && (typed ?? value) === '1'
+            setTyped(on ? '' : '1')
+          }}
+          onKeyDown={(e) => {
+            // Escape drops the choice; with none made it leaves, as elsewhere.
+            if (e.key !== 'Escape' || typed === null) return
+            setTyped(null)
+            e.preventDefault()
+            e.stopPropagation()
+          }}
+        />
+      ) : (
+        <input
+          ref={inputRef}
+          className={`adv-all__input${mixed ? ' adv-all__input--mixed' : ''}`}
+          data-all={field}
+          value={typed ?? value}
+          placeholder={mixed ? '(mixed)' : ''}
+          readOnly={readOnly || sealed}
+          aria-label={`${name} for every track${mixed ? ', mixed values' : ''}`}
+          onChange={(e) => setTyped(e.target.value)}
+          onKeyDown={onKeyDown}
+        />
+      )}
+      {sealed && !readOnly && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className="adv-cell__tool"
+          data-unlock={field}
+          aria-label={`Edit ${name} for every track`}
+          {...tooltip(TOOLTIPS.ADVANCED_UNLOCK)}
+          onClick={unlock}
+        >
+          <PencilIcon size={12} />
+        </button>
+      )}
       <button
         type="button"
         className="adv-btn adv-btn--small"
         data-set-all={field}
         aria-disabled={typed === null || readOnly}
-        aria-label={`Set ${name} for all`}
+        aria-label={`Set for all: ${name}`}
         {...tooltip(TOOLTIPS.ADVANCED_SET_ALL)}
         onClick={apply}
       >
@@ -173,35 +231,45 @@ function NumberingStrip({
 function RowHeading({
   draft,
   row,
-  deferred
+  deferred,
+  visible
 }: {
   draft: Draft
   row: GridRow
   deferred: boolean
+  visible: readonly GridField[]
 }): React.JSX.Element {
   const tooltip = useTooltip()
   const number = [valueAt(draft, row, 'disc_number'), valueAt(draft, row, 'track_number')]
   const message = rowMessage(draft, row.id)
   return (
     <th scope="row" className="adv-head">
-      <div className="adv-head__line">
-        <span className="adv-head__number">{number.map((n) => n || '–').join('.')}</span>
-        <span className="adv-head__title">{valueAt(draft, row, 'title')}</span>
-        {deferred && (
-          <span
-            className="deferred-op-pip"
-            {...tooltip(TOOLTIPS.ADVANCED_DEFERRED)}
-            role="img"
-            aria-label={TOOLTIPS.ADVANCED_DEFERRED}
-          />
-        )}
-      </div>
-      {row.locked !== null && <div className="adv-head__locked">{row.locked}</div>}
-      {message !== null && (
-        <div className="adv-cell__problem" data-row-error="">
-          {message}
+      <div className="adv-head__box">
+        <div className="adv-head__line">
+          <span className="adv-head__number">{number.map((n) => n || '–').join('.')}</span>
+          <span className="adv-head__title">{valueAt(draft, row, 'title')}</span>
+          {deferred && (
+            <span
+              className="deferred-op-pip"
+              {...tooltip(TOOLTIPS.ADVANCED_DEFERRED)}
+              role="img"
+              aria-label={TOOLTIPS.ADVANCED_DEFERRED}
+            />
+          )}
         </div>
-      )}
+        {row.locked !== null && <div className="adv-head__locked">{row.locked}</div>}
+        {message !== null && (
+          <div className="adv-cell__problem" data-row-error="">
+            {message}
+          </div>
+        )}
+        {/* A hidden column must not hide what is wrong in it. */}
+        {hiddenProblems(draft, row.id, visible).map((p) => (
+          <div key={p.field} className="adv-cell__problem" data-hidden-error={p.field}>
+            {p.name}: {p.message}
+          </div>
+        ))}
+      </div>
     </th>
   )
 }
@@ -234,6 +302,16 @@ export function AdvancedEditGrid({
     [returnFocusTo]
   )
 
+  const [groups, setGroups] = useState(() => loadGroups())
+  const visible = visibleFields(groups)
+  const toggle = (group: ColumnGroup): void => {
+    const next = toggleGroup(groups, group)
+    saveGroups(next)
+    setGroups(next)
+    // Its preview is in a column that is going.
+    if (draft?.numbering && !next.includes('numbering')) change(cancelNumbering)
+  }
+
   const focusGrid = (): void => rootRef.current?.focus()
   const exit = (): void => {
     if (!draft?.numbering) close()
@@ -259,6 +337,7 @@ export function AdvancedEditGrid({
   }
 
   const numbers = draft?.numbering ? numberingPreview(draft) : {}
+  const warnings = draft ? totalsWarning(draft) : {}
   const readOnly = draft === null || draft.saving || draft.numbering !== null
   const blocked = draft ? saveBlock(draft) : null
   const dirty = draft !== null && isDirty(draft)
@@ -274,6 +353,33 @@ export function AdvancedEditGrid({
       data-advanced={draft === null ? 'loading' : draft.saving ? 'saving' : 'ready'}
       onKeyDown={onKeyDown}
     >
+      {/* Inside the grid's own element, so its keys don't reach the player. */}
+      <div className="adv-groups" role="group" aria-label="Columns">
+        <span>Columns</span>
+        {COLUMN_GROUPS.map(({ key, label }) => {
+          const shown = groups.includes(key)
+          const pending = draft && !shown ? changesInGroup(draft, key) : 0
+          return (
+            <button
+              key={key}
+              type="button"
+              className="adv-btn adv-btn--small"
+              data-group={key}
+              aria-pressed={shown}
+              {...tooltip(TOOLTIPS.ADVANCED_COLUMNS)}
+              onClick={() => toggle(key)}
+            >
+              {label}
+              {pending > 0 && (
+                <span className="adv-groups__count">
+                  {' '}
+                  ({pending} {pending === 1 ? 'change' : 'changes'})
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </div>
       {draft?.numbering && <NumberingStrip draft={draft} change={change} onDone={focusGrid} />}
       <div className="adv-scroll">
         {draft && (
@@ -283,21 +389,16 @@ export function AdvancedEditGrid({
                 <th scope="col" className="adv-head">
                   Every track
                 </th>
-                {GRID_FIELDS.map((field) => (
-                  <th scope="col" key={field} className={`adv-column adv-column--${field}`}>
-                    <div className="adv-column__name">{HEADINGS[field]}</div>
-                    {field === 'track_number' ? (
-                      <button
-                        type="button"
-                        className="adv-btn adv-btn--small"
-                        data-numbering="open"
-                        aria-disabled={readOnly}
-                        {...tooltip(TOOLTIPS.ADVANCED_AUTO_NUMBER)}
-                        onClick={() => !readOnly && change(openNumbering)}
-                      >
-                        Auto-number
-                      </button>
-                    ) : (
+                {visible.map((field) => (
+                  <th
+                    scope="col"
+                    key={field}
+                    className={`adv-column adv-column--${FIELD[field].kind} adv-column--${field}`}
+                    data-column={field}
+                    aria-label={FIELD[field].name}
+                  >
+                    <div className="adv-column__box">
+                      <div className="adv-column__name">{FIELD[field].heading}</div>
                       <SetForAll
                         field={field}
                         draft={draft}
@@ -305,7 +406,19 @@ export function AdvancedEditGrid({
                         change={change}
                         onLeave={focusGrid}
                       />
-                    )}
+                      {field === 'track_number' && (
+                        <button
+                          type="button"
+                          className="adv-btn adv-btn--small"
+                          data-numbering="open"
+                          aria-disabled={readOnly}
+                          {...tooltip(TOOLTIPS.ADVANCED_AUTO_NUMBER)}
+                          onClick={() => !readOnly && change(openNumbering)}
+                        >
+                          Auto-number
+                        </button>
+                      )}
+                    </div>
                   </th>
                 ))}
               </tr>
@@ -313,31 +426,54 @@ export function AdvancedEditGrid({
             <tbody>
               {draft.rows.map((row) => (
                 <tr key={row.id} data-track={row.id} data-locked={row.locked !== null || undefined}>
-                  <RowHeading draft={draft} row={row} deferred={row.id in deferredOps} />
-                  {GRID_FIELDS.map((field) =>
-                    row.locked !== null ? (
-                      <td key={field} className={`adv-cell adv-cell--locked adv-cell--${field}`}>
-                        {valueAt(draft, row, field)}
-                      </td>
-                    ) : (
+                  <RowHeading
+                    draft={draft}
+                    row={row}
+                    deferred={row.id in deferredOps}
+                    visible={visible}
+                  />
+                  {visible.map((field) => {
+                    const value = valueAt(draft, row, field)
+                    const label = `${FIELD[field].name}, ${row.original.title}`
+                    if (row.locked !== null) {
+                      return (
+                        <td key={field} className={`adv-cell adv-cell--locked adv-cell--${field}`}>
+                          {FIELD[field].kind === 'flag' ? (value ? '✓' : '') : value}
+                          {isMbid(field) && value !== '' && (
+                            <CopyButton value={value} label={label} className="adv-cell__tool" />
+                          )}
+                        </td>
+                      )
+                    }
+                    const cell = {
+                      field,
+                      label,
+                      value,
+                      original: row.original[field],
+                      changed: isChanged(draft, row.id, field),
+                      problem: problemAt(draft, row.id, field),
+                      readOnly,
+                      onCommit: (text: string) => stage(row.id, field, text),
+                      onRevert: () => change((d) => revert(d, row.id, field)),
+                      onLeave: () => (draft.numbering ? exit() : focusGrid()),
+                      onUndo: () => change(undo),
+                      onRedo: () => change(redo)
+                    }
+                    if (FIELD[field].kind === 'flag') return <CheckCell key={field} {...cell} />
+                    return (
                       <EditableCell
                         key={field}
-                        field={field}
-                        label={`${HEADINGS[field]}, ${row.original.title}`}
-                        value={valueAt(draft, row, field)}
-                        original={row.original[field]}
-                        changed={isChanged(draft, row.id, field)}
-                        problem={problemAt(draft, row.id, field)}
+                        {...cell}
+                        lockable={isMbid(field)}
+                        warning={
+                          field === 'track_total' || field === 'disc_total'
+                            ? warnings[row.id]?.[field]
+                            : undefined
+                        }
                         preview={field === 'track_number' ? numbers[row.id] : undefined}
-                        readOnly={readOnly}
-                        onCommit={(text) => stage(row.id, field, text)}
-                        onRevert={() => change((d) => revert(d, row.id, field))}
-                        onLeave={() => (draft.numbering ? exit() : focusGrid())}
-                        onUndo={() => change(undo)}
-                        onRedo={() => change(redo)}
                       />
                     )
-                  )}
+                  })}
                 </tr>
               ))}
             </tbody>

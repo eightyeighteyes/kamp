@@ -758,6 +758,8 @@ html[data-fullscreen='true'] .view-tabs {
 .adv-edit:focus-visible,
 .adv-btn:focus-visible,
 .adv-strip__option:focus-visible,
+.adv-check:focus-visible,
+.adv-cell__tool:focus-visible,
 .hero-art-btn:focus-visible,
 .search-clear:focus-visible,
 .track-title:focus-visible,

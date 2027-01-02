@@ -40,7 +40,8 @@ const SET_ALL =
   'Set for all stages nothing until its button, then takes a mixed column to one value'
 const AUTO =
   'Auto-number previews 1 to 4 in file order; Cancel stages nothing and Apply is one undo step'
-const VALIDATE = 'a number past the file total and a word each say why, and Save sends nothing'
+const VALIDATE =
+  'a number past its total, a total below its number and a word each say why, and Save sends nothing'
 const SAVE_FAILS =
   'one request has exactly the changed fields; the row whose file changed stays pending and says so'
 const RETRY = 'the second Save sends that row alone, and it is written'
@@ -49,8 +50,31 @@ const EARLY = 'library.changed before the answer does not clear the draft'
 const LEAVE =
   'Escape, Cancel and the breadcrumb ask; keeping keeps the edits, another tab does not ask, Discard leaves'
 const QUICK = 'quick edit still saves a title, and its Tab goes title, artist, next title'
+const GROUPS =
+  'column groups show and hide, every column has Set for all, and the choice survives a reload'
+const STORAGE =
+  'a junk or unreadable stored choice still opens the grid, and a failing write still toggles'
+const LAYOUT =
+  'with every group on, no cell the focus moves to stops under the header or the row headings'
+const MBID =
+  'an ID ignores typing until its pencil or F2, and copy hands over the whole value, locked rows too'
+const HIDDEN =
+  'a bad date in a hidden column is said in the row heading, counted on its toggle, and blocks Save'
+const DETAIL_SAVE =
+  'totals, the original date and an ID are saved as exactly those fields, and the files keep their release date'
+const FLAGS =
+  'compilation toggles and shows mixed, and Set for all on it and on Composer saves a boolean and a list'
 const FOCUS = 'a mouse click then a key shows no focus ring on a grid button; Tab does'
 const KEYS = 'no arrow or Space from a grid button reaches the window, and Space presses the button'
+
+const GROUPS_KEY = 'kamp:advanced-groups'
+const ALL_GROUPS = ['numbering', 'dates', 'identity', 'flags', 'sort', 'classical']
+const NUMBERING = ['disc_number', 'disc_total', 'track_number', 'track_total']
+const DEFAULT_COLUMNS = [...NUMBERING, 'title', 'artist']
+/** The Detail Album's IDs, as the fixture writes them. */
+const RELEASE_ID = '11111111-1111-4111-8111-111111111111'
+const OTHER_ID = '44444444-4444-4444-8444-444444444444'
+const GROUP_ID = '33333333-3333-4333-8333-333333333333'
 
 const disk = async (album) => {
   const module = ['-m', 'scripts.harness.examples.kamp847_files', 'tags', join(MUSIC, album)]
@@ -62,12 +86,21 @@ await withKamp(async (app) => {
   const sent = []
   const isBatch = ({ method, path }) => method === 'POST' && path === BATCH
   let holdingReply = () => false
+  /** The track whose row is answered as having no file, so it is locked. */
+  let missing = null
   const stub = await stubFetch(app, {
     urlPattern: '*/api/v1/*',
     holdReply: (r) => holdingReply(r),
-    answer: ({ method, path, request }) => {
+    answer: async ({ method, path, request }) => {
       sent.push({ method, path, url: request.url, body: request.postData ?? null })
-      return null
+      const url = new URL(request.url)
+      if (missing === null || method !== 'GET' || path !== '/api/v1/tracks') return null
+      if (!url.searchParams.has('versions')) return null
+      const { status, body } = await app.api(`${path}${url.search}`)
+      return {
+        status,
+        body: body.map((t) => (t.id === missing ? { ...t, file_version: null } : t))
+      }
     }
   })
   const writes = (since) => sent.slice(since).filter((r) => r.method !== 'GET')
@@ -87,7 +120,7 @@ await withKamp(async (app) => {
   })
   const { until, press, typeOver, giveUp, realClick, exists, step } = page
   const { clickText, clickTab, openAlbum, clickEdit } = createAlbumPage(app, page)
-  const stored = await app.storage.snapshot(['kamp:meta-expanded'])
+  const stored = await app.storage.snapshot(['kamp:meta-expanded', GROUPS_KEY])
 
   /** What the grid shows; rows by title, as read before any edit. */
   const look = () =>
@@ -120,6 +153,7 @@ await withKamp(async (app) => {
   /** A reloaded page on *album*, with what quick edit opened closed again. */
   const fresh = async (album) => {
     holdingReply = () => false
+    missing = null
     await stub.releaseHeld()
     await app.storage.restore(stored)
     await app.reload({ afterLoad: page.ready })
@@ -391,8 +425,9 @@ await withKamp(async (app) => {
     )
   })
   await step(VALIDATE, async () => {
-    const [one, two] = await openGrid('Grid Album')
+    const [one, two, three] = await openGrid('Grid Album')
     const since = sent.length
+    await edit(three, 'track_total', '1')
     const tried = []
     for (const [id, text] of [
       [one, '9'],
@@ -407,8 +442,9 @@ await withKamp(async (app) => {
     return result(
       {
         why:
-          same(at.rows[0].problems, ['This file says 5 tracks. Totals can’t be edited yet.']) &&
-          same(at.rows[1].problems, ['Enter a whole number from 1 to 65535.']),
+          same(at.rows[0].problems, ['The total is 5 tracks. Raise it or lower this number.']) &&
+          same(at.rows[1].problems, ['Enter a whole number from 1 to 65535.']) &&
+          same(at.rows[2].problems, ['Track number 3 is past this total.']),
         off: same(tried, [false, false]),
         quiet: writes(since).length === 0
       },
@@ -604,6 +640,338 @@ await withKamp(async (app) => {
     )
   })
 
+  // ------------------------------------------------------------ columns (KAMP-851)
+  const columns = () =>
+    app.call(
+      (root) =>
+        [...document.querySelectorAll(`${root} th[data-column]`)].map((th) => th.dataset.column),
+      GRID
+    )
+  const shows = (want, ms = WAIT) => until(async () => same(await columns(), want), ms)
+  const group = (key) => realClick(`${GRID} [data-group="${key}"]`)
+  const show = async (...keys) => {
+    for (const key of keys) await group(key)
+    await sleep(100)
+  }
+  const inRow = (id, rest) => `${GRID} tr[data-track="${id}"] ${rest}`
+  const attribute = (selector, name) =>
+    app.call((s, n) => document.querySelector(s)?.getAttribute(n) ?? null, selector, name)
+  const readOnly = (selector) => app.call((s) => document.querySelector(s).readOnly, selector)
+  const valueOf = (selector) => app.call((s) => document.querySelector(s).value, selector)
+  const spyClipboard = () =>
+    app.call(() => {
+      globalThis.__kampCopied = []
+      navigator.clipboard.writeText = (text) => {
+        globalThis.__kampCopied.push(text)
+        return Promise.resolve()
+      }
+      return true
+    })
+  const copied = () => app.call(() => globalThis.__kampCopied)
+  const copy = (id, field) => realClick(inRow(id, `.adv-cell--${field} [aria-label^="Copy"]`))
+
+  await step(GROUPS, async () => {
+    await openGrid('Grid Album')
+    const first = await columns()
+    await show('dates', 'identity', 'flags', 'sort', 'classical')
+    const all = await app.call((root) => {
+      const heads = [...document.querySelectorAll(`${root} th[data-column]`)]
+      const track = document.querySelector(`${root} [data-all="track_number"]`)
+      return {
+        count: heads.length,
+        setAll: heads.every((th) => th.querySelector('[data-set-all]')),
+        track: [track?.placeholder, !!document.querySelector(`${root} [data-numbering="open"]`)]
+      }
+    }, GRID)
+    // Hiding the column an open Auto-number previews in cancels it.
+    await realClick(`${GRID} [data-numbering="open"]`)
+    await sleep(100)
+    await show('numbering')
+    const cancelled = !(await exists(`${GRID} [data-numbering="apply"]`))
+    await show('identity', 'flags', 'sort', 'classical')
+    const want = ['title', 'artist', 'release_date', 'original_date']
+    const chosen = await shows(want)
+    // No restore: the choice is what has to survive.
+    await app.reload({ afterLoad: page.ready })
+    await openAlbum('Grid Album')
+    await clickEdit('Advanced')
+    const kept = await shows(want)
+    return result(
+      {
+        defaults: same(first, DEFAULT_COLUMNS),
+        every: same(all, { count: 20, setAll: true, track: ['(mixed)', true] }),
+        cancelled,
+        chosen,
+        kept
+      },
+      { first, all, now: await columns() }
+    )
+  })
+
+  await step(STORAGE, async () => {
+    await fresh('Grid Album')
+    await app.storage.set(GROUPS_KEY, '{"a":1}')
+    await clickEdit('Advanced')
+    const junk = await shows(DEFAULT_COLUMNS, 5000)
+    // Throws for this key only, from before the page's own scripts, and counts.
+    const { identifier } = await app.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const KEY = ${JSON.stringify(GROUPS_KEY)}
+        const hits = (globalThis.__kampStorageHits = { get: 0, set: 0 })
+        for (const [name, kind] of [['getItem', 'get'], ['setItem', 'set']]) {
+          const real = Storage.prototype[name]
+          Storage.prototype[name] = function (key, ...rest) {
+            if (key === KEY) {
+              hits[kind] += 1
+              throw new DOMException('harness', 'SecurityError')
+            }
+            return real.call(this, key, ...rest)
+          }
+        }
+      })()`
+    })
+    let opened = false
+    let toggled = false
+    let hits = null
+    try {
+      await fresh('Grid Album')
+      await clickEdit('Advanced')
+      opened = await shows(DEFAULT_COLUMNS, 5000)
+      if (opened) {
+        await group('dates')
+        toggled = await shows([...DEFAULT_COLUMNS, 'release_date', 'original_date'], 5000)
+      }
+      hits = await app.call(() => globalThis.__kampStorageHits ?? null)
+    } finally {
+      await app.send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+    }
+    return result({ junk, opened, read: hits?.get > 0, toggled, written: hits?.set > 0 }, { hits })
+  })
+
+  await step(LAYOUT, async () => {
+    const size = (width, height) =>
+      app.send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false
+      })
+    try {
+      await size(900, 520)
+      const ids = await openGrid('Grid Album')
+      await show(...ALL_GROUPS.slice(1))
+      const seen = await app.call(
+        (root, last, first) => {
+          const scroll = document.querySelector(`${root} .adv-scroll`)
+          const head = document.querySelector(`${root} thead`)
+          const corner = document.querySelector(`${root} thead .adv-head`)
+          const title = (id) =>
+            document.querySelector(`${root} tr[data-track="${id}"] [data-field="title"]`)
+          const style = getComputedStyle(scroll)
+          const padded = {
+            top: parseFloat(style.scrollPaddingTop) >= head.getBoundingClientRect().height,
+            left: parseFloat(style.scrollPaddingLeft) >= corner.getBoundingClientRect().width - 0.5
+          }
+          const sideways = scroll.scrollWidth > scroll.clientWidth
+          const down = scroll.scrollHeight > scroll.clientHeight
+          scroll.scrollLeft = scroll.scrollWidth
+          title(last).focus()
+          scroll.scrollTop = scroll.scrollHeight
+          title(first).focus()
+          const at = title(first).getBoundingClientRect()
+          return {
+            padded,
+            sideways,
+            down,
+            clear: {
+              top: at.top >= head.getBoundingClientRect().bottom - 1,
+              left: at.left >= corner.getBoundingClientRect().right - 1
+            }
+          }
+        },
+        GRID,
+        ids.at(-1),
+        ids[0]
+      )
+      return result(
+        {
+          padded: seen.padded.top && seen.padded.left,
+          scrolls: seen.sideways && seen.down,
+          clear: seen.clear.top && seen.clear.left
+        },
+        { seen }
+      )
+    } finally {
+      await size(1600, 900)
+    }
+  })
+
+  await step(MBID, async () => {
+    const [one, , three] = await openGrid('Detail Album')
+    await show('identity')
+    const release = cell(one, 'mb_release_id')
+    const sealed =
+      (await readOnly(release)) && (await readOnly(`${GRID} [data-all="mb_release_id"]`))
+    await realClick(release)
+    await typeOver('typed over')
+    await blur()
+    await sleep(100)
+    const ignored = (await look()).count === 'No changes' && (await valueOf(release)) === RELEASE_ID
+    await spyClipboard()
+    await copy(one, 'mb_release_id')
+    const whole = await copied()
+    // The pencil for one cell, F2 for another.
+    const pencil = inRow(one, '[data-unlock="mb_release_id"]')
+    if (await exists(pencil)) await realClick(pencil)
+    await edit(one, 'mb_release_id', OTHER_ID)
+    await realClick(cell(one, 'mb_recording_id'))
+    const before = await readOnly(cell(one, 'mb_recording_id'))
+    await press('F2')
+    const f2 = before && !(await readOnly(cell(one, 'mb_recording_id')))
+    const pencilled = (await look()).count === '1 change'
+    await fresh('Detail Album')
+    missing = three
+    await clickEdit('Advanced')
+    await until(async () => (await look()).phase === 'ready', WAIT)
+    await show('identity')
+    const locked =
+      (await attribute(`${GRID} tr[data-track="${three}"]`, 'data-locked')) === 'true' &&
+      !(await exists(cell(three, 'mb_release_id')))
+    await spyClipboard()
+    await copy(three, 'mb_release_id')
+    const lockedCopy = await copied()
+    return result(
+      {
+        sealed,
+        ignored,
+        copied: same(whole, [RELEASE_ID]),
+        pencilled,
+        f2,
+        locked: locked && same(lockedCopy, [RELEASE_ID])
+      },
+      { whole, lockedCopy }
+    )
+  })
+
+  await step(HIDDEN, async () => {
+    const [one] = await openGrid('Detail Album')
+    await show('dates')
+    await edit(one, 'original_date', '2001-02-30')
+    await show('dates')
+    const at = await app.call(
+      (root) => ({
+        errors: [...document.querySelectorAll(`${root} [data-hidden-error]`)].map(
+          (e) => e.textContent
+        ),
+        toggle: document.querySelector(`${root} [data-group="dates"]`).textContent
+      }),
+      GRID
+    )
+    return result(
+      {
+        heading: same(at.errors, ['Original date: That date isn’t in the calendar.']),
+        counted: at.toggle === 'Dates (1 change)',
+        blocked: !(await look()).canSave
+      },
+      at
+    )
+  })
+
+  await step(DETAIL_SAVE, async () => {
+    const [one, two, three] = await openGrid('Detail Album')
+    await show('dates', 'identity')
+    await edit(one, 'disc_total', '2')
+    await edit(two, 'track_total', '5')
+    await edit(three, 'original_date', '1999-12')
+    const pencil = inRow(three, '[data-unlock="mb_release_group_id"]')
+    if (await exists(pencil)) await realClick(pencil)
+    await edit(three, 'mb_release_group_id', GROUP_ID)
+    const warned = await attribute(
+      inRow(one, '.adv-cell--disc_total .adv-cell__warn'),
+      'aria-label'
+    )
+    const from = sent.length
+    await save()
+    const written = await saved('3 of 3 written')
+    const files = await disk('Detail Album')
+    const [a, b, c] = files.map((f) => f.details)
+    return result(
+      {
+        warned: warned === 'Disc totals differ across the album.',
+        request: same(batches(from), [
+          [
+            [one, { disc_number: 1, disc_total: 2 }],
+            [two, { track_number: 2, track_total: 5 }],
+            [three, { original_date: '1999-12', mb_release_group_id: GROUP_ID }]
+          ]
+        ]),
+        written,
+        files:
+          a.disc_tag === 1 &&
+          a.disc_total === 2 &&
+          b.track_total === 5 &&
+          c.original_date === '1999-12' &&
+          c.release_group === GROUP_ID,
+        dated: files.every((f) => f.tags.date === '2001-05-17')
+      },
+      { requests: batches(from), details: files.map((f) => f.details) }
+    )
+  })
+
+  await step(FLAGS, async () => {
+    const ids = await openGrid('Flag Album')
+    await show('flags', 'classical')
+    const box = (id) => inRow(id, '[data-field="compilation"]')
+    const header = `${GRID} [data-all="compilation"]`
+    const checks = async () => [
+      await attribute(header, 'aria-checked'),
+      ...(await Promise.all(ids.map((id) => attribute(box(id), 'aria-checked'))))
+    ]
+    const count = async () => (await look()).count
+    const clean = await checks()
+    await realClick(box(ids[0]))
+    await sleep(100)
+    const one = await checks()
+    await page.spyKeys()
+    await press(' ')
+    const off = await count()
+    await press(' ')
+    const on = await count()
+    const heard = await page.spiedKeys()
+    // The header goes from mixed to checked, and stages nothing by itself.
+    await realClick(header)
+    await sleep(100)
+    const chosen = [await attribute(header, 'aria-checked'), await count()]
+    await realClick(`${GRID} [data-set-all="compilation"]`)
+    await sleep(100)
+    const every = await checks()
+    await realClick(`${GRID} [data-all="composer"]`)
+    await typeOver('A; ')
+    await blur()
+    await realClick(`${GRID} [data-set-all="composer"]`)
+    await sleep(100)
+    const composers = column(await look(), 'composer')
+    const from = sent.length
+    await save()
+    const written = await saved('3 of 3 written')
+    const files = (await disk('Flag Album')).map((f) => [f.details.compilation, f.details.composer])
+    return result(
+      {
+        mixed: same(clean, ['false', 'false', 'false', 'false']) && one[0] === 'mixed',
+        space: off === 'No changes' && on === '1 change' && heard.window.length === 0,
+        waits: same(chosen, ['true', '1 change']),
+        all: same(every, ['true', 'true', 'true', 'true']) && same(composers, ['A', 'A', 'A']),
+        request: same(batches(from), [ids.map((id) => [id, { compilation: true, composer: 'A' }])]),
+        written,
+        files: same(
+          files,
+          ids.map(() => [true, 'A'])
+        )
+      },
+      { one, chosen, requests: batches(from), files }
+    )
+  })
+
   // ------------------------------------------------------------ focus and keys
   await step(FOCUS, async () => {
     await openGrid('Grid Album')
@@ -636,13 +1004,20 @@ await withKamp(async (app) => {
     const keys = ['b', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ']
     for (const k of keys) await press(k)
     const heard = await page.spiedKeys()
+    const pressed = await exists(`${GRID} [data-numbering="apply"]`)
+    // A column toggle is inside the grid's element too.
+    await focus(`${GRID} [data-group="dates"]`)
+    await page.spyKeys()
+    for (const k of keys) await press(k)
+    const toggle = await page.spiedKeys()
     return result(
       {
-        delivered: same(heard.document, keys),
-        quiet: same(heard.window, ['b']),
-        pressed: await exists(`${GRID} [data-numbering="apply"]`)
+        delivered: same(heard.document, keys) && same(toggle.document, keys),
+        quiet: same(heard.window, ['b']) && same(toggle.window, ['b']),
+        pressed,
+        toggled: (await columns()).includes('release_date')
       },
-      { window: heard.window }
+      { window: [heard.window, toggle.window] }
     )
   })
   await app.storage.restore(stored)

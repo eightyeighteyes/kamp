@@ -15,6 +15,19 @@ const track = (id: number, over: Partial<ApplyTrack> = {}): ApplyTrack => ({
   track_total: null,
   disc_total: null,
   mb_recording_id: '',
+  release_date: '',
+  original_date: '',
+  mb_release_id: '',
+  mb_release_group_id: '',
+  mb_artist_ids: '',
+  compilation: false,
+  sort_artist: '',
+  sort_album_artist: '',
+  sort_album: '',
+  sort_title: '',
+  composer: '',
+  isrc: '',
+  catalog_number: '',
   ...over
 })
 

@@ -6,9 +6,65 @@
 // it has edits. The daemon refuses a version that is no longer the file's, so
 // taking a fresh one behind the user's back would hide a change made elsewhere.
 
-/** In the order of the columns, which is also the order of a save's fields. */
-export const GRID_FIELDS = ['disc_number', 'track_number', 'title', 'artist'] as const
-export type GridField = (typeof GRID_FIELDS)[number]
+export type FieldKind = 'number' | 'total' | 'text' | 'list' | 'date' | 'flag' | 'mbid' | 'mbids'
+/** What the column toggles show and hide. `names` is always shown. */
+export type FieldGroup =
+  'numbering' | 'names' | 'dates' | 'identity' | 'flags' | 'sort' | 'classical'
+
+// KAMP-851: every tag field a batch writes, but the album's own. The key is both
+// the batch's name for it and the track's. The order is that of the columns,
+// and of a save's fields.
+const TABLE = [
+  ['disc_number', 'Disc', 'Disc', 'numbering', 'number'],
+  ['disc_total', 'of', 'Disc total', 'numbering', 'total'],
+  ['track_number', 'Track', 'Track', 'numbering', 'number'],
+  ['track_total', 'of', 'Track total', 'numbering', 'total'],
+  ['title', 'Title', 'Title', 'names', 'text'],
+  ['artist', 'Artist', 'Artist', 'names', 'text'],
+  ['release_date', 'Release date', 'Release date', 'dates', 'date'],
+  ['original_date', 'Original date', 'Original date', 'dates', 'date'],
+  ['mb_release_id', 'Release ID', 'MusicBrainz release ID', 'identity', 'mbid'],
+  ['mb_release_group_id', 'Release group ID', 'MusicBrainz release group ID', 'identity', 'mbid'],
+  ['mb_recording_id', 'Recording ID', 'MusicBrainz recording ID', 'identity', 'mbid'],
+  ['mb_artist_ids', 'Artist IDs', 'MusicBrainz artist IDs', 'identity', 'mbids'],
+  ['compilation', 'Compilation', 'Compilation', 'flags', 'flag'],
+  ['sort_artist', 'Sort artist', 'Sort artist', 'sort', 'text'],
+  ['sort_album_artist', 'Sort album artist', 'Sort album artist', 'sort', 'text'],
+  ['sort_album', 'Sort album', 'Sort album', 'sort', 'text'],
+  ['sort_title', 'Sort title', 'Sort title', 'sort', 'text'],
+  ['composer', 'Composer', 'Composer', 'classical', 'list'],
+  ['isrc', 'ISRC', 'ISRC', 'classical', 'list'],
+  ['catalog_number', 'Catalog number', 'Catalog number', 'classical', 'list']
+] as const satisfies readonly (readonly [string, string, string, FieldGroup, FieldKind])[]
+
+export type GridField = (typeof TABLE)[number][0]
+export type FieldSpec = {
+  /** What the column says. */
+  heading: string
+  /** What a message or a screen reader says, where "of" would say nothing. */
+  name: string
+  group: FieldGroup
+  kind: FieldKind
+}
+
+export const GRID_FIELDS: readonly GridField[] = TABLE.map(([key]) => key)
+export const FIELD = Object.fromEntries(
+  TABLE.map(([key, heading, name, group, kind]) => [key, { heading, name, group, kind }])
+) as Record<GridField, FieldSpec>
+
+/** A MusicBrainz ID is locked until asked for: a stray key would break a match. */
+export const isMbid = (field: GridField): boolean =>
+  FIELD[field].kind === 'mbid' || FIELD[field].kind === 'mbids'
+
+type NumberField = 'track_number' | 'disc_number'
+type TotalField = 'track_total' | 'disc_total'
+/** As they pair up in a tag. */
+const PAIRS: readonly { number: NumberField; total: TotalField; what: 'track' | 'disc' }[] = [
+  { number: 'track_number', total: 'track_total', what: 'track' },
+  { number: 'disc_number', total: 'disc_total', what: 'disc' }
+]
+const pairOf = (field: GridField): (typeof PAIRS)[number] | undefined =>
+  PAIRS.find((p) => p.number === field || p.total === field)
 
 /** What the grid reads of a track (`GET /tracks?versions=true`). */
 export type GridTrack = {
@@ -17,6 +73,20 @@ export type GridTrack = {
   artist: string
   track_number: number
   disc_number: number
+  release_date: string
+  original_date: string
+  mb_release_id: string
+  mb_release_group_id: string
+  mb_recording_id: string
+  mb_artist_ids: string
+  compilation: boolean
+  sort_artist: string
+  sort_album_artist: string
+  sort_album: string
+  sort_title: string
+  composer: string
+  isrc: string
+  catalog_number: string
   sources: { kind: 'file' | 'stream'; uri: string }[]
   file_version?: string | null
   track_total?: number | null
@@ -30,7 +100,6 @@ export type GridRow = {
   version: string | null
   uri: string
   original: Record<GridField, string>
-  totals: { track_number: number | null; disc_number: number | null }
   /** Why the row can't be edited, or null when it can. */
   locked: string | null
 }
@@ -57,7 +126,7 @@ export type Draft = {
 export type BatchEdit = {
   track_id: number
   file_version: string | null
-  fields: Record<string, string | number>
+  fields: Record<string, string | number | boolean>
 }
 export type BatchResult = {
   track_id: number
@@ -72,13 +141,35 @@ export type BatchReply = { summary: string; deferred: number; results: BatchResu
 
 // ---------------------------------------------------------------- rows
 
-const isNumber = (field: GridField): field is 'track_number' | 'disc_number' =>
-  field === 'track_number' || field === 'disc_number'
+const isNumeric = (field: GridField): boolean =>
+  FIELD[field].kind === 'number' || FIELD[field].kind === 'total'
 
-/** The text as it would be written, so " 01 " is no change from "1". */
+const parts = (text: string, separator: string): string[] =>
+  text
+    .split(separator)
+    .map((p) => p.trim())
+    .filter(Boolean)
+
+/**
+ * The text as it would be written, so " 01 " is no change from "1". The forms
+ * are those of kamp_core/tag_edit.py.
+ */
 function normal(field: GridField, text: string): string {
+  const { kind } = FIELD[field]
+  // Split before trimming, as the daemon does: "A; " is "A", not "A;".
+  if (kind === 'list') return parts(text, '; ').join('; ')
+  if (kind === 'mbids') return parts(text, ';').join('; ')
   const t = text.trim()
-  return isNumber(field) && /^\d+$/.test(t) ? t.replace(/^0+(?=\d)/, '') : t
+  return isNumeric(field) && /^\d+$/.test(t) ? t.replace(/^0+(?=\d)/, '') : t
+}
+
+/** What the file or the library has, as a cell holds it. */
+function originalOf(t: GridTrack, field: GridField): string {
+  if (field === 'title') return t.pending_title ?? t.title
+  if (field === 'compilation') return t.compilation ? '1' : ''
+  // 0 is the library's "no number", and null its "no total".
+  if (isNumeric(field)) return t[field] ? String(t[field]) : ''
+  return String(t[field] ?? '')
 }
 
 function toRow(t: GridTrack): GridRow {
@@ -88,14 +179,10 @@ function toRow(t: GridTrack): GridRow {
     id: t.id,
     version,
     uri: (file ?? t.sources[0])?.uri ?? '',
-    original: {
-      // 0 is the library's "no number".
-      disc_number: t.disc_number ? String(t.disc_number) : '',
-      track_number: t.track_number ? String(t.track_number) : '',
-      title: t.pending_title ?? t.title,
-      artist: t.artist
-    },
-    totals: { track_number: t.track_total ?? null, disc_number: t.disc_total ?? null },
+    original: Object.fromEntries(GRID_FIELDS.map((f) => [f, originalOf(t, f)])) as Record<
+      GridField,
+      string
+    >,
     locked:
       version !== null
         ? null
@@ -213,7 +300,10 @@ export function stage(draft: Draft, cells: readonly Cell[]): Draft {
     if (!row || text === (edits[id]?.[field] ?? row.original[field])) continue
     moved = true
     edits[id] = { ...edits[id], [field]: text }
-    if (errors[id] && (errors[id].field === null || errors[id].field === field)) delete errors[id]
+    const said = errors[id]?.field
+    // A refused number may be answered by changing its total, and the reverse.
+    const answered = said && (said === field || (pairOf(said) && pairOf(said) === pairOf(field)))
+    if (said === null || answered) delete errors[id]
   }
   if (!moved) return draft
   const next = prune(edits, draft.rows)
@@ -312,26 +402,78 @@ export const applyNumbering = (draft: Draft): Draft =>
 const MAX_NUMBER = 65535
 
 /** "1 disc", "5 tracks": what a file's own total says. */
-export const totalText = (field: 'track_number' | 'disc_number', total: number): string =>
+export const totalText = (field: NumberField, total: number): string =>
   `${total} ${field === 'track_number' ? 'track' : 'disc'}${total === 1 ? '' : 's'}`
 
-/** What the daemon would refuse about a staged value, or null. */
-function invalid(row: GridRow, field: GridField, value: string): string | null {
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const DATE = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/
+
+/** Checked by arithmetic: a Date would read "2001" in the local time zone. */
+function inCalendar(year: number, month: number, day: number): boolean {
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]
+}
+
+const isWhole = (value: string): boolean =>
+  /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= MAX_NUMBER
+
+/** What the daemon would refuse about a staged value on its own, or null. */
+function refused(field: GridField, value: string): string | null {
+  const { kind } = FIELD[field]
   if (field === 'title') return value === '' ? 'Enter a title.' : null
-  if (!isNumber(field)) return null
-  if (value === '') return 'Enter a number. Kamp can’t remove one.'
-  const n = Number(value)
-  if (!/^\d+$/.test(value) || n < 1 || n > MAX_NUMBER) {
-    return `Enter a whole number from 1 to ${MAX_NUMBER}.`
+  if (kind === 'number' || kind === 'total') {
+    if (value === '') {
+      return `Enter a ${kind === 'total' ? 'total' : 'number'}. Kamp can’t remove one.`
+    }
+    return isWhole(value) ? null : `Enter a whole number from 1 to ${MAX_NUMBER}.`
   }
-  const total = row.totals[field]
-  if (!total || n <= total) return null
-  return `This file says ${totalText(field, total)}. Totals can’t be edited yet.`
+  if (value === '') return null
+  if (kind === 'date') {
+    const m = DATE.exec(value)
+    if (!m) return 'Enter a date as YYYY, YYYY-MM or YYYY-MM-DD.'
+    return inCalendar(Number(m[1]), Number(m[2] ?? 1), Number(m[3] ?? 1))
+      ? null
+      : 'That date isn’t in the calendar.'
+  }
+  if (kind === 'mbid') return UUID.test(value) ? null : 'Enter a MusicBrainz ID (a UUID).'
+  if (kind === 'mbids') {
+    return value.split('; ').every((id) => UUID.test(id))
+      ? null
+      : 'Enter MusicBrainz IDs (UUIDs), separated by “;”.'
+  }
+  return null
+}
+
+/**
+ * A number and its total as they would be, judged only when one of them was
+ * edited, as the daemon judges them. The message goes on the edited cell.
+ */
+function pairProblem(draft: Draft, row: GridRow, field: GridField): string | null {
+  const pair = pairOf(field)
+  const edits = draft.edits[row.id]
+  if (!pair || !edits) return null
+  const at =
+    edits[pair.number] !== undefined
+      ? pair.number
+      : edits[pair.total] !== undefined
+        ? pair.total
+        : null
+  if (field !== at) return null
+  const number = valueAt(draft, row, pair.number)
+  const total = valueAt(draft, row, pair.total)
+  if (edits[pair.total] !== undefined && number === '') {
+    return `A total needs a number beside it: set the ${pair.what} number too.`
+  }
+  if (!isWhole(number) || !isWhole(total) || Number(number) <= Number(total)) return null
+  return at === pair.number
+    ? `The total is ${totalText(pair.number, Number(total))}. Raise it or lower this number.`
+    : `${FIELD[pair.number].name} number ${number} is past this total.`
 }
 
 const invalidAt = (draft: Draft, row: GridRow, field: GridField): string | null => {
   const value = draft.edits[row.id]?.[field]
-  return value === undefined ? null : invalid(row, field, value)
+  return (value === undefined ? null : refused(field, value)) ?? pairProblem(draft, row, field)
 }
 
 /** The message under a cell: why it can't be saved, or why it wasn't. */
@@ -341,6 +483,17 @@ export function problemAt(draft: Draft, id: number, field: GridField): string | 
   const error = draft.errors[id]
   return invalidAt(draft, row, field) ?? (error?.field === field ? error.message : null)
 }
+
+/** The problems of *id*'s cells that are in no column of *visible*. */
+export const hiddenProblems = (
+  draft: Draft,
+  id: number,
+  visible: readonly GridField[]
+): { field: GridField; name: string; message: string }[] =>
+  GRID_FIELDS.filter((f) => !visible.includes(f)).flatMap((field) => {
+    const message = problemAt(draft, id, field)
+    return message === null ? [] : [{ field, name: FIELD[field].name, message }]
+  })
 
 /** What the last save said about the row as a whole. */
 export const rowMessage = (draft: Draft, id: number): string | null => {
@@ -357,17 +510,70 @@ export function saveBlock(draft: Draft): string | null {
   return bad ? 'Fix the marked cells first.' : null
 }
 
+// ---------------------------------------------------------------- warnings
+
+export type TotalsWarning = Partial<Record<TotalField, string>>
+
+/**
+ * What looks wrong about the totals as they would be, by row: a number past its
+ * total, or totals that disagree (track totals within a disc, disc totals
+ * across the album). It never blocks Save: a file may already be like this.
+ */
+export function totalsWarning(draft: Draft): Record<number, TotalsWarning> {
+  const rows = editable(draft)
+  const out: Record<number, TotalsWarning> = {}
+  const warn = (id: number, total: TotalField, text: string): void => {
+    const held = out[id]?.[total]
+    out[id] = { ...out[id], [total]: held ? `${held} ${text}` : text }
+  }
+  for (const pair of PAIRS) {
+    for (const row of rows) {
+      const number = valueAt(draft, row, pair.number)
+      const total = valueAt(draft, row, pair.total)
+      if (isWhole(number) && isWhole(total) && Number(number) > Number(total)) {
+        const name = FIELD[pair.number].name
+        warn(row.id, pair.total, `${name} number ${number} is past the total of ${total}.`)
+      }
+    }
+    const groups = new Map<string, GridRow[]>()
+    for (const row of rows) {
+      const disc = pair.what === 'track' ? valueAt(draft, row, 'disc_number') : ''
+      groups.set(disc, [...(groups.get(disc) ?? []), row])
+    }
+    for (const [disc, group] of groups) {
+      // A blank beside a value is a difference too.
+      if (new Set(group.map((r) => valueAt(draft, r, pair.total))).size < 2) continue
+      const text =
+        pair.what === 'disc'
+          ? 'Disc totals differ across the album.'
+          : `Track totals differ on disc ${disc || '–'}.`
+      for (const row of group) warn(row.id, pair.total, text)
+    }
+  }
+  return out
+}
+
 // ---------------------------------------------------------------- save
 
-/** The batch request: changed rows, and only their changed fields. */
+/** A staged value as the batch takes it. */
+const wire = (field: GridField, value: string): string | number | boolean =>
+  field === 'compilation' ? value === '1' : isNumeric(field) ? Number(value) : value
+
+/**
+ * The batch request: changed rows, and only their changed fields. An edited
+ * total takes its number with it: the library reads disc 1 on a file with no
+ * disc tag, where the daemon judges the tag and would refuse a total alone.
+ */
 export const buildEdits = (draft: Draft): BatchEdit[] =>
   draft.rows.flatMap((row) => {
     const edits = draft.edits[row.id]
     if (!edits) return []
     const fields: BatchEdit['fields'] = {}
     for (const f of GRID_FIELDS) {
-      const value = edits[f]
-      if (value !== undefined) fields[f] = isNumber(f) ? Number(value) : value
+      const pair = pairOf(f)
+      const beside = pair?.number === f && edits[pair.total] !== undefined
+      const value = edits[f] ?? (beside && row.original[f] !== '' ? row.original[f] : undefined)
+      if (value !== undefined) fields[f] = wire(f, value)
     }
     return [{ track_id: row.id, file_version: row.version, fields }]
   })

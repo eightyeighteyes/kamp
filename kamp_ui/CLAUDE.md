@@ -85,7 +85,7 @@ The dialog's decisions are pure functions in `shared/mbDialogState.ts` (rows, co
 - **Derive "expanded" (`override ?? differs > 0`), don't store it:** the data arrives with hydration, after the candidate-change reset ran.
 - **Stub an external service in the Electron harness with CDP `Fetch`**, not a product change (`scripts/harness/README.md`, KAMP-844 example): CORS headers on every fulfilled response, answer a paused `OPTIONS`, listen on `app.ws` yourself, answer every paused request. Holding one request lets a driver check a loading state.
 - **For a mutant control, start each bulk check from a state set by per-row clicks,** or a failed check changes what the next one sees and the expected-failure list becomes order-dependent. Put a key-leak check last: a leaked `?` opens an overlay that swallows keys.
-- **`harness-electron.yml` is non-required and path-filtered** (harness and drivers, not `kamp_ui/src`). A renderer-only change to the dialog does not rerun it: use `workflow_dispatch`.
+- **`harness-electron.yml` is non-required and runs only the KAMP-795 smoke (KAMP-897).** `kamp_ui/**` changes trigger it, but it does not run the dialog driver: dispatch it with `-f harness=kamp844_mb_dialog`.
 
 ## The Needs Review view — KAMP-846
 `shared/reviewView.ts` holds what the view shows (order, selection, detail rows), `shared/reviewEntry.ts` what each reply may change. The components render, the store sends.

@@ -25,7 +25,7 @@ const ALBUM = 'MBAlbum'
 const PILL = '.mb-pill:not(.mb-pill--second):not(.mb-pill--third)'
 const MODAL = '.mb-modal'
 
-// Check names: each appears exactly once (tests/test_harness_example_844.py).
+// Check names: each is written exactly once.
 const STUB =
   'the MusicBrainz stub served the search and the release; the daemon made no MusicBrainz call'
 const PRE =

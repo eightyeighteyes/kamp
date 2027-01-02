@@ -30,7 +30,7 @@ const APPLY_PATH = '/api/v1/albums/recheck/apply'
 /** A rescan, its 300 ms of quiet and a reload. */
 const RELOAD = 20000
 
-// Check names: each appears exactly once (tests/test_harness_example_884.py).
+// Check names: each is written exactly once.
 const MATCHED = 'a confident match says so and names its release'
 const FLAGGED = 'a flagged album says what Apply does and shows its reasons'
 const EDITS = 'a field the user edited is marked, and counted beside Apply'

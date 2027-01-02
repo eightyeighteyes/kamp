@@ -27,7 +27,7 @@ import {
   WAIT
 } from './harness/reviewPage.mjs'
 
-// Check names: each appears exactly once (tests/test_harness_example_846.py).
+// Check names: each is written exactly once.
 const ORDER = 'Needs Review sits right after Library'
 const BADGE = "the tab's badge and accessible name say 5 are waiting"
 const NO_BLOCK =

@@ -54,6 +54,13 @@ def test_registration_order_puts_playlists_after_library() -> None:
     ]
 
 
+def test_the_smoke_is_the_only_harness_ci_names() -> None:
+    """KAMP-897: a ticket's harness runs by dispatch, never on every PR."""
+    workflow = REPO_ROOT / ".github/workflows/harness-electron.yml"
+    named = re.findall(r"kamp\d+_\w+", workflow.read_text(encoding="utf-8"))
+    assert set(named) == {"kamp795_playlists"}
+
+
 def test_mutant_failing_the_legacy_check_another_way_is_a_mismatch() -> None:
     wrong = [Outcome(ex.LEGACY, "FAIL", "Base Kamp | Playlists | Needs Review")]
     with pytest.raises(ControlMismatch):

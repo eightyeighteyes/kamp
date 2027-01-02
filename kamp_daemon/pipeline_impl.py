@@ -196,8 +196,8 @@ def run(
     # it. Best-effort: any failure falls back to the normal MusicBrainz path.
     # index_path is None for a bare directory drop or in unit tests — provenance
     # only applies to downloads recorded by the daemon, which passes the real DB
-    # path. Keeping it a parameter (rather than deriving _state_dir() here) keeps
-    # the pipeline from ever touching the live DB under test.
+    # path. The parameter alone does not keep tests off the live DB, since
+    # pipeline.run_in_subprocess derives it; tests/conftest.py does that.
     index: "LibraryIndex | None" = None
     provenance: "PendingIngest | None" = None
     overrides: "DownloadOverrides | None" = None
